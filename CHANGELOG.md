@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.2.0] - 2026-12-05
 
-Work done on top of 1.1.4 in parallel with the 2.0.0–2.1.3 releases and merged with them; the analysis board, installer and update system of those releases are kept as they were. The version number is still 2.1.3; it is raised at the next release.
+Work done on top of 1.1.4 in parallel with the 2.0.0–2.1.3 releases and merged with them; the analysis board, installer and update system of those releases are kept as they were.
 
 ### Added
 - **Lichess as a source**: choose chess.com or Lichess on the import page; the username is checked at the chosen source (`provider` on `POST /api/players`: `chesscom` or `lichess`). Lichess games are read from the public ND-JSON export with clock readings (`[%clk]`), one calendar month at a time in requests of 100 games, one request at a time, waiting a minute after a 429; an incremental import starts a day before the previous one (and looks back a year for correspondence games that started earlier), a month that keeps failing is skipped and reported, like a chess.com archive month. Speeds map onto the tempos (UltraBullet → bullet, Correspondence → daily), time controls are stored in chess.com's notation, ratings as after the game, the opening from Lichess, the reason a game ended from its `status`. The source is shown in the navigation bar, on the dashboard and per game, with an "Open on chess.com / Lichess" link (`provider` and `source_url` on the game endpoints).
