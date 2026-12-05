@@ -4,6 +4,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request, Response
@@ -193,20 +194,51 @@ async def retry_engine(request: Request) -> EngineRetryResponse:
     )
 
 
+# Any /api/... path that no router above handled is a JSON 404, never the
+# SPA's index.html (the frontend would choke on HTML where it expects JSON).
+# Registered after every API route and before the SPA fallback.
+_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+
+@app.api_route("/api/{rest:path}", methods=_ALL_METHODS, include_in_schema=False)
+async def api_not_found(rest: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=404, content={"detail": f"Unknown API endpoint: /api/{rest}"},
+    )
+
+
+def resolve_static_file(static_dir: Path, full_path: str) -> Path:
+    """The file under ``static_dir`` that ``full_path`` names, or
+    ``index.html`` (the SPA fallback) when there is none.
+
+    Never returns anything outside ``static_dir``: on Windows an absolute or
+    drive-letter path would replace the base entirely, and ``..`` or
+    backslashes could climb out of it, so the resolved path is checked.
+    """
+    root = static_dir.resolve()
+    if full_path:
+        try:
+            candidate = (root / full_path).resolve()
+        except (OSError, ValueError):  # e.g. an embedded NUL
+            candidate = None
+        if candidate is not None and candidate.is_relative_to(root) and candidate.is_file():
+            return candidate
+    return root / "index.html"
+
+
+def mount_spa(target: FastAPI, static_dir: Path) -> None:
+    """Serve the built React app: hashed assets under ``/assets``, any other
+    existing file from the build folder, and ``index.html`` for every other
+    non-API path (client-side routes)."""
+    if (static_dir / "assets").is_dir():
+        target.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
+
+    @target.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        return FileResponse(resolve_static_file(static_dir, full_path))
+
+
 # Serve React SPA (static files)
 static_dir = get_static_dir()
 if static_dir.exists() and (static_dir / "index.html").exists():
-    app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
-
-    # Serve other static files (favicon, etc.) from root
-    @app.get("/favicon.ico")
-    async def favicon() -> FileResponse:
-        return FileResponse(static_dir / "favicon.ico")
-
-    @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str) -> FileResponse:
-        """SPA fallback: serve index.html for all non-API routes."""
-        file_path = static_dir / full_path
-        if file_path.is_file():
-            return FileResponse(file_path)
-        return FileResponse(static_dir / "index.html")
+    mount_spa(app, static_dir)

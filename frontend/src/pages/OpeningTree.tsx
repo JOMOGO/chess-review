@@ -5,6 +5,7 @@ import type { OpeningTreeNode } from '../api/client'
 import { scoreColor } from '../lib/openings'
 import WdlBar from '../components/WdlBar'
 import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 
 const MIN_VISITS_OPTIONS = [1, 2, 5, 10] as const
 type MinVisits = typeof MIN_VISITS_OPTIONS[number]
@@ -49,7 +50,7 @@ export default function OpeningTree({
   })
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
-  if (query.isError) return <QueryError error={query.error} />
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
 
   const nodes = query.data?.nodes ?? []
@@ -98,9 +99,10 @@ export default function OpeningTree({
       </div>
 
       {nodes.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>
-          No opening data in this range at min ≥ {minVisits} games. Try lowering the threshold.
-        </p>
+        <AnalysisEmpty playerId={playerId}>
+          No opening data in this range and tempo at min ≥ {minVisits} games. Try
+          lowering the threshold or picking a wider range.
+        </AnalysisEmpty>
       ) : (
         <div className="space-y-1">
           {nodes.map((node) => (

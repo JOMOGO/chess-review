@@ -9,6 +9,7 @@ import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
@@ -32,7 +33,7 @@ export default function TimePressure() {
   })
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} />
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
   const data = query.data?.buckets ?? []
   const skipped = query.data?.skipped
@@ -101,7 +102,10 @@ export default function TimePressure() {
       </p>
 
       {data.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>No data for this filter yet.</p>
+        <AnalysisEmpty playerId={id!}>
+          No analyzed {timeClass} games with clock data in this range. Pick a
+          wider range or another tempo.
+        </AnalysisEmpty>
       ) : (
         <>
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-8">

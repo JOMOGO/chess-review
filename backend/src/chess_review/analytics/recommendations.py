@@ -639,8 +639,16 @@ def _tentative_note(info: dict, use_z: bool) -> str:
     return f" Not conclusive yet: {bar}, over {info['sample']} {unit}."
 
 
-def _as_tentative(item: dict, info: dict, *, use_z: bool = False) -> dict:
+def _as_tentative(item: dict, info: dict, *, title: str, use_z: bool = False) -> dict:
+    """Mark ``item`` as a second-layer item.
+
+    ``title`` replaces the first-layer title, which states the weakness as a
+    fact ("You collapse...", "...is underperforming"). A possible pattern has
+    not passed the test, so its title must be cautious ("may", "might"); it
+    is required so no detector can forget it. The ``id`` stays the same.
+    """
     item["layer"] = "tentative"
+    item["title"] = title
     item["evidence"]["tentative"] = info
     item["summary"] += _tentative_note(info, use_z)
     item.pop("trend", None)
@@ -881,19 +889,27 @@ async def _detect_opening_leaks(
                 },
             ],
         }
-        _route(item, it, out, tentative)
+        _route(
+            item, it, out, tentative,
+            tentative_title=f"Possible leak in {o['opening_name']} as {o['color']}",
+        )
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
 
-def _route(item: dict, it: dict, out: list[dict], tentative: list[dict] | None) -> None:
-    """Put an opening-family item in the confirmed list or, marked, in the
-    tentative sink."""
+def _route(
+    item: dict, it: dict, out: list[dict], tentative: list[dict] | None,
+    *, tentative_title: str,
+) -> None:
+    """Put an opening-family item in the confirmed list or, marked and with
+    its cautious title, in the tentative sink."""
     if it["layer"] == "confirmed":
         out.append(item)
     elif tentative is not None:
         use_z = it["tentative"].get("arm") == "cpl"
-        tentative.append(_as_tentative(item, it["tentative"], use_z=use_z))
+        tentative.append(
+            _as_tentative(item, it["tentative"], title=tentative_title, use_z=use_z)
+        )
 
 
 async def _detect_anti_repertoire(
@@ -952,7 +968,10 @@ async def _detect_anti_repertoire(
                 },
             ],
         }
-        _route(item, it, out, tentative)
+        _route(
+            item, it, out, tentative,
+            tentative_title=f"Possibly unprepared line: {o['opening_name']} as {o['color']}",
+        )
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
@@ -1104,7 +1123,9 @@ async def _detect_phase_weakness(
             out.append(item)
         elif tentative is not None:
             info = _family_tentative(tests, t, cm.games, MIN_GAMES_FOR_CPL_TEST)
-            tentative.append(_as_tentative(item, info, use_z=True))
+            tentative.append(_as_tentative(
+                item, info, use_z=True, title=f"{ph.capitalize()} may be your weak phase",
+            ))
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
@@ -1226,7 +1247,10 @@ async def _detect_time_pressure(
             out.append(item)
         elif tentative is not None:
             info_t = _family_tentative(tests, t, worst["games"], MIN_GAMES_FOR_CPL_TEST)
-            tentative.append(_as_tentative(item, info_t, use_z=True))
+            tentative.append(_as_tentative(
+                item, info_t, use_z=True,
+                title=f"You may collapse with {_lc(worst['label'])} in {tc}",
+            ))
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
@@ -1412,7 +1436,13 @@ async def _detect_rating_walls(
             out.append(item)
         elif tentative is not None:
             info = _family_tentative(tests, t, n, RATING_WALL_MIN_GAMES)
-            tentative.append(_as_tentative(item, info))
+            tentative.append(_as_tentative(
+                item, info,
+                title=(
+                    f"Opponents rated {b['label']} may score better against you "
+                    "than their rating predicts"
+                ),
+            ))
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
@@ -1497,7 +1527,9 @@ async def _detect_color_asymmetry(
             p_value=p, p_needed=ALPHA, sample=fewest, sample_needed=COLOR_MIN_GAMES,
             unit="games per colour", two_sided=True,
         )
-        tentative.append(_as_tentative(item, info))
+        tentative.append(_as_tentative(
+            item, info, title=f"Your {weaker} repertoire may be underperforming",
+        ))
     return []
 
 
@@ -1623,7 +1655,9 @@ async def _detect_missed_wins(
         info = _tentative_evidence(
             p_value=p, p_needed=ALPHA, sample=n, sample_needed=MISSED_WINS_MIN_GAMES,
         )
-        tentative.append(_as_tentative(item, info))
+        tentative.append(_as_tentative(
+            item, info, title="You may be leaving winning positions on the board",
+        ))
     return []
 
 
@@ -1805,7 +1839,9 @@ async def _detect_blunder_pattern(
             p_value=p, p_needed=ALPHA, sample=total,
             sample_needed=BLUNDER_PATTERN_MIN_BLUNDERS, unit="blunders",
         )
-        tentative.append(_as_tentative(item, info))
+        tentative.append(_as_tentative(
+            item, info, title="Your blunders may be mostly hanging pieces",
+        ))
     return []
 
 
@@ -1938,7 +1974,9 @@ async def _detect_time_of_day(
         return [item]
     assert tentative is not None
     info_t = _family_tentative(tests, best, cm.games, TIME_OF_DAY_MIN_GAMES_IN_BUCKET)
-    tentative.append(_as_tentative(item, info_t, use_z=True))
+    tentative.append(_as_tentative(
+        item, info_t, use_z=True, title="You may play worse at certain hours",
+    ))
     return []
 
 
@@ -2066,7 +2104,9 @@ async def _detect_tilt(
         sample=min(len(post_loss), len(post_other)), sample_needed=TILT_MIN_SAMPLES_EACH,
         unit="games per group",
     )
-    tentative.append(_as_tentative(item, info, use_z=True))
+    tentative.append(_as_tentative(
+        item, info, use_z=True, title="You may play worse after a loss in the same session",
+    ))
     return []
 
 
@@ -2293,7 +2333,13 @@ async def _detect_endgame_pattern(
             out.append(item)
         elif tentative is not None:
             info = _family_tentative(tests, t, n, ENDGAME_PATTERN_MIN_REACHED)
-            tentative.append(_as_tentative(item, info))
+            tentative.append(_as_tentative(
+                item, info,
+                title=(
+                    f"{name} endings might be a weak spot: {rate * 100:.0f}% "
+                    "scored from a won position"
+                ),
+            ))
 
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
@@ -2394,7 +2440,9 @@ async def _detect_phase_vs_peer(
             out.append(item)
         elif tentative is not None:
             info_t = _family_tentative(tests, t, you.games, MIN_GAMES_FOR_CPL_TEST)
-            tentative.append(_as_tentative(item, info_t, use_z=True))
+            tentative.append(_as_tentative(
+                item, info_t, use_z=True, title=f"Opponents might outplay you in the {ph}",
+            ))
 
     out.sort(key=lambda r: r["score"], reverse=True)
     return out

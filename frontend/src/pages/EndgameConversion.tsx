@@ -13,6 +13,8 @@ import RangeTempoFilters from '../components/RangeTempoFilters'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import InfoTip from '../components/InfoTip'
+import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 import { colorIcon } from '../lib/format'
 
 function bucketLabel(bucket: string): string {
@@ -100,11 +102,14 @@ export default function EndgameConversion() {
 
       {summaryQuery.isLoading ? (
         <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+      ) : summaryQuery.isError ? (
+        <QueryError error={summaryQuery.error} onRetry={() => summaryQuery.refetch()} />
       ) : data.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>
-          No won endgames detected yet. Either no game in this range hit the
-          threshold, or analysis is still running.
-        </p>
+        <AnalysisEmpty playerId={id!}>
+          None of your analyzed games in this range and tempo reached a won
+          endgame (+2 or more for 4 plies in the endgame). Pick a wider range
+          or another tempo.
+        </AnalysisEmpty>
       ) : (
         <>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
@@ -208,6 +213,13 @@ export default function EndgameConversion() {
               </h2>
               {examplesQuery.isLoading ? (
                 <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+              ) : examplesQuery.isError ? (
+                <QueryError
+                  compact
+                  message="Could not load these games."
+                  error={examplesQuery.error}
+                  onRetry={() => examplesQuery.refetch()}
+                />
               ) : (examplesQuery.data ?? []).length === 0 ? (
                 <p style={{ color: 'var(--text-muted)' }}>No examples in this range.</p>
               ) : (

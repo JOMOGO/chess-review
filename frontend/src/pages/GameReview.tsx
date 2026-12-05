@@ -7,8 +7,9 @@ import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
   ReferenceArea, ReferenceDot,
 } from 'recharts'
-import { getGame } from '../api/client'
+import { getGame, isApiError } from '../api/client'
 import InfoTip from '../components/InfoTip'
+import QueryError from '../components/QueryError'
 
 const CLASS_COLORS: Record<string, string> = {
   best: '#22c55e',
@@ -298,7 +299,28 @@ export default function GameReview() {
   }, [gridEl])
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (!game) return <p className="text-red-400">Game not found</p>
+  if (query.isError && !isApiError(query.error, 404)) {
+    return (
+      <QueryError
+        message="Could not load this game."
+        error={query.error}
+        onRetry={() => query.refetch()}
+      />
+    )
+  }
+  if (!game) {
+    return (
+      <div className="py-10 text-center">
+        <p className="text-lg mb-2" style={{ color: 'var(--text-primary)' }}>Game not found</p>
+        <p className="text-sm mb-4" style={{ color: 'var(--text-secondary)' }}>
+          There is no game with this address in the local database.
+        </p>
+        <Link to={backTo} className="text-sm text-indigo-400 hover:text-indigo-300">
+          ← Back
+        </Link>
+      </div>
+    )
+  }
 
   const currentFen = positions[currentPly] || 'start'
   const userIsWhite = game.user_color === 'white'

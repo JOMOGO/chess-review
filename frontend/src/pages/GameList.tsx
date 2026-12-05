@@ -3,6 +3,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import { listGames, type GameListParams } from '../api/client'
+import QueryError from '../components/QueryError'
 
 const TIME_CLASSES = [
   { value: 'bullet', label: 'Bullet', icon: '⚡' },
@@ -145,6 +146,10 @@ export default function GameList() {
 
   const hasMultiFilters =
     timeClasses.length > 1 || colors.length > 1 || results.length > 1
+  const hasAnyFilter =
+    timeClasses.length > 0 || colors.length > 0 || results.length > 0
+    || !!opening || !!oppMin || !!oppMax || !!meMin || !!meMax || !!from || !!to
+    || analyzed !== 'all'
   // When multi-select is active we can't trust server total — show a hint.
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -282,7 +287,15 @@ export default function GameList() {
         <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
       )}
 
-      {query.data && (
+      {query.isError && (
+        <QueryError
+          message="Could not load your games."
+          error={query.error}
+          onRetry={() => query.refetch()}
+        />
+      )}
+
+      {query.data && !query.isError && (
         <>
           <div className="flex items-center justify-between mb-3 text-sm">
             <span style={{ color: 'var(--text-secondary)' }}>
@@ -384,7 +397,9 @@ export default function GameList() {
 
           {games.length === 0 && (
             <p style={{ color: 'var(--text-muted)' }}>
-              No games match the current filters.
+              {total === 0 && !hasAnyFilter
+                ? 'No games imported yet. Your games appear here once an import has downloaded them.'
+                : 'No games match the current filters.'}
             </p>
           )}
 

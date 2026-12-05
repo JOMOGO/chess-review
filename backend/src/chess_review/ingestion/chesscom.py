@@ -80,6 +80,10 @@ class ChessComClient:
     # Waits before each retry of a failed request (timeout, connection
     # error, 429, 5xx, unreadable body). Four attempts in total.
     retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
+    # The username check before a player is created has someone waiting on
+    # a form: one quick retry and a shorter timeout per attempt.
+    check_retry_delays: tuple[float, ...] = (1.0,)
+    check_timeout_s: float = 10.0
 
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(
@@ -91,25 +95,35 @@ class ChessComClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _get_json(self, url: str) -> Any:
+    async def _get_json(
+        self,
+        url: str,
+        retry_delays: tuple[float, ...] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
         """GET ``url`` and decode JSON, retrying transient failures.
 
         Raises ``httpx.HTTPStatusError`` at once for a non-retryable status
         (e.g. 404) and the last error once the retries are used up.
+        ``retry_delays``/``timeout`` default to the client's own settings.
         """
+        delays = self.retry_delays if retry_delays is None else retry_delays
         last_exc: Exception | None = None
-        for attempt in range(len(self.retry_delays) + 1):
+        for attempt in range(len(delays) + 1):
             if attempt:
-                delay = self.retry_delays[attempt - 1]
+                delay = delays[attempt - 1]
                 if isinstance(last_exc, httpx.HTTPStatusError):
                     delay = max(delay, _retry_after(last_exc.response))
                 logger.warning(
                     "chess.com request failed (%s); retry %d/%d in %.0fs: %s",
-                    _describe(last_exc), attempt, len(self.retry_delays), delay, url,
+                    _describe(last_exc), attempt, len(delays), delay, url,
                 )
                 await asyncio.sleep(delay)
             try:
-                resp = await self._client.get(url)
+                if timeout is None:
+                    resp = await self._client.get(url)
+                else:
+                    resp = await self._client.get(url, timeout=timeout)
             except httpx.TransportError as e:  # timeouts, connection errors
                 last_exc = e
                 continue
@@ -127,11 +141,21 @@ class ChessComClient:
         assert last_exc is not None
         raise last_exc
 
-    async def get_archives(self, username: str) -> list[str]:
-        """List monthly archive URLs for a player (oldest first)."""
+    async def get_archives(self, username: str, *, quick: bool = False) -> list[str]:
+        """List monthly archive URLs for a player (oldest first).
+
+        Raises ``PlayerNotFoundError`` when chess.com answers 404/410 (no such
+        or a closed account) and ``ChessComError`` when chess.com can't be
+        reached. ``quick`` uses the short retry/timeout of the username check.
+        """
         url = f"{BASE_URL}/player/{username}/games/archives"
         try:
-            data = await self._get_json(url)
+            if quick:
+                data = await self._get_json(
+                    url, retry_delays=self.check_retry_delays, timeout=self.check_timeout_s,
+                )
+            else:
+                data = await self._get_json(url)
         except httpx.HTTPStatusError as e:
             if e.response.status_code in (404, 410):
                 raise PlayerNotFoundError(
@@ -149,6 +173,16 @@ class ChessComClient:
             ) from e
         archives = data.get("archives", []) if isinstance(data, dict) else []
         return [a for a in archives if isinstance(a, str)]
+
+    async def check_player(self, username: str) -> None:
+        """Make sure chess.com knows ``username`` before a player is created.
+
+        The same request and error handling as the import's first step (the
+        archive list), so the check and the import agree on what an unknown
+        user is: ``PlayerNotFoundError`` for an unknown or closed account,
+        ``ChessComError`` when chess.com can't be reached right now.
+        """
+        await self.get_archives(username, quick=True)
 
     async def get_monthly_games(self, archive_url: str) -> list[dict[str, Any]]:
         """Download one month's games. Raises ``ChessComError`` when the

@@ -9,6 +9,7 @@ import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
@@ -27,7 +28,7 @@ export default function AccuracyTrend() {
   const data = query.data ?? []
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} />
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
 
   const withRolling = data.map((d, i) => {
@@ -71,7 +72,10 @@ export default function AccuracyTrend() {
       </div>
 
       {data.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>No analyzed games in this range yet.</p>
+        <AnalysisEmpty playerId={id!}>
+          No analyzed games in this range and tempo. Pick a wider range or
+          another tempo.
+        </AnalysisEmpty>
       ) : (
         <>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">

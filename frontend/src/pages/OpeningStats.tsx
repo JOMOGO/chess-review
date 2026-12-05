@@ -14,6 +14,7 @@ import { scoreColor, relativeDate } from '../lib/openings'
 import { colorIcon, resultIcon, resultColor } from '../lib/format'
 import WdlBar from '../components/WdlBar'
 import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 
 const MAX_LABEL_CHARS = 30
 const CHART_TOP_N = 12
@@ -181,7 +182,7 @@ export default function OpeningStats({
   }, [sorted, groupMode])
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
-  if (query.isError) return <QueryError error={query.error} />
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
 
   const chartData = sorted.slice(0, CHART_TOP_N).map((o) => ({
@@ -230,11 +231,11 @@ export default function OpeningStats({
       </div>
 
       {sorted.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>
+        <AnalysisEmpty playerId={playerId}>
           {minGames > 1
-            ? `No openings with at least ${minGames} games in this range. Try lowering the threshold.`
-            : "No openings to show yet. Either no analyzed games in this range, or chess.com didn't tag the openings."}
-        </p>
+            ? `No openings with at least ${minGames} analyzed games in this range and tempo. Try lowering the threshold.`
+            : "No openings to show in this range and tempo: either no analyzed games there, or chess.com didn't tag the openings."}
+        </AnalysisEmpty>
       ) : (
       <>
       <div
@@ -563,6 +564,16 @@ function OpeningGames({
       <div className="px-3 pb-3 text-xs" style={{ color: 'var(--text-muted)' }}>
         Loading games…
       </div>
+    )
+  }
+  if (q.isError) {
+    return (
+      <QueryError
+        compact
+        message="Could not load these games."
+        error={q.error}
+        onRetry={() => q.refetch()}
+      />
     )
   }
 

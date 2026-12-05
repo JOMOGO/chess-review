@@ -1,6 +1,7 @@
 """Player endpoints."""
 
 import asyncio
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -8,9 +9,12 @@ from sqlalchemy import ColumnElement, case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review.db import get_session
+from chess_review.ingestion.chesscom import ChessComClient, ChessComError, PlayerNotFoundError
 from chess_review.models import ImportJob, Player
 from chess_review.schemas import CreatePlayerRequest, ImportStatusResponse, PlayerOut
 from chess_review.taskqueue.tasks import ACTIVE_JOB_STATUSES, import_player_games
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/players", tags=["players"])
 
@@ -20,6 +24,19 @@ async def create_player(
     body: CreatePlayerRequest,
     session: AsyncSession = Depends(get_session),
 ) -> Player:
+    """Return the player with this username, creating it if needed.
+
+    A new player is only created once chess.com has confirmed the name
+    exists (the same archive-list request the import starts with), so a
+    typo leaves nothing behind:
+
+    * unknown or closed chess.com account: 422 with a readable ``detail``;
+    * chess.com unreachable: 502 with a readable ``detail``, unless
+      ``allow_unverified`` is set (the user chose to continue anyway).
+
+    A player that is already in the database is returned without asking
+    chess.com.
+    """
     lower = body.username.lower()
     stmt = select(Player).where(
         Player.provider == body.provider, Player.username_lower == lower
@@ -28,6 +45,19 @@ async def create_player(
     player = result.scalar_one_or_none()
     if player:
         return player
+
+    client = ChessComClient()
+    try:
+        await client.check_player(body.username)
+    except PlayerNotFoundError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except ChessComError as e:
+        if not body.allow_unverified:
+            raise HTTPException(status_code=502, detail=str(e)) from e
+        logger.warning("Creating player %s without a chess.com check: %s", body.username, e)
+    finally:
+        await client.close()
+
     player = Player(
         provider=body.provider,
         username=body.username,

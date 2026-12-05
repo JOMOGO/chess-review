@@ -17,6 +17,7 @@ import InfoTip from '../components/InfoTip'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { colorIcon, resultIcon } from '../lib/format'
 import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 
 export default function RatingPerformance() {
   const { id } = useParams<{ id: string }>()
@@ -33,7 +34,7 @@ export default function RatingPerformance() {
   const data = query.data ?? []
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} />
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
 
   const chartData = data.map((d) => ({
@@ -67,7 +68,10 @@ export default function RatingPerformance() {
       </div>
 
       {data.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>No analyzed games yet.</p>
+        <AnalysisEmpty playerId={id!}>
+          No analyzed games with a known opponent rating in this range and
+          tempo. Pick a wider range or another tempo.
+        </AnalysisEmpty>
       ) : (
         <>
           <div
@@ -178,6 +182,16 @@ function BucketGames({
       <div className="px-3 pb-3 text-xs" style={{ color: 'var(--text-muted)' }}>
         Loading…
       </div>
+    )
+  }
+  if (q.isError) {
+    return (
+      <QueryError
+        compact
+        message="Could not load these games."
+        error={q.error}
+        onRetry={() => q.refetch()}
+      />
     )
   }
 

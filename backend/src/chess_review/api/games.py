@@ -1,32 +1,25 @@
 """Game endpoints."""
 
 import uuid
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
 from chess_review.models import Game, GameMove, PositionEval
 
 router = APIRouter(tags=["games"])
 
 
-def _parse_dt(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-@router.get("/players/{player_id}/games")
+# 404 for an unknown player rather than an empty list.
+@router.get("/players/{player_id}/games", dependencies=[Depends(require_player)])
 async def list_games(
     player_id: uuid.UUID,
-    limit: int = Query(50, le=200),
+    # ge=1: SQLite treats a negative LIMIT as "no limit".
+    limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     time_class: str | None = None,
     user_color: str | None = None,
@@ -118,8 +111,8 @@ async def list_games(
             )
         )
 
-    pf = _parse_dt(played_from)
-    pt = _parse_dt(played_to)
+    pf = parse_timestamp(played_from, "played_from")
+    pt = parse_timestamp(played_to, "played_to")
     if pf is not None:
         filters.append(Game.played_at >= pf)
     if pt is not None:

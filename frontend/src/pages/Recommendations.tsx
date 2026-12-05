@@ -10,6 +10,8 @@ import {
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
+import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 
@@ -72,9 +74,11 @@ export default function Recommendations() {
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Computing…</p>
   if (query.isError)
     return (
-      <p style={{ color: 'var(--text-secondary)' }}>
-        Couldn't load recommendations.
-      </p>
+      <QueryError
+        message="Couldn't load recommendations."
+        error={query.error}
+        onRetry={() => query.refetch()}
+      />
     )
 
   const data = query.data!
@@ -124,13 +128,22 @@ export default function Recommendations() {
         />
       </div>
 
-      {data.message && (
+      {baseline.games === 0 ? (
+        // Nothing to rank: say why (nothing imported/analysed yet, or just
+        // nothing in this range/tempo) instead of "nothing broken".
+        <div className="mb-4">
+          <AnalysisEmpty playerId={id!}>
+            No analyzed games in this range and tempo, so there is nothing to
+            rank yet. Pick a wider range or another tempo.
+          </AnalysisEmpty>
+        </div>
+      ) : data.message && (
         <p className="mb-4" style={{ color: 'var(--text-muted)' }}>{data.message}</p>
       )}
 
       <Catalogue />
 
-      {recs.length === 0 ? (
+      {recs.length === 0 && baseline.games === 0 ? null : recs.length === 0 ? (
         <div
           className="rounded-lg p-6 border text-center"
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}

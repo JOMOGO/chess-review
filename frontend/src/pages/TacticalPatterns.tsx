@@ -11,6 +11,8 @@ import {
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
+import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 import { resultIcon } from '../lib/format'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
@@ -114,11 +116,13 @@ export default function TacticalPatterns() {
 
       {summaryQuery.isLoading ? (
         <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+      ) : summaryQuery.isError ? (
+        <QueryError error={summaryQuery.error} onRetry={() => summaryQuery.refetch()} />
       ) : data.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>
-          No tactical patterns detected yet. Import and analyze games first,
-          or pick a wider time range.
-        </p>
+        <AnalysisEmpty playerId={id!}>
+          No missed tactics found in your analyzed games for this range and
+          tempo. Pick a wider range or another tempo.
+        </AnalysisEmpty>
       ) : (
         <>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-6">
@@ -193,6 +197,13 @@ export default function TacticalPatterns() {
               </h2>
               {examplesQuery.isLoading ? (
                 <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+              ) : examplesQuery.isError ? (
+                <QueryError
+                  compact
+                  message="Could not load the examples."
+                  error={examplesQuery.error}
+                  onRetry={() => examplesQuery.refetch()}
+                />
               ) : (examplesQuery.data ?? []).length === 0 ? (
                 <p style={{ color: 'var(--text-muted)' }}>No examples in this range.</p>
               ) : (

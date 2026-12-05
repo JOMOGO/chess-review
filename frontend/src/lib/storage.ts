@@ -2,6 +2,7 @@ const PLAYER_KEY = 'chess_review_player'
 const IMPORT_KEY = 'chess_review_import'
 const IMPORT_EVENT = 'chess-review-import-changed'
 const TOAST_VISIBLE_KEY = 'chess_review_toast_visible'
+const PLAYER_EVENT = 'chess-review-player-changed'
 
 interface StoredPlayer {
   id: string
@@ -25,7 +26,25 @@ export function getStoredPlayer(): StoredPlayer | null {
 }
 
 export function setStoredPlayer(player: StoredPlayer): void {
+  const current = getStoredPlayer()
+  if (current?.id === player.id && current.username === player.username) return
   localStorage.setItem(PLAYER_KEY, JSON.stringify(player))
+  window.dispatchEvent(new Event(PLAYER_EVENT))
+}
+
+// The stored player no longer exists in the database (404): forget it and
+// any import that was being followed for it, so the app stops sending the
+// user to a dead dashboard.
+export function clearStoredPlayer(): void {
+  const current = getStoredPlayer()
+  localStorage.removeItem(PLAYER_KEY)
+  if (current && getStoredImport()?.playerId === current.id) setStoredImport(null)
+  window.dispatchEvent(new Event(PLAYER_EVENT))
+}
+
+export function onPlayerChanged(callback: () => void): () => void {
+  window.addEventListener(PLAYER_EVENT, callback)
+  return () => window.removeEventListener(PLAYER_EVENT, callback)
 }
 
 export function getStoredImport(): StoredImport | null {

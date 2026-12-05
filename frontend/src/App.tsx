@@ -1,5 +1,5 @@
-import { Routes, Route, Link, useNavigate } from 'react-router-dom'
-import { useEffect, useState } from 'react'
+import { Routes, Route, Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
 import PlayerImport from './pages/PlayerImport'
 import PlayerDashboard from './pages/PlayerDashboard'
 import GameList from './pages/GameList'
@@ -13,11 +13,14 @@ import RatingPerformance from './pages/RatingPerformance'
 import Recommendations from './pages/Recommendations'
 import TacticalPatterns from './pages/TacticalPatterns'
 import EndgameConversion from './pages/EndgameConversion'
+import NotFound from './pages/NotFound'
+import ErrorBoundary from './components/ErrorBoundary'
 import ImportToast from './components/ImportToast'
 import StartupScreen from './components/StartupScreen'
 import { useQuery } from '@tanstack/react-query'
-import { getHealth, startImport } from './api/client'
-import { getStoredPlayer, getStoredImport, setStoredImport, isToastVisible, setToastVisible, onImportChanged } from './lib/storage'
+import { getHealth, isApiError, startImport } from './api/client'
+import { getStoredPlayer, getStoredImport, setStoredImport, isToastVisible, setToastVisible, onImportChanged, clearStoredPlayer } from './lib/storage'
+import { useStoredPlayer } from './lib/usePlayerData'
 import { useTheme } from './lib/useTheme'
 
 // Set once we've kicked off the on-open import for this window. Lives in
@@ -44,6 +47,12 @@ let autoImportAfterJob = false
 // Waits until the backend has finished starting up (`ready`): before that
 // every API call is answered with 503.
 function useAutoImportOnOpen(ready: boolean) {
+  // Held in a ref: useNavigate's identity changes on every navigation and
+  // must not re-run the effect below.
+  const navigate = useNavigate()
+  const navigateRef = useRef(navigate)
+  useEffect(() => { navigateRef.current = navigate }, [navigate])
+
   useEffect(() => {
     if (!ready) return
     const attempt = () => {
@@ -57,8 +66,21 @@ function useAutoImportOnOpen(ready: boolean) {
           else autoImportAfterJob = true
           setStoredImport({ playerId: saved.id, jobId: job_id })
         })
-        .catch(() => {
-          // leave it — the Force import button is still available
+        .catch((e: unknown) => {
+          // The stored player is gone from the database: forget it and show
+          // the import page instead of a dead dashboard (the dashboard does
+          // the same when it gets the 404 first).
+          if (isApiError(e, 404)) {
+            clearStoredPlayer()
+            const path = window.location.pathname
+            if (path === '/' || path.startsWith(`/players/${saved.id}`)) {
+              navigateRef.current('/', {
+                replace: true,
+                state: { playerGone: true, username: saved.username },
+              })
+            }
+          }
+          // Otherwise leave it — the Force import button is still available.
           sessionStorage.setItem(AUTO_IMPORT_FLAG, '1')
         })
         .finally(() => { autoImportInFlight = false })
@@ -90,19 +112,28 @@ function useBackendReady() {
   }
 }
 
-function AppRoutes() {
-  const navigate = useNavigate()
+// `/` is the start page: the stored player's dashboard when there is one,
+// else the import page. `/import` always shows the import page (Switch
+// player), so choosing another player never bounces back.
+function Home() {
+  const saved = getStoredPlayer()
+  return saved ? <Navigate to={`/players/${saved.id}`} replace /> : <PlayerImport />
+}
 
-  useEffect(() => {
-    const saved = getStoredPlayer()
-    if (saved && window.location.pathname === '/') {
-      navigate(`/players/${saved.id}`, { replace: true })
-    }
-  }, [navigate])
+function AppRoutes() {
+  const location = useLocation()
+  const saved = useStoredPlayer()
 
   return (
+    // A crash while a page renders shows a message inside <main>; the
+    // navigation bar stays usable, and moving to another page resets it.
+    <ErrorBoundary
+      resetKey={location.pathname}
+      dashboardHref={saved ? `/players/${saved.id}` : '/'}
+    >
     <Routes>
-      <Route path="/" element={<PlayerImport />} />
+      <Route path="/" element={<Home />} />
+      <Route path="/import" element={<PlayerImport />} />
       <Route path="/players/:id" element={<PlayerDashboard />} />
       <Route path="/players/:id/games" element={<GameList />} />
       <Route path="/games/:id" element={<GameReview />} />
@@ -116,7 +147,9 @@ function AppRoutes() {
       <Route path="/players/:id/recommendations" element={<Recommendations />} />
       <Route path="/players/:id/tactics" element={<TacticalPatterns />} />
       <Route path="/players/:id/endgames" element={<EndgameConversion />} />
+      <Route path="*" element={<NotFound />} />
     </Routes>
+    </ErrorBoundary>
   )
 }
 
@@ -149,13 +182,23 @@ function App() {
 }
 
 function PlayerNav() {
-  const saved = getStoredPlayer()
+  const saved = useStoredPlayer()
+  const { pathname } = useLocation()
   if (!saved) return null
   return (
-    <Link to={`/players/${saved.id}`} style={{ color: 'var(--text-secondary)' }}
-      className="text-sm hover:opacity-80">
-      {saved.username}
-    </Link>
+    <span className="flex items-center gap-3 text-sm">
+      <Link to={`/players/${saved.id}`} style={{ color: 'var(--text-secondary)' }}
+        className="hover:opacity-80">
+        {saved.username}
+      </Link>
+      {pathname !== '/import' && (
+        <Link to="/import" style={{ color: 'var(--text-muted)' }}
+          className="text-xs hover:text-indigo-400"
+          title="Import or open another chess.com player">
+          Switch player
+        </Link>
+      )}
+    </span>
   )
 }
 

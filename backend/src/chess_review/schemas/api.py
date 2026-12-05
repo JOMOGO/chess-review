@@ -1,9 +1,11 @@
 """Pydantic request/response models for the API."""
 
+import re
 import uuid
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class HealthResponse(BaseModel):
@@ -28,9 +30,34 @@ class EngineRetryResponse(BaseModel):
     engine_error: str | None = None
 
 
+# Shape only: the name becomes part of a chess.com URL, so whitespace,
+# slashes and the like are refused. Deliberately lenient otherwise; whether
+# the account exists is chess.com's call (checked before the player is
+# created).
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,50}$")
+
+
 class CreatePlayerRequest(BaseModel):
-    provider: str = "chesscom"
+    # Only chess.com is supported; anything else is a 422.
+    provider: Literal["chesscom"] = "chesscom"
     username: str
+    # Create the player even though chess.com could not be reached to check
+    # the name (the user chose to continue). An unknown name is still refused
+    # whenever chess.com does answer.
+    allow_unverified: bool = False
+
+    @field_validator("username")
+    @classmethod
+    def _username_shape(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter a chess.com username.")
+        if not USERNAME_RE.fullmatch(value):
+            raise ValueError(
+                "A chess.com username has only letters, digits, '_' and '-' "
+                "(no spaces), and at most 50 characters."
+            )
+        return value
 
 
 class PlayerOut(BaseModel):

@@ -4,6 +4,21 @@ import { getImportStatus, getHealth, retryEngine, startImport } from '../api/cli
 import type { ImportStatus } from '../api/client'
 import { getStoredImport, getStoredPlayer, setStoredImport, onImportChanged, isToastVisible, setToastVisible } from '../lib/storage'
 import type { StoredImport } from '../lib/storage'
+import { invalidatePlayerData } from '../lib/refresh'
+
+// While a job runs, refresh what's on screen at a calm pace instead of on
+// every 1-second poll: game counts and lists at most every 10 s (only when
+// more games were downloaded), everything incl. the analysis pages at most
+// every 30 s (only when more games finished analysis). When the job ends
+// everything is refreshed.
+const COUNTS_REFRESH_MS = 10_000
+const ANALYSIS_REFRESH_MS = 30_000
+
+interface RefreshMark {
+  jobId: string | null
+  at: number
+  value: number
+}
 
 // A job that reached done/failed. Kept in component state so the result
 // (and any error) stays on screen after the stored import is cleared.
@@ -54,8 +69,9 @@ export default function ImportToast() {
         setRetryError(null)
         setStoredImport(null)
         if (s.status === 'failed' || s.error) setToastVisible(true)
-        queryClient.invalidateQueries({ queryKey: ['player', playerId] })
-        queryClient.invalidateQueries({ queryKey: ['games', playerId] })
+        // Every page of this player may have changed: counts, lists and all
+        // analysis (accuracy, recommendations, openings, ...).
+        invalidatePlayerData(queryClient, playerId, 'all')
       }
       return s
     },
@@ -113,15 +129,36 @@ export default function ImportToast() {
 
   const storedPlayerId = stored?.playerId
   const storedJobId = stored?.jobId
-  const hasStatus = !!status
   const importedGames = status?.imported_games
+  const analyzedGames = status?.analyzed_games
   const analyzedPositions = status?.analyzed_positions
+  // Changes on every poll, so the throttle below gets a chance each second
+  // to catch up on a change it held back.
+  const polledAt = query.dataUpdatedAt
 
+  const countsMark = useRef<RefreshMark>({ jobId: null, at: 0, value: 0 })
+  const analysisMark = useRef<RefreshMark>({ jobId: null, at: 0, value: 0 })
   useEffect(() => {
-    if (!storedPlayerId || !hasStatus) return
-    queryClient.invalidateQueries({ queryKey: ['player', storedPlayerId] })
-    queryClient.invalidateQueries({ queryKey: ['games', storedPlayerId] })
-  }, [importedGames, analyzedPositions, storedPlayerId, hasStatus, queryClient])
+    if (!storedPlayerId || !storedJobId || importedGames === undefined || analyzedGames === undefined) return
+    const now = Date.now()
+    const due = (mark: RefreshMark, value: number, interval: number) => {
+      if (mark.jobId !== storedJobId) {
+        // A new job: start from its current counters, nothing changed yet.
+        Object.assign(mark, { jobId: storedJobId, at: now, value })
+        return false
+      }
+      if (value === mark.value || now - mark.at < interval) return false
+      Object.assign(mark, { at: now, value })
+      return true
+    }
+    if (due(countsMark.current, importedGames, COUNTS_REFRESH_MS)) {
+      invalidatePlayerData(queryClient, storedPlayerId, 'counts')
+    }
+    if (due(analysisMark.current, analyzedGames, ANALYSIS_REFRESH_MS)) {
+      // 'all': game lists show which games are analysed, so they move too.
+      invalidatePlayerData(queryClient, storedPlayerId, 'all')
+    }
+  }, [polledAt, importedGames, analyzedGames, storedPlayerId, storedJobId, queryClient])
 
   // A clean "done" disappears by itself; failures and warnings stay until
   // dismissed.

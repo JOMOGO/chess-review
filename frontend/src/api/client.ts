@@ -1,15 +1,84 @@
 const BASE = '/api';
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`${res.status}: ${text}`);
+/**
+ * Every failed API call rejects with this. `message` is readable as is
+ * (FastAPI's `detail`, validation errors spelled out, or a plain sentence),
+ * so code that only shows `error.message` keeps working; `status` lets
+ * callers react to a specific case (404, 422, 502, ...).
+ */
+export class ApiError extends Error {
+  /** HTTP status; 0 when the backend could not be reached at all. */
+  readonly status: number;
+  /** FastAPI's `detail` when the response had one (a string, or a list of validation errors). */
+  readonly detail: unknown;
+
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
   }
-  return res.json();
+}
+
+/** True for an ApiError, optionally only for one HTTP status. */
+export function isApiError(error: unknown, status?: number): error is ApiError {
+  return error instanceof ApiError && (status === undefined || error.status === status);
+}
+
+// One readable line from FastAPI's `detail`: a string as is, a list of
+// validation errors as "field: message; ...".
+function describeDetail(detail: unknown): string | null {
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (!item || typeof item !== 'object' || !('msg' in item)) return null;
+        const msg = String(item.msg).replace(/^Value error, /, '');
+        const loc = 'loc' in item && Array.isArray(item.loc)
+          ? item.loc.filter((p: unknown) => p !== 'body' && p !== 'query' && p !== 'path').join('.')
+          : '';
+        return loc ? `${loc}: ${msg}` : msg;
+      })
+      .filter((p): p is string => !!p);
+    if (parts.length) return parts.join('; ');
+  }
+  return null;
+}
+
+function fallbackMessage(status: number): string {
+  if (status === 404) return 'Not found (HTTP 404).';
+  if (status === 503) return 'Chess Review is still starting up. Try again in a moment.';
+  if (status >= 500) return `The backend ran into an error (HTTP ${status}).`;
+  return `The request failed (HTTP ${status}).`;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      headers: { 'Content-Type': 'application/json' },
+      ...init,
+    });
+  } catch {
+    throw new ApiError(
+      0,
+      "Can't reach the Chess Review backend. If this keeps happening, restart the app.",
+    );
+  }
+  if (!res.ok) {
+    let detail: unknown;
+    try {
+      detail = (await res.json())?.detail;
+    } catch {
+      detail = undefined; // not JSON (e.g. a plain-text 500)
+    }
+    throw new ApiError(res.status, describeDetail(detail) ?? fallbackMessage(res.status), detail);
+  }
+  try {
+    return await res.json();
+  } catch {
+    throw new ApiError(res.status, 'The backend sent an unexpected response (not JSON).');
+  }
 }
 
 // Time-range filter shared by every insights call.
@@ -38,10 +107,28 @@ function buildQs(...parts: (string | undefined)[]): string {
 }
 
 // Players
-export function createPlayer(provider: string, username: string) {
+export type Provider = 'chesscom';
+
+// chess.com usernames: letters, digits, '_' and '-'. Same rule as the
+// backend (schemas/api.py::USERNAME_RE); whether the account exists is
+// checked against chess.com by the backend.
+export const USERNAME_PATTERN = /^[A-Za-z0-9_-]{1,50}$/;
+
+// Creates the player once chess.com confirms the username exists (or
+// returns the stored one). Rejects with ApiError 422 for an unknown name
+// and 502 when chess.com can't be reached; `allowUnverified` creates the
+// player anyway in that last case.
+export function createPlayer(
+  username: string,
+  opts?: { provider?: Provider; allowUnverified?: boolean },
+) {
   return request<Player>('/players', {
     method: 'POST',
-    body: JSON.stringify({ provider, username }),
+    body: JSON.stringify({
+      provider: opts?.provider ?? 'chesscom',
+      username,
+      allow_unverified: opts?.allowUnverified ?? false,
+    }),
   });
 }
 

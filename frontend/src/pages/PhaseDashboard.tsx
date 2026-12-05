@@ -8,6 +8,7 @@ import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
+import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { resultIcon, resultColor } from '../lib/format'
 import { useTimeRange } from '../lib/useTimeRange'
@@ -59,7 +60,7 @@ export default function PhaseDashboard() {
   })
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} />
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
   const data = query.data ?? []
 
@@ -88,9 +89,10 @@ export default function PhaseDashboard() {
       </div>
 
       {data.length === 0 ? (
-        <p style={{ color: 'var(--text-muted)' }}>
-          No data yet. Import and analyze games first.
-        </p>
+        <AnalysisEmpty playerId={id!}>
+          No analyzed games in this range and tempo. Pick a wider range or
+          another tempo.
+        </AnalysisEmpty>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-start">
           {data.map((d) => (
@@ -182,6 +184,13 @@ function PhaseColumn({
         </div>
         {examplesQuery.isLoading ? (
           <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        ) : examplesQuery.isError ? (
+          <QueryError
+            compact
+            message="Could not load the worst moves."
+            error={examplesQuery.error}
+            onRetry={() => examplesQuery.refetch()}
+          />
         ) : examples.length === 0 ? (
           <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
             No mistakes worse than inaccuracy in this range.

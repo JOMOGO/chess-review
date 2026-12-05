@@ -524,6 +524,61 @@ async def test_time_pressure_reports_one_pattern_per_tempo(mem_session: AsyncSes
     assert tentative == []
 
 
+_CAUTIOUS = ("may ", "might ", "Possible ", "Possibly ")
+
+
+async def test_tentative_title_is_cautious_and_confirmed_title_unchanged(
+    mem_session: AsyncSession,
+) -> None:
+    """A possible pattern has not passed the test, so its title says "may";
+    the same weakness once confirmed keeps its plain title and its id."""
+    pid, pos = await _player(mem_session)
+    await _rating_games(mem_session, pid, pos, ["loss"] * 12)
+    baseline = await rec._player_baseline(mem_session, pid, None)
+    tentative: list[dict] = []
+    assert await rec._detect_rating_walls(
+        mem_session, pid, baseline, since=None, tentative=tentative,
+    ) == []
+    (possible,) = tentative
+    assert possible["title"] == (
+        "Opponents rated 1600-1800 may score better against you than their rating predicts"
+    )
+
+    await _rating_games(mem_session, pid, pos, ["loss"] * 8, start=50)
+    baseline = await rec._player_baseline(mem_session, pid, None)
+    (confirmed,) = await rec._detect_rating_walls(mem_session, pid, baseline, since=None)
+    assert confirmed["title"] == (
+        "Opponents rated 1600-1800 score better against you than their rating predicts"
+    )
+    assert confirmed["id"] == possible["id"]
+    assert "layer" not in confirmed or confirmed["layer"] != "tentative"
+
+
+async def test_tentative_time_pressure_title_is_cautious(mem_session: AsyncSession) -> None:
+    pid, pos = await _player(mem_session)
+    for i in range(12):
+        await _game(mem_session, pid, pos, user_cpl=_vary(20, i, 5), clock_ms=150_000,
+                    played_at=T0 + timedelta(hours=i))
+    for i in range(10):
+        await _game(mem_session, pid, pos, user_cpl=_vary(40, i, 38), clock_ms=12_000,
+                    played_at=T0 + timedelta(days=1, hours=i))
+    tentative: list[dict] = []
+    await rec._detect_time_pressure(mem_session, pid, since=None, tentative=tentative)
+    (item,) = tentative
+    assert item["title"].startswith("You may collapse with ")
+    assert item["title"].endswith(" in blitz")
+
+
+def test_as_tentative_requires_a_title() -> None:
+    item = {"title": "You collapse", "summary": "s.", "evidence": {}, "trend": {}}
+    info = {"sample": 5, "sample_needed": 10, "sample_unit": "games", "p_value": 0.2}
+    with pytest.raises(TypeError):
+        rec._as_tentative(dict(item), info)  # type: ignore[call-arg]
+    out = rec._as_tentative(dict(item, evidence={}), info, title="You may collapse")
+    assert out["title"] == "You may collapse"
+    assert out["layer"] == "tentative" and "trend" not in out
+
+
 async def test_lower_sample_minimum_stays_out_of_the_family(mem_session: AsyncSession) -> None:
     """8 games (below the first layer's 10) can only be tentative, and do not
     count as a test in the first layer's correction."""
@@ -587,6 +642,10 @@ async def test_get_recommendations_returns_both_layers_apart(mem_session: AsyncS
     z_values = [r["evidence"]["tentative"]["z"] for r in out["tentative"]]
     assert z_values == sorted(z_values, reverse=True)
     assert out["totals"]["tentative_returned"] == len(out["tentative"])
+    # Every second-layer title is worded as a possibility, none as a verdict.
+    assert out["tentative"]
+    assert all(any(w in r["title"] for w in _CAUTIOUS) for r in out["tentative"])
+    assert not any(any(w in r["title"] for w in _CAUTIOUS) for r in out["recommendations"])
 
 
 async def test_prior_period_respects_tempo(mem_session: AsyncSession) -> None:

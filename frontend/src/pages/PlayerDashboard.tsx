@@ -1,12 +1,14 @@
-import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { useEffect, type ReactNode } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import { BookOpen, Clock, Crown, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
 import {
-  getPlayer, listGames, startImport,
+  listGames, startImport, isApiError,
   getAccuracyTrend,
 } from '../api/client'
-import { setStoredPlayer, setStoredImport, getStoredImport, onImportChanged } from '../lib/storage'
+import { setStoredPlayer, setStoredImport, getStoredImport, getStoredPlayer, clearStoredPlayer } from '../lib/storage'
+import { useAnalysisCoverage, useLastImport, usePlayer } from '../lib/usePlayerData'
+import QueryError from '../components/QueryError'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { colorIcon, resultIcon, resultLabel } from '../lib/format'
@@ -18,28 +20,39 @@ export default function PlayerDashboard() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
+  const navigate = useNavigate()
 
-  // Follows the stored import live: the toast clears it when the job ends,
-  // and Force import must become clickable again at that moment.
-  const [activeImportRunning, setActiveImportRunning] = useState(() => !!getStoredImport())
-  useEffect(() => onImportChanged(() => setActiveImportRunning(!!getStoredImport())), [])
+  // Counts and lists refresh while a job runs and when it ends: the
+  // ImportToast (the one poller of the job) invalidates them, throttled.
+  // useAnalysisCoverage re-renders when the stored import changes, so Force
+  // import becomes clickable again the moment the toast clears it.
+  const coverage = useAnalysisCoverage(id)
+  const importRunning = coverage.importRunning
+  // Force import is a separate job for any player; keep it disabled while
+  // one is being followed.
+  const anyImportRunning = !!getStoredImport()
 
-  const playerQuery = useQuery({
-    queryKey: ['player', id],
-    queryFn: async () => {
-      const p = await getPlayer(id!)
-      setStoredPlayer({ id: p.id, username: p.username })
-      return p
-    },
-    enabled: !!id,
-    staleTime: activeImportRunning ? 0 : 5 * 60 * 1000,
-  })
+  const playerQuery = usePlayer(id)
+  const player = playerQuery.data
+  const playerGone = isApiError(playerQuery.error, 404)
+
+  useEffect(() => {
+    if (player) setStoredPlayer({ id: player.id, username: player.username })
+  }, [player])
+
+  // The stored player no longer exists: forget it and show the import page
+  // instead of sending the user here on every start.
+  useEffect(() => {
+    const saved = getStoredPlayer()
+    if (!playerGone || !saved || saved.id !== id) return
+    clearStoredPlayer()
+    navigate('/', { replace: true, state: { playerGone: true, username: saved.username } })
+  }, [playerGone, id, navigate])
 
   const gamesQuery = useQuery({
     queryKey: ['games', id, { limit: 5 }],
     queryFn: () => listGames(id!, { limit: 5 }),
     enabled: !!id,
-    staleTime: activeImportRunning ? 0 : 5 * 60 * 1000,
   })
 
   const trendQuery = useQuery({
@@ -59,17 +72,73 @@ export default function PlayerDashboard() {
     },
   })
 
-  const player = playerQuery.data
   const games = gamesQuery.data
   const trend = trendQuery.data ?? []
 
+  // Only needed to explain an empty dashboard (did the last import fail?).
+  const noGames = player?.total_games_imported === 0
+  const lastImportQuery = useLastImport(id, noGames && !importRunning)
+
   if (playerQuery.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (!player) return <p className="text-red-400">Player not found</p>
+  if (playerGone) {
+    return (
+      <div className="py-10 text-center">
+        <p className="text-lg mb-2" style={{ color: 'var(--text-primary)' }}>Player not found</p>
+        <p className="text-sm mb-4" style={{ color: 'var(--text-secondary)' }}>
+          There is no player with this address in the local database.
+        </p>
+        <Link to="/import" className="text-sm text-indigo-400 hover:text-indigo-300">
+          Import a player
+        </Link>
+      </div>
+    )
+  }
+  if (playerQuery.isError || !player) {
+    return (
+      <QueryError
+        message="Could not load this player."
+        error={playerQuery.error}
+        onRetry={() => playerQuery.refetch()}
+      />
+    )
+  }
 
   // The player's total; the toast refreshes the player query while an
   // import runs. (A job's own counters only cover the games that job
   // handles, which after the first import is usually just a few.)
   const totalGames = player.total_games_imported
+  const analyzedGames = coverage.analyzedGames
+  const lastImport = lastImportQuery.data
+
+  // One or two sentences on why the cards are empty, and what to do.
+  let emptyNote: ReactNode = null
+  if (totalGames === 0) {
+    if (importRunning) {
+      emptyNote = 'Importing your games from chess.com. The numbers below fill in as games are downloaded and analyzed; the panel at the top right shows the progress.'
+    } else if (lastImport?.status === 'failed') {
+      emptyNote = (
+        <>
+          The last import failed: {lastImport.error || 'unknown error.'} Use
+          Force import to try again, or{' '}
+          <Link to="/import" className="text-indigo-400 hover:text-indigo-300">switch player</Link>{' '}
+          if the username is wrong.
+        </>
+      )
+    } else if (lastImport?.status === 'done' && lastImport.error) {
+      // Finished, but with a warning (e.g. months that could not be downloaded).
+      emptyNote = <>The last import found no games: {lastImport.error} Use Force import to try again.</>
+    } else if (lastImport?.status === 'done') {
+      emptyNote = 'chess.com has no finished games for this account yet. Once you have played some, use Force import to fetch them.'
+    } else {
+      emptyNote = 'No games imported yet. Use Force import to download your games from chess.com.'
+    }
+  } else if (analyzedGames === 0) {
+    emptyNote = importRunning
+      ? `Your ${totalGames} games are being analyzed. The numbers below fill in as each game finishes.`
+      : `None of your ${totalGames} games has been analyzed yet. Analysis runs by itself while Stockfish is available; the status panel at the top right says if it isn't.`
+  } else if (analyzedGames !== undefined && trendQuery.isSuccess && trend.length === 0) {
+    emptyNote = 'No analyzed games in this range or tempo. Pick a wider range or another tempo.'
+  }
 
   const avgAccuracy = trend.length > 0
     ? Math.round((trend.reduce((s, d) => s + d.accuracy, 0) / trend.length) * 10) / 10
@@ -94,7 +163,7 @@ export default function PlayerDashboard() {
         </div>
         <button
           onClick={() => forceImportMutation.mutate()}
-          disabled={forceImportMutation.isPending || activeImportRunning}
+          disabled={forceImportMutation.isPending || anyImportRunning}
           title="Check your whole chess.com history and download any games that aren't already in your local database. Existing games are left untouched."
           className="px-4 py-2 border rounded-lg text-sm
                      hover:border-indigo-500 disabled:opacity-40 transition-colors"
@@ -116,6 +185,28 @@ export default function PlayerDashboard() {
           onTimeClassChange={setTimeClass}
         />
       </div>
+
+      {forceImportMutation.isError && (
+        <p className="text-red-400 text-sm mb-3">
+          Could not start the import: {forceImportMutation.error.message}
+        </p>
+      )}
+
+      {trendQuery.isError ? (
+        <QueryError
+          compact
+          message="Could not load your accuracy figures."
+          error={trendQuery.error}
+          onRetry={() => trendQuery.refetch()}
+        />
+      ) : emptyNote && (
+        <div
+          className="rounded-lg border p-4 mb-4 text-sm"
+          style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+        >
+          {emptyNote}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
         <SummaryCard
@@ -199,16 +290,31 @@ export default function PlayerDashboard() {
         <NavCard to={`/players/${id}/endgames`} Icon={Crown} label="Endgames" desc="Conversion of won endgames" />
       </div>
 
-      {games && games.games.length > 0 && (
-        <div>
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Recent Games
-            </h2>
+      <div>
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+            Recent Games
+          </h2>
+          {games && games.games.length > 0 && (
             <Link to={`/players/${id}/games`} className="text-sm text-indigo-400 hover:text-indigo-300">
               View all →
             </Link>
-          </div>
+          )}
+        </div>
+        {gamesQuery.isError ? (
+          <QueryError
+            compact
+            message="Could not load your recent games."
+            error={gamesQuery.error}
+            onRetry={() => gamesQuery.refetch()}
+          />
+        ) : gamesQuery.isLoading ? (
+          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        ) : !games || games.games.length === 0 ? (
+          <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
+            {importRunning ? 'Your games appear here as they are downloaded.' : 'No games yet.'}
+          </p>
+        ) : (
           <div className="space-y-1.5">
             {games.games.map((g) => (
               <Link
@@ -244,8 +350,8 @@ export default function PlayerDashboard() {
               </Link>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   )
 }
