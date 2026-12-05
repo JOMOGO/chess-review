@@ -21,7 +21,11 @@ from chess_review.migrations import run_migrations
 from chess_review.models import Game
 from chess_review.schemas import HealthResponse
 from chess_review.taskqueue.manager import TaskManager
-from chess_review.taskqueue.tasks import reanalyze_player
+from chess_review.taskqueue.tasks import (
+    create_reanalysis_job,
+    fail_interrupted_jobs,
+    reanalyze_player,
+)
 from chess_review.util.paths import get_static_dir
 
 from chess_review.util.paths import get_app_data_dir
@@ -52,6 +56,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # or analyzes games.
     db_version = await run_migrations(engine)
     logger.info("Database at migration version %d", db_version)
+
+    # Nothing runs yet, so any job still marked pending/running was cut off
+    # when the app last closed. Close those rows before recovery is planned
+    # (and before the API can report them as active).
+    n_interrupted = await fail_interrupted_jobs()
+    if n_interrupted:
+        logger.info("Marked %d interrupted import job(s) as failed", n_interrupted)
 
     # Auto-detect worker count. Leave 2 cores free for the user (browser,
     # OS, IDE) so analysis doesn't freeze the machine, then run one worker
@@ -94,7 +105,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Recover analysis for any games whose previous session was interrupted —
     # app killed mid-analysis, Stockfish crashed, etc. One reanalysis task
-    # per affected player so the toast shows progress.
+    # per affected player so the toast shows progress. The job row is created
+    # before the API serves requests, so the on-open import from the frontend
+    # gets this job back instead of starting a second one (see start_import);
+    # the per-player lock in tasks.py keeps them apart regardless.
     if sf.available:
         async with async_session() as session:
             rows = (await session.execute(
@@ -107,7 +121,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "Recovering %d unanalyzed game(s) for player %s",
                 count, player_id,
             )
-            await tm.enqueue(reanalyze_player, str(player_id), sf_pool=sf)
+            job_id = await create_reanalysis_job(player_id, count)
+            await tm.enqueue(reanalyze_player, str(player_id), sf_pool=sf, job_id=str(job_id))
 
     yield
 

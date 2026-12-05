@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -12,8 +13,74 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.chess.com/pub"
 
+# Upper bound for a server-supplied Retry-After, so one 429 can't stall the
+# import for minutes.
+_MAX_RETRY_AFTER_S = 30.0
+
+Month = tuple[int, int]  # (year, month)
+
+
+class ChessComError(Exception):
+    """A chess.com request failed; ``str(exc)`` is readable for the user."""
+
+
+class PlayerNotFoundError(ChessComError):
+    """chess.com has no (open) account with this username."""
+
+
+@dataclass
+class FetchResult:
+    """Games from the selected monthly archives, newest month first."""
+
+    games: list[dict[str, Any]] = field(default_factory=list)
+    # "YYYY/MM" of months that could not be downloaded, oldest first.
+    skipped_months: list[str] = field(default_factory=list)
+    months_requested: int = 0
+
+
+def archive_month(url: str) -> Month | None:
+    """(year, month) of a monthly archive URL (``.../games/2024/05``), or
+    ``None`` when the URL doesn't end that way."""
+    parts = url.rstrip("/").split("/")
+    if len(parts) < 2:
+        return None
+    try:
+        year, month = int(parts[-2]), int(parts[-1])
+    except ValueError:
+        return None
+    if not 1 <= month <= 12:
+        return None
+    return year, month
+
+
+def select_archives(archives: list[str], since: Month | None) -> list[str]:
+    """Archive URLs from month ``since`` on (inclusive); all of them when
+    ``since`` is None. URLs whose month can't be read are always kept, so an
+    unexpected URL format means fetching too much rather than too little."""
+    if since is None:
+        return list(archives)
+    selected: list[str] = []
+    for url in archives:
+        month = archive_month(url)
+        if month is None or month >= since:
+            selected.append(url)
+    return selected
+
+
+def _month_label(url: str) -> str:
+    month = archive_month(url)
+    return f"{month[0]:04d}/{month[1]:02d}" if month else url
+
+
+def _is_retryable_status(status: int) -> bool:
+    return status == 429 or status >= 500
+
 
 class ChessComClient:
+    # Waits before each retry of a failed request (timeout, connection
+    # error, 429, 5xx, unreadable body). Four attempts in total.
+    retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
+
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(
             timeout=30.0,
@@ -24,57 +91,142 @@ class ChessComClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def _get_json(self, url: str) -> Any:
+        """GET ``url`` and decode JSON, retrying transient failures.
+
+        Raises ``httpx.HTTPStatusError`` at once for a non-retryable status
+        (e.g. 404) and the last error once the retries are used up.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(len(self.retry_delays) + 1):
+            if attempt:
+                delay = self.retry_delays[attempt - 1]
+                if isinstance(last_exc, httpx.HTTPStatusError):
+                    delay = max(delay, _retry_after(last_exc.response))
+                logger.warning(
+                    "chess.com request failed (%s); retry %d/%d in %.0fs: %s",
+                    _describe(last_exc), attempt, len(self.retry_delays), delay, url,
+                )
+                await asyncio.sleep(delay)
+            try:
+                resp = await self._client.get(url)
+            except httpx.TransportError as e:  # timeouts, connection errors
+                last_exc = e
+                continue
+            if _is_retryable_status(resp.status_code):
+                last_exc = httpx.HTTPStatusError(
+                    f"HTTP {resp.status_code}", request=resp.request, response=resp,
+                )
+                continue
+            resp.raise_for_status()
+            try:
+                return resp.json()
+            except ValueError as e:  # truncated / non-JSON body
+                last_exc = e
+                continue
+        assert last_exc is not None
+        raise last_exc
+
     async def get_archives(self, username: str) -> list[str]:
-        """List monthly archive URLs for a player."""
-        resp = await self._client.get(f"{BASE_URL}/player/{username}/games/archives")
-        resp.raise_for_status()
-        return resp.json()["archives"]
+        """List monthly archive URLs for a player (oldest first)."""
+        url = f"{BASE_URL}/player/{username}/games/archives"
+        try:
+            data = await self._get_json(url)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in (404, 410):
+                raise PlayerNotFoundError(
+                    f"chess.com user '{username}' was not found. "
+                    "Check the spelling of the username."
+                ) from e
+            raise ChessComError(
+                f"Could not load the game archive list from chess.com ({_describe(e)}). "
+                "Try again later."
+            ) from e
+        except (httpx.HTTPError, ValueError) as e:
+            raise ChessComError(
+                f"Could not reach chess.com ({_describe(e)}). "
+                "Check your internet connection and try again."
+            ) from e
+        archives = data.get("archives", []) if isinstance(data, dict) else []
+        return [a for a in archives if isinstance(a, str)]
 
     async def get_monthly_games(self, archive_url: str) -> list[dict[str, Any]]:
-        """Download one month's games from an archive URL."""
+        """Download one month's games. Raises ``ChessComError`` when the
+        month can't be downloaded after the retries."""
         try:
-            resp = await self._client.get(archive_url)
-            if resp.status_code == 429:
-                logger.warning("Rate limited, sleeping 5s")
-                await asyncio.sleep(5)
-                resp = await self._client.get(archive_url)
-            resp.raise_for_status()
-            return resp.json().get("games", [])
-        except httpx.HTTPStatusError:
-            logger.exception("Failed to fetch archive %s", archive_url)
-            return []
+            data = await self._get_json(archive_url)
+        except (httpx.HTTPError, ValueError) as e:
+            raise ChessComError(
+                f"could not download {_month_label(archive_url)}: {_describe(e)}"
+            ) from e
+        games = data.get("games", []) if isinstance(data, dict) else []
+        return [g for g in games if isinstance(g, dict)]
 
-    async def get_all_games(self, username: str) -> list[dict[str, Any]]:
-        """Fetch every game newest-month-first, using bounded-parallel
-        archive fetches so the full count is known before the importer
-        starts processing.
+    async def get_games(self, username: str, since: Month | None = None) -> FetchResult:
+        """Fetch the games of every monthly archive from ``since`` on (all
+        archives when ``since`` is None), newest month first.
 
-        Trade-off vs. streaming: we wait for every archive before returning,
-        but at concurrency 3 that's ~1/3 the sequential time and lets the
-        importer set ``total_games`` exactly once. Progress UI shows a
-        real ratio instead of a moving estimate.
+        Archives are fetched bounded-parallel up front so the importer knows
+        the total before it processes any game. A month that still fails
+        after the retries is skipped and listed in ``skipped_months``; the
+        rest of the import goes on. Failing to get the archive list itself
+        raises ``ChessComError`` (``PlayerNotFoundError`` for an unknown
+        username), since nothing can be imported then.
 
         Order: newest-month-first; within a month, newest game first.
-        Strict global newest-first across month boundaries is not
-        preserved (a late-March game can show after an early-April one),
-        which matches the previous streaming behaviour.
         """
-        archives = list(reversed(await self.get_archives(username)))
+        all_archives = await self.get_archives(username)
+        archives = list(reversed(select_archives(all_archives, since)))
+        result = FetchResult(months_requested=len(archives))
         if not archives:
-            return []
-        logger.info("Found %d archives for %s (newest first)", len(archives), username)
+            return result
+        logger.info(
+            "Fetching %d of %d archives for %s (newest first)",
+            len(archives), len(all_archives), username,
+        )
 
         sem = asyncio.Semaphore(3)
 
-        async def _fetch(idx: int, url: str) -> tuple[int, list[dict[str, Any]]]:
+        async def _fetch(idx: int, url: str) -> tuple[int, list[dict[str, Any]] | None]:
             async with sem:
-                games = await self.get_monthly_games(url)
+                try:
+                    games = await self.get_monthly_games(url)
+                except ChessComError as e:
+                    logger.warning("Skipping archive month: %s", e)
+                    return idx, None
                 logger.info(
                     "Archive %d/%d: %d games", idx + 1, len(archives), len(games),
                 )
                 return idx, games
 
-        results = await asyncio.gather(*[_fetch(i, u) for i, u in enumerate(archives)])
-        results.sort(key=lambda r: r[0])
-        return [g for _, archive in results for g in reversed(archive)]
+        fetched = await asyncio.gather(*[_fetch(i, u) for i, u in enumerate(archives)])
+        fetched.sort(key=lambda r: r[0])
+        for idx, games in fetched:
+            if games is None:
+                result.skipped_months.append(_month_label(archives[idx]))
+            else:
+                result.games.extend(reversed(games))
+        result.skipped_months.reverse()  # oldest first
+        return result
 
+
+def _retry_after(resp: httpx.Response) -> float:
+    raw = resp.headers.get("Retry-After", "")
+    try:
+        return min(max(float(raw), 0.0), _MAX_RETRY_AFTER_S)
+    except ValueError:
+        return 0.0
+
+
+def _describe(exc: BaseException | None) -> str:
+    if exc is None:
+        return "unknown error"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timed out"
+    if isinstance(exc, httpx.TransportError):
+        return "connection failed"
+    if isinstance(exc, ValueError):
+        return "unreadable response"
+    return type(exc).__name__

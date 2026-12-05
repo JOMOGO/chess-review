@@ -24,20 +24,48 @@ import { useTheme } from './lib/theme'
 // in-app navigation or React StrictMode double-mounts.
 const AUTO_IMPORT_FLAG = 'chess_review_auto_import_done'
 
+// Module-level so React StrictMode's double mount can't send two requests.
+let autoImportInFlight = false
+// The backend handed back a job that was already running instead of
+// starting the import; try again once that job has ended.
+let autoImportAfterJob = false
+
 // Pull any new games from chess.com automatically when the app opens. The
-// backend skips games already in the local DB (see taskqueue/tasks.py
-// duplicate check), so this is cheap when nothing is new. The ImportToast
-// reacts to setStoredImport() and shows progress on its own.
+// backend only fetches the months since the previous import and skips games
+// already in the local DB, so this is cheap when nothing is new. If a job is
+// already running for the player (e.g. the startup re-analysis), the backend
+// returns that job (`started: false`) instead of starting a second one; we
+// show it and start the real import as soon as it has finished, so a game
+// that keeps failing analysis can't block new games forever. A leftover
+// stored import from an earlier session must not block this either. The
+// ImportToast reacts to setStoredImport() and shows progress on its own.
 function useAutoImportOnOpen() {
   useEffect(() => {
-    if (sessionStorage.getItem(AUTO_IMPORT_FLAG)) return
-    const saved = getStoredPlayer()
-    if (!saved) return            // nothing imported yet — first run uses the import page
-    if (getStoredImport()) return // an import is already in flight; don't double up
-    sessionStorage.setItem(AUTO_IMPORT_FLAG, '1')
-    startImport(saved.id)
-      .then(({ job_id }) => setStoredImport({ playerId: saved.id, jobId: job_id }))
-      .catch(() => { /* leave it — the Force import button is still available */ })
+    const attempt = () => {
+      if (autoImportInFlight || sessionStorage.getItem(AUTO_IMPORT_FLAG)) return
+      const saved = getStoredPlayer()
+      if (!saved) return            // nothing imported yet — first run uses the import page
+      autoImportInFlight = true
+      startImport(saved.id)
+        .then(({ job_id, started }) => {
+          if (started) sessionStorage.setItem(AUTO_IMPORT_FLAG, '1')
+          else autoImportAfterJob = true
+          setStoredImport({ playerId: saved.id, jobId: job_id })
+        })
+        .catch(() => {
+          // leave it — the Force import button is still available
+          sessionStorage.setItem(AUTO_IMPORT_FLAG, '1')
+        })
+        .finally(() => { autoImportInFlight = false })
+    }
+    attempt()
+    // The toast clears the stored import when a job ends.
+    return onImportChanged(() => {
+      if (autoImportAfterJob && !getStoredImport()) {
+        autoImportAfterJob = false
+        attempt()
+      }
+    })
   }, [])
 }
 

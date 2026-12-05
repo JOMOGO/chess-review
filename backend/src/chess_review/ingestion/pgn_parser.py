@@ -28,6 +28,17 @@ def parse_clock_comment(comment: str) -> int | None:
     return int((hours * 3600 + minutes * 60 + seconds) * 1000)
 
 
+def chesscom_game_id(raw: dict[str, Any]) -> str:
+    """``provider_game_id`` of a chess.com API game dict: the last segment of
+    its URL, or its ``end_time`` when there is no URL.
+
+    The importer also uses this to recognise games that are already stored
+    without parsing their PGN, so this is the only place it may be derived.
+    """
+    url = raw.get("url", "")
+    return url.split("/")[-1] if url else str(raw.get("end_time", ""))
+
+
 def parse_chesscom_game(
     raw: dict[str, Any], target_username: str
 ) -> dict[str, Any] | None:
@@ -77,9 +88,7 @@ def parse_chesscom_game(
     # Parse date
     played_at = _parse_datetime(raw.get("end_time"), headers)
 
-    # Provider game ID from the URL
-    url = raw.get("url", "")
-    provider_game_id = url.split("/")[-1] if url else str(raw.get("end_time", ""))
+    provider_game_id = chesscom_game_id(raw)
 
     # Walk moves
     moves_data: list[dict[str, Any]] = []

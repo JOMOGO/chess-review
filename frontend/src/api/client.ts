@@ -36,8 +36,12 @@ export function getPlayer(id: string) {
   return request<Player>(`/players/${id}`);
 }
 
-export function startImport(playerId: string) {
-  return request<{ job_id: string }>(`/players/${playerId}/import`, {
+// Starts an import, or returns the job that is already running for this
+// player (`started: false`). `full` re-reads every chess.com month instead
+// of only the months since the previous import.
+export function startImport(playerId: string, opts?: { full?: boolean }) {
+  const query = opts?.full ? '?full=true' : '';
+  return request<{ job_id: string; started: boolean }>(`/players/${playerId}/import${query}`, {
     method: 'POST',
   });
 }

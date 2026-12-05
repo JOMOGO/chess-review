@@ -1,11 +1,12 @@
+import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import { BookOpen, Clock, Crown, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
 import {
-  getPlayer, listGames, startImport, getImportStatus,
+  getPlayer, listGames, startImport,
   getAccuracyTrend,
 } from '../api/client'
-import { setStoredPlayer, setStoredImport, getStoredImport } from '../lib/storage'
+import { setStoredPlayer, setStoredImport, getStoredImport, onImportChanged } from '../lib/storage'
 import { useTimeRange } from '../lib/useTimeRange'
 import { colorIcon, resultIcon, resultLabel } from '../lib/format'
 import TimeRangeFilter from '../components/TimeRangeFilter'
@@ -16,7 +17,10 @@ export default function PlayerDashboard() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
 
-  const activeImportRunning = !!getStoredImport()
+  // Follows the stored import live: the toast clears it when the job ends,
+  // and Force import must become clickable again at that moment.
+  const [activeImportRunning, setActiveImportRunning] = useState(() => !!getStoredImport())
+  useEffect(() => onImportChanged(() => setActiveImportRunning(!!getStoredImport())), [])
 
   const playerQuery = useQuery({
     queryKey: ['player', id],
@@ -42,21 +46,15 @@ export default function PlayerDashboard() {
     enabled: !!id,
   })
 
-  // "Force import" walks the chess.com archives and pulls in any game that
-  // isn't already in the local DB. Existing games are left alone (see the
-  // duplicate check in backend taskqueue/tasks.py::_import_games).
+  // "Force import" is a full import: it walks every chess.com archive month
+  // (the automatic import on open only reads the months since the last
+  // import) and pulls in any game that isn't already in the local DB.
+  // Existing games are left alone (see taskqueue/tasks.py::_import_games).
   const forceImportMutation = useMutation({
     mutationFn: async () => {
-      const { job_id } = await startImport(id!)
-      setStoredImport({ playerId: id!, jobId: job_id })
+      const { job_id } = await startImport(id!, { full: true })
+      setStoredImport({ playerId: id!, jobId: job_id, full: true })
     },
-  })
-
-  const importQuery = useQuery({
-    queryKey: ['importStatus', id],
-    queryFn: () => getImportStatus(id!),
-    enabled: !!id && activeImportRunning,
-    refetchInterval: 2000,
   })
 
   const player = playerQuery.data
@@ -66,7 +64,10 @@ export default function PlayerDashboard() {
   if (playerQuery.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
   if (!player) return <p className="text-red-400">Player not found</p>
 
-  const totalGames = importQuery.data?.imported_games ?? player.total_games_imported
+  // The player's total; the toast refreshes the player query while an
+  // import runs. (A job's own counters only cover the games that job
+  // handles, which after the first import is usually just a few.)
+  const totalGames = player.total_games_imported
 
   const avgAccuracy = trend.length > 0
     ? Math.round((trend.reduce((s, d) => s + d.accuracy, 0) / trend.length) * 10) / 10
@@ -92,7 +93,7 @@ export default function PlayerDashboard() {
         <button
           onClick={() => forceImportMutation.mutate()}
           disabled={forceImportMutation.isPending || activeImportRunning}
-          title="Download any games on chess.com that aren't already in your local database. Existing games are left untouched."
+          title="Check your whole chess.com history and download any games that aren't already in your local database. Existing games are left untouched."
           className="px-4 py-2 border rounded-lg text-sm
                      hover:border-indigo-500 disabled:opacity-40 transition-colors"
           style={{

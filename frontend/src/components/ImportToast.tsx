@@ -1,12 +1,24 @@
 import { useEffect, useState, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { getImportStatus, getHealth } from '../api/client'
+import { getImportStatus, getHealth, startImport } from '../api/client'
+import type { ImportStatus } from '../api/client'
 import { getStoredImport, setStoredImport, onImportChanged, isToastVisible, setToastVisible } from '../lib/storage'
 import type { StoredImport } from '../lib/storage'
+
+// A job that reached done/failed. Kept in component state so the result
+// (and any error) stays on screen after the stored import is cleared.
+interface FinishedJob {
+  playerId: string
+  full: boolean
+  status: ImportStatus
+}
 
 export default function ImportToast() {
   const [stored, setStored] = useState<StoredImport | null>(getStoredImport)
   const [visible, setVisible] = useState(isToastVisible)
+  const [finished, setFinished] = useState<FinishedJob | null>(null)
+  const [retrying, setRetrying] = useState(false)
+  const [retryError, setRetryError] = useState<string | null>(null)
   const queryClient = useQueryClient()
   const prevPositions = useRef(0)
   const prevTime = useRef(0)
@@ -17,13 +29,36 @@ export default function ImportToast() {
   const trackedJobId = useRef<string | null>(null)
 
   useEffect(() => onImportChanged(() => {
-    setStored(getStoredImport())
+    const next = getStoredImport()
+    setStored(next)
     setVisible(isToastVisible())
+    if (next) setFinished(null)  // a new job replaces the old result
   }), [])
 
   const query = useQuery({
-    queryKey: ['importStatus', stored?.playerId],
-    queryFn: () => getImportStatus(stored!.playerId),
+    // jobId in the key: a new job must not reuse the previous job's cached
+    // final status (that would end the new one immediately).
+    queryKey: ['importStatus', stored?.playerId, stored?.jobId],
+    queryFn: async () => {
+      const { playerId, jobId, full = false } = stored!
+      const s = await getImportStatus(playerId)
+      // A newer job was stored while this request was in flight (e.g. the
+      // on-open import replacing a leftover entry): leave it alone.
+      if (getStoredImport()?.jobId !== jobId) return s
+      // When the job ends (done or failed), keep a copy for display and
+      // clear the stored import right away, so the auto-import and Force
+      // import are never blocked by a finished job. A failure or a warning
+      // pops the toast open even if it was minimized.
+      if (s && (s.status === 'done' || s.status === 'failed')) {
+        setFinished({ playerId, full, status: s })
+        setRetryError(null)
+        setStoredImport(null)
+        if (s.status === 'failed' || s.error) setToastVisible(true)
+        queryClient.invalidateQueries({ queryKey: ['player', playerId] })
+        queryClient.invalidateQueries({ queryKey: ['games', playerId] })
+      }
+      return s
+    },
     enabled: !!stored,
     refetchInterval: (q) => {
       const s = q.state.data?.status
@@ -51,12 +86,25 @@ export default function ImportToast() {
     queryClient.invalidateQueries({ queryKey: ['games', stored.playerId] })
   }, [status?.imported_games, status?.analyzed_positions, stored?.playerId, queryClient])
 
+  // A clean "done" disappears by itself; failures and warnings stay until
+  // dismissed.
   useEffect(() => {
-    if (isDone) {
-      const t = setTimeout(() => setStoredImport(null), 8000)
+    if (finished?.status.status === 'done' && !finished.status.error) {
+      const t = setTimeout(() => setFinished(null), 8000)
       return () => clearTimeout(t)
     }
-  }, [isDone])
+  }, [finished])
+
+  const retry = () => {
+    if (!finished) return
+    const { playerId, full } = finished
+    setRetrying(true)
+    setRetryError(null)
+    startImport(playerId, { full })
+      .then(({ job_id }) => setStoredImport({ playerId, jobId: job_id, full }))
+      .catch((e: unknown) => setRetryError(e instanceof Error ? e.message : 'Could not start the import'))
+      .finally(() => setRetrying(false))
+  }
 
   // Calculate speed (positions/sec). Single effect handles both
   // "anchor baseline on a new job" and "compute delta on each tick" so we
@@ -112,11 +160,13 @@ export default function ImportToast() {
   const engineOk = health?.engine && health.engine !== 'unavailable'
 
   // Nothing to show
-  if (!stored && engineOk) return null
-  if (!stored && !health) return null
+  if (!stored && !finished && engineOk) return null
+  if (!stored && !finished && !health) return null
 
   // Minimized — don't render (navbar icon handles reopening)
-  if (!visible && stored) return null
+  if (!visible && (stored || finished)) return null
+
+  const result = !stored ? finished?.status : undefined
 
   return (
     <div className="fixed top-16 right-4 bg-[#16162a] border border-gray-700 rounded-lg shadow-xl p-3 w-80 z-50 space-y-2">
@@ -131,6 +181,10 @@ export default function ImportToast() {
         {stored && (
           <button onClick={() => setToastVisible(false)}
             className="text-gray-500 hover:text-white text-xs" title="Minimize">✕</button>
+        )}
+        {result && (
+          <button onClick={() => setFinished(null)}
+            className="text-gray-500 hover:text-white text-xs" title="Dismiss">✕</button>
         )}
       </div>
 
@@ -223,24 +277,46 @@ export default function ImportToast() {
         </>
       )}
 
-      {stored && isFailed && status?.error && (
-        <p className="text-red-400 text-xs line-clamp-2">✕ {status.error}</p>
+      {result?.status === 'failed' && (
+        <div>
+          <p className="text-red-400 text-xs">✕ {result.error || 'Import failed.'}</p>
+          <button onClick={retry} disabled={retrying}
+            className="mt-1.5 px-2 py-1 border border-gray-600 rounded text-xs text-gray-300
+                       hover:border-indigo-500 hover:text-white disabled:opacity-40 transition-colors">
+            ↻ Try again
+          </button>
+          {retryError && <p className="text-red-400/70 text-[10px] mt-1">{retryError}</p>}
+        </div>
       )}
 
-      {stored && isDone && (
+      {result?.status === 'done' && (
         <div className="bg-green-900/20 border border-green-800/30 rounded p-2">
-          <div className="flex items-center gap-1.5 text-green-400 text-sm font-medium">
-            <span>✓</span> Analysis complete
-          </div>
-          <p className="text-green-400/70 text-xs mt-0.5">
-            {status!.imported_games} games · {status!.analyzed_positions.toLocaleString()} positions
-          </p>
-          <div className="flex flex-wrap gap-x-3 text-[10px] mt-1">
-            {status!.cache_hits > 0 && <span className="text-green-400/60">⚡ {status!.cache_hits.toLocaleString()} cached</span>}
-            {status!.cloud_hits > 0 && <span className="text-green-400/60">☁ {status!.cloud_hits.toLocaleString()} cloud</span>}
-            {status!.tablebase_hits > 0 && <span className="text-green-400/60">♚ {status!.tablebase_hits.toLocaleString()} tablebase</span>}
-            <span className="text-green-400/60">♜ {status!.engine_hits.toLocaleString()} Stockfish</span>
-          </div>
+          {result.total_games === 0 ? (
+            <>
+              <div className="flex items-center gap-1.5 text-green-400 text-sm font-medium">
+                <span>✓</span> Up to date
+              </div>
+              <p className="text-green-400/70 text-xs mt-0.5">No new games on chess.com</p>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-1.5 text-green-400 text-sm font-medium">
+                <span>✓</span> Analysis complete
+              </div>
+              <p className="text-green-400/70 text-xs mt-0.5">
+                {result.imported_games} games · {result.analyzed_positions.toLocaleString()} positions
+              </p>
+              <div className="flex flex-wrap gap-x-3 text-[10px] mt-1">
+                {result.cache_hits > 0 && <span className="text-green-400/60">⚡ {result.cache_hits.toLocaleString()} cached</span>}
+                {result.cloud_hits > 0 && <span className="text-green-400/60">☁ {result.cloud_hits.toLocaleString()} cloud</span>}
+                {result.tablebase_hits > 0 && <span className="text-green-400/60">♚ {result.tablebase_hits.toLocaleString()} tablebase</span>}
+                <span className="text-green-400/60">♜ {result.engine_hits.toLocaleString()} Stockfish</span>
+              </div>
+            </>
+          )}
+          {result.error && (
+            <p className="text-amber-400/90 text-xs mt-1.5">⚠ {result.error}</p>
+          )}
         </div>
       )}
     </div>

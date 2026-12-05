@@ -3,9 +3,13 @@
 import asyncio
 import logging
 import uuid as uuid_mod
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
 import chess
-from sqlalchemy import select
+from sqlalchemy import func, select, union, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from chess_review.analysis.game_classification import (
@@ -17,8 +21,8 @@ from chess_review.analysis.game_classification import (
 )
 from chess_review.config import settings
 from chess_review.db import async_session
-from chess_review.ingestion.chesscom import ChessComClient
-from chess_review.ingestion.pgn_parser import parse_chesscom_game
+from chess_review.ingestion.chesscom import ChessComClient, Month, archive_month
+from chess_review.ingestion.pgn_parser import chesscom_game_id, parse_chesscom_game
 from chess_review.models import (
     Game,
     GameMove,
@@ -40,6 +44,23 @@ ENGINE_UNAVAILABLE_MESSAGE = (
 )
 
 
+ENGINE_UNAVAILABLE_REANALYSIS_MESSAGE = (
+    "Analysis was skipped: the Stockfish engine is not available."
+)
+
+INTERRUPTED_MESSAGE = "The app was closed before this job finished."
+
+# Job statuses that mean "not finished yet".
+ACTIVE_JOB_STATUSES = ("pending", "running")
+
+# An incremental import re-reads the archive months from this long before
+# the previous import on, so a game that ended just before a month boundary
+# (or that chess.com published late) is not missed.
+_ARCHIVE_OVERLAP = timedelta(days=1)
+
+_CHUNK = 500  # keeps IN (...) lists well under SQLite's parameter limit
+
+
 def _incomplete_message(n: int) -> str:
     return (
         f"{n} game(s) could not be fully analyzed (engine error) and were left "
@@ -47,12 +68,149 @@ def _incomplete_message(n: int) -> str:
     )
 
 
+def _skipped_months_message(months: Sequence[str]) -> str:
+    return (
+        f"{len(months)} month(s) could not be downloaded from chess.com "
+        f"({', '.join(months)}); they will be retried on the next import."
+    )
+
+
+def _job_notes(stats: "_Stats", *, include_incomplete: bool = True) -> list[str]:
+    notes: list[str] = []
+    if include_incomplete and stats.games_incomplete:
+        notes.append(_incomplete_message(stats.games_incomplete))
+    if stats.skipped_months:
+        notes.append(_skipped_months_message(stats.skipped_months))
+    return notes
+
+
+# One import/reanalysis job at a time per player.
+#
+# Why this is enough to stop two jobs analyzing the same game at once: a game
+# only ever belongs to one player (unique provider id), the only code paths
+# that analyze games are ``import_and_analyze`` and ``reanalyze_player``,
+# both take this lock *before* choosing which games to analyze and hold it
+# until their analysis queue is fully drained, and everything runs on the one
+# event loop of this process (TaskManager tasks), so a plain asyncio.Lock is
+# a real mutual exclusion. A second job for the same player simply waits,
+# and by then sees the first job's results (``analyzed_at`` set).
+_player_locks: dict[uuid_mod.UUID, asyncio.Lock] = {}
+
+
+def _player_lock(pid: uuid_mod.UUID) -> asyncio.Lock:
+    lock = _player_locks.get(pid)
+    if lock is None:  # no await between get and set: atomic on the loop
+        lock = _player_locks[pid] = asyncio.Lock()
+    return lock
+
+
+def _as_utc(ts: datetime) -> datetime:
+    """SQLite hands back naive datetimes; they were stored as UTC."""
+    return ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
+
+
+def import_since_month(last_imported_at: datetime | None, *, full: bool) -> Month | None:
+    """First archive month an import fetches; ``None`` means all of them."""
+    if full or last_imported_at is None:
+        return None
+    start = _as_utc(last_imported_at) - _ARCHIVE_OVERLAP
+    return start.year, start.month
+
+
+def import_watermark(now: datetime, skipped_months: Sequence[str]) -> datetime:
+    """Value for ``Player.last_imported_at`` after a completed import.
+
+    With skipped months it goes no later than the start of the oldest one,
+    so the next incremental import fetches that month again. (Labels that
+    aren't ``YYYY/MM`` belong to archive URLs whose month can't be read;
+    those are fetched on every import anyway.)
+    """
+    mark = now
+    for label in skipped_months:
+        month = archive_month(label)
+        if month is not None:
+            mark = min(mark, datetime(month[0], month[1], 1, tzinfo=timezone.utc))
+    return mark
+
+
+async def fail_interrupted_jobs() -> int:
+    """Mark every unfinished ``ImportJob`` as failed. Called at startup:
+    nothing can be running yet, so such rows are left over from a session
+    that was closed mid-job. Returns the number of rows changed."""
+    async with async_session() as session:
+        result = await session.execute(
+            update(ImportJob)
+            .where(ImportJob.status.in_(ACTIVE_JOB_STATUSES))
+            .values(
+                status="failed",
+                error=INTERRUPTED_MESSAGE,
+                completed_at=datetime.now(timezone.utc),
+            )
+        )
+        await session.commit()
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def create_reanalysis_job(player_id: uuid_mod.UUID, n_games: int) -> uuid_mod.UUID:
+    """Create the pending ``ImportJob`` row for a startup reanalysis before
+    the task is enqueued, so ``start_import`` sees it and returns it instead
+    of starting a second job for the same player."""
+    async with async_session() as session:
+        job = ImportJob(
+            player_id=player_id,
+            status="pending",
+            total_games=n_games,
+            imported_games=n_games,
+        )
+        session.add(job)
+        await session.commit()
+        return job.id
+
+
+async def _position_counts(
+    session: AsyncSession, game_ids: Sequence[uuid_mod.UUID],
+) -> dict[uuid_mod.UUID, int]:
+    """Distinct positions per game (before/after union) — the same set
+    ``_analyze_single_game`` iterates over."""
+    counts: dict[uuid_mod.UUID, int] = {}
+    for i in range(0, len(game_ids), _CHUNK):
+        chunk = list(game_ids[i:i + _CHUNK])
+        u = union(
+            select(GameMove.game_id, GameMove.position_before_id.label("pos"))
+            .where(GameMove.game_id.in_(chunk)),
+            select(GameMove.game_id, GameMove.position_after_id.label("pos"))
+            .where(GameMove.game_id.in_(chunk)),
+        ).subquery()
+        rows = (await session.execute(
+            select(u.c.game_id, func.count()).group_by(u.c.game_id)
+        )).all()
+        for gid, n in rows:
+            counts[gid] = int(n)
+    return counts
+
+
+async def _count_player_games(session: AsyncSession, pid: uuid_mod.UUID) -> int:
+    return int((await session.execute(
+        select(func.count()).select_from(Game).where(Game.player_id == pid)
+    )).scalar_one())
+
+
 class _Stats:
-    """Mutable counters shared between import and analysis coroutines."""
+    """Mutable counters shared between import and analysis coroutines.
+
+    ``total_games`` / ``imported`` count the games *this job* handles: games
+    newly downloaded plus already-stored games that still need analysis.
+    Already-analyzed games are not counted, so a job without new work ends
+    at 0 / 0 instead of a half-filled progress bar.
+    """
 
     def __init__(self) -> None:
         self.imported = 0
         self.total_games = 0
+        # Games inserted into the DB by this job.
+        self.new_games = 0
+        # "YYYY/MM" archive months that could not be downloaded.
+        self.skipped_months: list[str] = []
         self.analyzed = 0
         self.total_positions = 0
         self.estimated_total = 0
@@ -80,13 +238,26 @@ async def import_and_analyze(
     job_id: str,
     sf_pool: object,
     progress: JobState,
+    full: bool = False,
 ) -> None:
     """Import games and analyze concurrently.
 
     Analysis starts as soon as the first games are committed to DB,
-    running in parallel with the remaining import.
+    running in parallel with the remaining import. ``full`` re-reads every
+    chess.com archive month instead of only those since the last import.
     """
     pid = uuid_mod.UUID(player_id)
+    async with _player_lock(pid):
+        await _import_and_analyze_locked(pid, job_id, sf_pool, progress, full)
+
+
+async def _import_and_analyze_locked(
+    pid: uuid_mod.UUID,
+    job_id: str,
+    sf_pool: object,
+    progress: JobState,
+    full: bool,
+) -> None:
     jid = uuid_mod.UUID(job_id)
     client = ChessComClient()
     stats = _Stats()
@@ -107,11 +278,17 @@ async def import_and_analyze(
 
         analysis_enabled = bool(getattr(sf_pool, "available", False))
         if analysis_enabled:
-            # Run import and analysis concurrently
-            await asyncio.gather(
-                _import_games(pid, jid, username, client, stats, progress, game_queue),
+            # Run import and analysis concurrently. Wait for both even if one
+            # fails (the import's ``finally`` still ends the queue), so no
+            # analysis outlives this job and its player lock.
+            results = await asyncio.gather(
+                _import_games(pid, jid, username, client, stats, progress, game_queue, full=full),
                 _analyze_from_queue(pid, jid, sf_pool, stats, progress, game_queue),
+                return_exceptions=True,
             )
+            for res in results:
+                if isinstance(res, BaseException):
+                    raise res
         else:
             # No engine: import only. Games keep analyzed_at = NULL, so the
             # startup recovery analyzes them once an engine is available.
@@ -119,27 +296,31 @@ async def import_and_analyze(
                 "Stockfish engine not available; importing games for %s without analysis",
                 username,
             )
-            await _import_games(pid, jid, username, client, stats, progress, game_queue)
+            await _import_games(
+                pid, jid, username, client, stats, progress, game_queue,
+                full=full, queue_existing=False,
+            )
 
         # Mark complete
         async with async_session() as session:
             job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
             if analysis_enabled:
                 job.status = "done"
-                job.error = (
-                    _incomplete_message(stats.games_incomplete)
-                    if stats.games_incomplete else None
-                )
+                job.error = " ".join(_job_notes(stats)) or None
             else:
-                # The UI only treats "done"/"failed" as final and only shows
-                # ``error`` for "failed", so a skipped analysis ends as failed
-                # with an explicit reason rather than as a plain "done".
+                # The UI only treats "done"/"failed" as final, so a skipped
+                # analysis ends as failed with an explicit reason rather
+                # than as a plain "done".
                 job.status = "failed"
-                job.error = ENGINE_UNAVAILABLE_MESSAGE.format(n=stats.imported)
-                progress.error = job.error
+                job.error = " ".join([
+                    ENGINE_UNAVAILABLE_MESSAGE.format(n=stats.imported),
+                    *_job_notes(stats, include_incomplete=False),
+                ])
+            progress.error = job.error
+            job.total_games = stats.total_games
             job.imported_games = stats.imported
             job.analyzed_positions = stats.analyzed
-            job.total_positions = stats.total_positions
+            job.total_positions = stats.imported_positions
             job.analyzed_games = stats.games_done
             job.cache_hits = stats.cache_hits
             job.cloud_hits = stats.cloud_hits
@@ -154,7 +335,7 @@ async def import_and_analyze(
         )
 
     except Exception as e:
-        logger.exception("Import/analysis failed for player %s", player_id)
+        logger.exception("Import/analysis failed for player %s", pid)
         progress.error = str(e)
         try:
             async with async_session() as session:
@@ -181,44 +362,87 @@ async def reanalyze_player(
     *,
     sf_pool: object,
     progress: JobState,
+    job_id: str | None = None,
 ) -> None:
     """Re-run analysis on every game belonging to ``player_id`` whose
     ``analyzed_at`` is still NULL.
 
     Used by the startup recovery hook to clean up games whose analysis was
     interrupted in a previous session (app killed mid-analysis, dead
-    Stockfish engines, etc.). Creates a synthetic ``ImportJob`` so the
-    existing progress UI (toast + ``/import/status``) shows the work.
+    Stockfish engines, etc.). The work shows up in the progress UI (toast +
+    ``/import/status``) through an ``ImportJob`` row: ``job_id`` when the
+    caller created one up front (see ``create_reanalysis_job``), otherwise
+    a new row is created when there is work to do.
     """
     pid = uuid_mod.UUID(player_id)
-    stats = _Stats()
-    game_queue: asyncio.Queue[str] = asyncio.Queue()
+    jid = uuid_mod.UUID(job_id) if job_id else None
 
     if not getattr(sf_pool, "available", False):
         logger.warning(
             "Stockfish engine not available; not re-analyzing games for player %s",
             player_id,
         )
+        if jid is not None:
+            await _finish_job(jid, "failed", ENGINE_UNAVAILABLE_REANALYSIS_MESSAGE)
         return
+
+    async with _player_lock(pid):
+        await _reanalyze_locked(pid, jid, sf_pool, progress)
+
+
+async def _finish_job(jid: uuid_mod.UUID, status: str, error: str | None) -> None:
+    async with async_session() as session:
+        job = (await session.execute(
+            select(ImportJob).where(ImportJob.id == jid)
+        )).scalar_one()
+        job.status = status
+        job.error = error
+        job.completed_at = datetime.now(timezone.utc)
+        await session.commit()
+
+
+async def _reanalyze_locked(
+    pid: uuid_mod.UUID,
+    jid: uuid_mod.UUID | None,
+    sf_pool: object,
+    progress: JobState,
+) -> None:
+    stats = _Stats()
+    game_queue: asyncio.Queue[str] = asyncio.Queue()
 
     async with async_session() as session:
         game_ids = (await session.execute(
             select(Game.id).where(
                 Game.player_id == pid,
                 Game.analyzed_at.is_(None),
-            )
+            ).order_by(Game.played_at.desc())
         )).scalars().all()
         if not game_ids:
+            # Another job (e.g. an import that held the lock first) already
+            # analyzed everything.
+            if jid is not None:
+                job = (await session.execute(
+                    select(ImportJob).where(ImportJob.id == jid)
+                )).scalar_one()
+                job.status = "done"
+                job.total_games = job.imported_games = 0
+                job.completed_at = datetime.now(timezone.utc)
+                await session.commit()
             return
 
-        job = ImportJob(
-            player_id=pid,
-            status="running",
-            total_games=len(game_ids),
-            imported_games=len(game_ids),
-            started_at=datetime.now(timezone.utc),
-        )
-        session.add(job)
+        if jid is None:
+            job = ImportJob(player_id=pid)
+            session.add(job)
+        else:
+            job = (await session.execute(
+                select(ImportJob).where(ImportJob.id == jid)
+            )).scalar_one()
+        job.status = "running"
+        job.total_games = len(game_ids)
+        job.imported_games = len(game_ids)
+        # Known up front, so the analysis bar has a real denominator.
+        job.total_positions = sum((await _position_counts(session, game_ids)).values())
+        job.started_at = datetime.now(timezone.utc)
         await session.commit()
         await session.refresh(job)
         jid = job.id
@@ -244,10 +468,10 @@ async def reanalyze_player(
             await session.commit()
         logger.info(
             "Reanalysis done for player %s: %d games analyzed, %d left unanalyzed, %d positions",
-            player_id, stats.games_done, stats.games_incomplete, stats.analyzed,
+            pid, stats.games_done, stats.games_incomplete, stats.analyzed,
         )
     except Exception as e:
-        logger.exception("Reanalysis failed for player %s", player_id)
+        logger.exception("Reanalysis failed for player %s", pid)
         async with async_session() as session:
             try:
                 job = (await session.execute(
@@ -270,33 +494,92 @@ async def _import_games(
     stats: _Stats,
     progress: JobState,
     game_queue: asyncio.Queue[str],
+    *,
+    full: bool = False,
+    queue_existing: bool = True,
 ) -> None:
     """Download and import games, pushing IDs to the analysis queue.
 
-    Fetches every monthly archive in bounded-parallel up front so
-    ``total_games`` is known exactly before any game is processed — the
-    progress bar shows a real ratio from 0% to 100%. Parallelism keeps
-    the upfront wait short even for big accounts (concurrency 3, see
-    :meth:`ChessComClient.get_all_games`).
+    Only the archive months since the previous import are fetched (all of
+    them for a first or ``full`` import). They are fetched bounded-parallel
+    up front so ``total_games`` is known before any game is processed — the
+    progress bar shows a real ratio from 0% to 100%.
+
+    Games that are already stored are recognised by their chess.com id
+    without parsing their PGN, and are not queued again. With
+    ``queue_existing`` every stored game of this player that still has no
+    analysis (``analyzed_at`` NULL) is queued as well — whether or not its
+    month was fetched — so an import also retries failed analyses.
+
+    ``Player.last_imported_at`` is only advanced when this function runs to
+    the end; it stays at or before the oldest month that could not be
+    downloaded.
     """
     try:
         async with async_session() as session:
-            logger.info("Fetching games for %s", username)
+            player_obj = (await session.execute(
+                select(Player).where(Player.id == pid)
+            )).scalar_one()
+            since = import_since_month(player_obj.last_imported_at, full=full)
+            logger.info(
+                "Fetching games for %s (%s)", username,
+                "all months" if since is None else f"from {since[0]:04d}/{since[1]:02d}",
+            )
 
-            raw_games = await client.get_all_games(username)
-            job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
-            job.total_games = len(raw_games)
-            stats.total_games = len(raw_games)
-            progress.total_items = len(raw_games)
+            fetch = await client.get_games(username, since)
+            stats.skipped_months = list(fetch.skipped_months)
+
+            # Recognise stored games by id (no PGN parsing). Global lookup:
+            # the unique index is (provider, provider_game_id).
+            game_ids = [chesscom_game_id(raw) for raw in fetch.games]
+            stored_ids = await _stored_game_ids(session, game_ids)
+            new_raw: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for raw, gid_str in zip(fetch.games, game_ids):
+                if gid_str in stored_ids or gid_str in seen:
+                    continue
+                seen.add(gid_str)
+                new_raw.append(raw)
+
+            unanalyzed: list[uuid_mod.UUID] = []
+            if queue_existing:
+                unanalyzed = list((await session.execute(
+                    select(Game.id).where(
+                        Game.player_id == pid,
+                        Game.analyzed_at.is_(None),
+                    ).order_by(Game.played_at.desc())
+                )).scalars().all())
+
+            stats.total_games = len(new_raw) + len(unanalyzed)
+            progress.total_items = stats.total_games
+            logger.info(
+                "%d fetched games: %d new, %d already stored; %d stored game(s) still need analysis",
+                len(fetch.games), len(new_raw), len(fetch.games) - len(new_raw), len(unanalyzed),
+            )
+
+            # Stored games without analysis go first: they need no download.
+            if unanalyzed:
+                counts = await _position_counts(session, unanalyzed)
+                for gid in unanalyzed:
+                    stats.imported += 1
+                    stats.imported_positions += counts.get(gid, 0)
+                    await game_queue.put(str(gid))
+                progress.completed_items = stats.imported
+
+            await _write_import_progress(session, pid, jid, stats)
             await session.commit()
 
             BATCH = 25
             games_since_stats = 0
             casing_synced = False
 
-            for raw in raw_games:
+            for raw in new_raw:
                 parsed = parse_chesscom_game(raw, username)
                 if parsed is None:
+                    # Not importable (no PGN, player not in it): drop it from
+                    # the total so the download step can still reach 100%.
+                    stats.total_games -= 1
+                    progress.total_items = stats.total_games
                     continue
 
                 # The first game we successfully parse carries the player's
@@ -325,25 +608,11 @@ async def _import_games(
 
                 # Distinct positions referenced by this game's moves. Matches
                 # what _analyze_single_game iterates over (union of before/after
-                # IDs per game), so summing this across games equals the old
-                # union-COUNT query's result.
+                # IDs per game).
                 game_unique_positions = len(
                     {m["position_before_fen_key"] for m in parsed["moves"]}
                     | {m["position_after_fen_key"] for m in parsed["moves"]}
                 )
-
-                existing = (await session.execute(
-                    select(Game.id).where(
-                        Game.provider == "chesscom",
-                        Game.provider_game_id == parsed["provider_game_id"],
-                    )
-                )).scalar_one_or_none()
-                if existing:
-                    stats.imported += 1
-                    stats.imported_positions += game_unique_positions
-                    progress.completed_items = stats.imported
-                    await game_queue.put(str(existing))
-                    continue
 
                 # One bulk SELECT for all unique fen_keys in this game, then a
                 # single add_all + flush for the misses. Replaces N round-trips
@@ -408,6 +677,7 @@ async def _import_games(
                     ))
 
                 stats.imported += 1
+                stats.new_games += 1
                 stats.imported_positions += game_unique_positions
                 progress.completed_items = stats.imported
 
@@ -420,29 +690,60 @@ async def _import_games(
                 games_since_stats += 1
 
                 if games_since_stats >= BATCH:
-                    job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
-                    job.imported_games = stats.imported
-                    job.total_positions = stats.imported_positions
-                    player_obj = (await session.execute(select(Player).where(Player.id == pid))).scalar_one()
-                    player_obj.total_games_imported = stats.imported
+                    await _write_import_progress(session, pid, jid, stats)
                     await session.commit()
                     logger.info("Imported %d/%d games", stats.imported, stats.total_games)
                     games_since_stats = 0
 
-            # Final update
-            player_obj = (await session.execute(select(Player).where(Player.id == pid))).scalar_one()
-            job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
-            job.imported_games = stats.imported
-            job.total_games = stats.total_games
+            # Final update. Reaching this line means the import was not
+            # aborted, so the watermark may move.
+            await _write_import_progress(session, pid, jid, stats)
             progress.total_items = stats.total_games
-            job.total_positions = stats.imported_positions
-            player_obj.total_games_imported = stats.imported
-            player_obj.last_imported_at = datetime.now(timezone.utc)
+            player_obj = (await session.execute(select(Player).where(Player.id == pid))).scalar_one()
+            player_obj.last_imported_at = import_watermark(
+                datetime.now(timezone.utc), stats.skipped_months,
+            )
             await session.commit()
-            logger.info("Import complete: %d games for %s", stats.imported, username)
+            if stats.skipped_months:
+                logger.warning(
+                    "Import for %s skipped %d month(s): %s",
+                    username, len(stats.skipped_months), ", ".join(stats.skipped_months),
+                )
+            logger.info(
+                "Import complete for %s: %d new game(s), %d queued for analysis",
+                username, stats.new_games, stats.imported,
+            )
     finally:
         # Signal analysis that import is done
         await game_queue.put(_SENTINEL)
+
+
+async def _stored_game_ids(session: AsyncSession, game_ids: Sequence[str]) -> set[str]:
+    """The subset of chess.com ``provider_game_id``s already in the DB."""
+    unique = list(dict.fromkeys(game_ids))
+    found: set[str] = set()
+    for i in range(0, len(unique), _CHUNK):
+        rows = (await session.execute(
+            select(Game.provider_game_id).where(
+                Game.provider == "chesscom",
+                Game.provider_game_id.in_(unique[i:i + _CHUNK]),
+            )
+        )).scalars().all()
+        found.update(rows)
+    return found
+
+
+async def _write_import_progress(
+    session: AsyncSession, pid: uuid_mod.UUID, jid: uuid_mod.UUID, stats: _Stats,
+) -> None:
+    """Import-side counters onto the job row, and the player's game total
+    (a real COUNT: an incremental import only sees the newest months)."""
+    job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
+    job.total_games = stats.total_games
+    job.imported_games = stats.imported
+    job.total_positions = stats.imported_positions
+    player_obj = (await session.execute(select(Player).where(Player.id == pid))).scalar_one()
+    player_obj.total_games_imported = await _count_player_games(session, pid)
 
 
 async def _analyze_from_queue(

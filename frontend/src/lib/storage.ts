@@ -11,6 +11,8 @@ interface StoredPlayer {
 export interface StoredImport {
   playerId: string
   jobId: string
+  // Started as a full import (Force import); a retry repeats that.
+  full?: boolean
 }
 
 export function getStoredPlayer(): StoredPlayer | null {
