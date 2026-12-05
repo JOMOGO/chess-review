@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 import uuid as uuid_mod
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,11 @@ ACTIVE_JOB_STATUSES = ("pending", "running")
 _ARCHIVE_OVERLAP = timedelta(days=1)
 
 _CHUNK = 500  # keeps IN (...) lists well under SQLite's parameter limit
+
+# While a game is being analysed, the job's counters are written at most this
+# often (one write for all concurrent games together), so the progress shown
+# keeps moving during a long game instead of only when a game finishes.
+PROGRESS_WRITE_INTERVAL_S = 5.0
 
 
 def _incomplete_message(n: int) -> str:
@@ -225,6 +231,14 @@ class _Stats:
         self.cloud_hits = 0
         self.tablebase_hits = 0
         self.engine_hits = 0
+        # Deep pass: positions re-run at deep_depth, done / picked so far.
+        # The total grows as each game picks its positions; a game whose
+        # deep pass fails takes its unfinished positions back out.
+        self.deep_done = 0
+        self.deep_total = 0
+        # time.monotonic() of the last mid-game progress write (shared by all
+        # concurrent games, see PROGRESS_WRITE_INTERVAL_S).
+        self.last_progress_write = 0.0
         # Running count of unique (game, position) pairs across all imported
         # games. Matches what the analysis side iterates over (distinct
         # positions per game, summed), so it equals what the old union-COUNT
@@ -326,6 +340,8 @@ async def _import_and_analyze_locked(
             job.cloud_hits = stats.cloud_hits
             job.tablebase_hits = stats.tablebase_hits
             job.engine_hits = stats.engine_hits
+            job.deep_analyzed_positions = stats.deep_done
+            job.deep_total_positions = stats.deep_total
             job.completed_at = datetime.now(timezone.utc)
             await session.commit()
 
@@ -463,6 +479,8 @@ async def _reanalyze_locked(
             job.completed_at = datetime.now(timezone.utc)
             job.analyzed_games = stats.games_done
             job.analyzed_positions = stats.analyzed
+            job.deep_analyzed_positions = stats.deep_done
+            job.deep_total_positions = stats.deep_total
             if stats.games_incomplete:
                 job.error = _incomplete_message(stats.games_incomplete)
             await session.commit()
@@ -973,6 +991,7 @@ async def _analyze_single_game(
                     failed_fen = pos.fen_key  # type: ignore[attr-defined]
                     break
                 _record_inventory_eval(session, pos, pid_s, result, move_evals, stats)
+                await _maybe_write_progress(jid, stats, progress)
 
             # Commit (not just flush) so SQLite write lock is released before
             # the slow deep-pass below; otherwise concurrent imports block.
@@ -1089,21 +1108,32 @@ async def _analyze_single_game(
                 deep_needed.append((pid_s, pos))
 
         if deep_needed:
+            # Progress: these positions join the job's deep-pass total now.
+            stats.deep_total += len(deep_needed)
+            deep_done_here = 0
             # Same two-phase split as the inventory pass.
-            deep_prefetch = await asyncio.gather(*[
-                orchestrator.prefetch_non_sf(  # type: ignore[attr-defined]
-                    pos.fen_key,
-                    settings.deep_depth,
-                    ply=position_min_ply.get(pid_s),
-                )
-                for pid_s, pos in deep_needed
-            ])
+            try:
+                deep_prefetch = await asyncio.gather(*[
+                    orchestrator.prefetch_non_sf(  # type: ignore[attr-defined]
+                        pos.fen_key,
+                        settings.deep_depth,
+                        ply=position_min_ply.get(pid_s),
+                    )
+                    for pid_s, pos in deep_needed
+                ])
+            except BaseException:
+                # The game ends here: its positions leave the total again.
+                stats.deep_total -= len(deep_needed)
+                raise
             deep_sf: list[tuple[str, object]] = []
             for (pid_s, pos), res in zip(deep_needed, deep_prefetch):
                 if res and _has_score(res):
                     _record_deep_eval(session, pos, pid_s, res, move_evals)
+                    deep_done_here += 1
+                    stats.deep_done += 1
                 else:
                     deep_sf.append((pid_s, pos))
+            await _maybe_write_progress(jid, stats, progress)
 
             for pid_s, pos in deep_sf:
                 try:
@@ -1123,6 +1153,14 @@ async def _analyze_single_game(
                     failed_fen = pos.fen_key  # type: ignore[attr-defined]
                     break
                 _record_deep_eval(session, pos, pid_s, result, move_evals)
+                deep_done_here += 1
+                stats.deep_done += 1
+                await _maybe_write_progress(jid, stats, progress)
+            if failed_fen is not None:
+                # The positions this game won't get to leave the total, so
+                # done can still reach total.
+                stats.deep_total -= len(deep_needed) - deep_done_here
+                await _maybe_write_progress(jid, stats, progress)
             await session.commit()
 
         if failed_fen is not None:
@@ -1176,6 +1214,35 @@ async def _write_job_progress(session: object, jid: uuid_mod.UUID, stats: _Stats
     job.cloud_hits = stats.cloud_hits
     job.tablebase_hits = stats.tablebase_hits
     job.engine_hits = stats.engine_hits
+    job.deep_analyzed_positions = stats.deep_done
+    job.deep_total_positions = stats.deep_total
+
+
+async def _maybe_write_progress(
+    jid: uuid_mod.UUID, stats: _Stats, progress: JobState,
+) -> None:
+    """Copy the deep-pass counters to the in-memory job state, and write the
+    analysis counters to the job row mid-game, at most once per
+    ``PROGRESS_WRITE_INTERVAL_S`` across all concurrent games.
+
+    Uses its own short session and commits at once, so the game's session
+    (which may hold evals not yet committed) is not touched and the SQLite
+    write lock is held only for this one update. A failed write is logged
+    and skipped: progress display must never stop an analysis.
+    """
+    progress.deep_done = stats.deep_done
+    progress.deep_total = stats.deep_total
+    now = time.monotonic()
+    if now - stats.last_progress_write < PROGRESS_WRITE_INTERVAL_S:
+        return
+    # Claim the slot before awaiting, so concurrent games don't all write.
+    stats.last_progress_write = now
+    try:
+        async with async_session() as session:
+            await _write_job_progress(session, jid, stats)
+            await session.commit()
+    except Exception:
+        logger.warning("Could not write job progress for %s", jid, exc_info=True)
 
 
 def _has_score(result: dict[str, object] | None) -> bool:

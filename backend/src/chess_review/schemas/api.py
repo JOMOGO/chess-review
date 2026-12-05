@@ -84,6 +84,9 @@ class ImportStatusResponse(BaseModel):
     cloud_hits: int
     tablebase_hits: int
     engine_hits: int
+    # Deep pass: positions re-run at deep_depth, done / picked so far.
+    deep_analyzed_positions: int = 0
+    deep_total_positions: int = 0
     error: str | None
     started_at: datetime
     completed_at: datetime | None

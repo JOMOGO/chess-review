@@ -2,8 +2,9 @@ import { useState, useRef, useEffect, useMemo } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
-import { listGames, type GameListParams } from '../api/client'
+import { listGames, type GameListParams, type TimeRange } from '../api/client'
 import QueryError from '../components/QueryError'
+import { rangeToPlayedFrom } from '../lib/timeRange'
 
 const TIME_CLASSES = [
   { value: 'bullet', label: 'Bullet', icon: '⚡' },
@@ -44,6 +45,17 @@ function parseNum(v: string): number | undefined {
   return Number.isFinite(n) ? n : undefined
 }
 
+const RANGE_LABELS: Record<Exclude<TimeRange, 'all'>, string> = {
+  day: 'last 24 hours',
+  week: 'last 7 days',
+  month: 'last 30 days',
+  year: 'last 365 days',
+}
+
+function parseRange(v: string | null): Exclude<TimeRange, 'all'> | '' {
+  return v && v in RANGE_LABELS ? (v as Exclude<TimeRange, 'all'>) : ''
+}
+
 export default function GameList() {
   const { id } = useParams<{ id: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -60,6 +72,17 @@ export default function GameList() {
     searchParams.get('result') ? searchParams.get('result')!.split(',') : [],
   )
   const [opening, setOpening] = useState<string>(searchParams.get('opening') || '')
+  // Group filters set by links from the analysis pages (a recommendation,
+  // an opening, a node of the move tree). Shown as removable chips.
+  const [openingName, setOpeningName] = useState<string>(searchParams.get('openingName') || '')
+  const [eco, setEco] = useState<string>(searchParams.get('eco') || '')
+  const [endgame, setEndgame] = useState<string>(searchParams.get('endgame') || '')
+  const [motif, setMotif] = useState<string>(searchParams.get('motif') || '')
+  const [position, setPosition] = useState<string>(searchParams.get('position') || '')
+  // Same tokens as the app-wide range (last N days up to now).
+  const [range, setRange] = useState<Exclude<TimeRange, 'all'> | ''>(() =>
+    parseRange(searchParams.get('range')),
+  )
   const [oppMin, setOppMin] = useState<string>(searchParams.get('oppMin') || '')
   const [oppMax, setOppMax] = useState<string>(searchParams.get('oppMax') || '')
   const [meMin, setMeMin] = useState<string>(searchParams.get('meMin') || '')
@@ -89,6 +112,12 @@ export default function GameList() {
     if (colors.length) next.set('color', colors.join(','))
     if (results.length) next.set('result', results.join(','))
     if (opening) next.set('opening', opening)
+    if (openingName) next.set('openingName', openingName)
+    if (eco) next.set('eco', eco)
+    if (endgame) next.set('endgame', endgame)
+    if (motif) next.set('motif', motif)
+    if (position) next.set('position', position)
+    if (range) next.set('range', range)
     if (oppMin) next.set('oppMin', oppMin)
     if (oppMax) next.set('oppMax', oppMax)
     if (meMin) next.set('meMin', meMin)
@@ -100,8 +129,8 @@ export default function GameList() {
     if (order !== 'desc') next.set('order', order)
     setSearchParams(next, { replace: true })
   }, [
-    page, timeClasses, colors, results, opening,
-    oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
+    page, timeClasses, colors, results, opening, openingName, eco, endgame, motif,
+    position, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
     setSearchParams,
   ])
 
@@ -112,18 +141,24 @@ export default function GameList() {
     user_color: apiColor,
     user_result: apiResult,
     opening_search: opening || undefined,
+    opening_name: openingName || undefined,
+    eco: eco || undefined,
+    endgame: endgame || undefined,
+    motif: motif || undefined,
+    position: position || undefined,
     opp_rating_min: parseNum(oppMin),
     opp_rating_max: parseNum(oppMax),
     user_rating_min: parseNum(meMin),
     user_rating_max: parseNum(meMax),
-    played_from: dateToIso(from),
+    // An explicit start date wins over the range token.
+    played_from: from ? dateToIso(from) : range ? rangeToPlayedFrom(range) : undefined,
     played_to: endOfDayIso(to),
     analyzed: analyzed === 'yes' ? true : analyzed === 'no' ? false : undefined,
     sort,
     order,
   }), [
-    offset, apiTimeClass, apiColor, apiResult, opening,
-    oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
+    offset, apiTimeClass, apiColor, apiResult, opening, openingName, eco, endgame,
+    motif, position, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
   ])
 
   const query = useQuery({
@@ -148,7 +183,8 @@ export default function GameList() {
     timeClasses.length > 1 || colors.length > 1 || results.length > 1
   const hasAnyFilter =
     timeClasses.length > 0 || colors.length > 0 || results.length > 0
-    || !!opening || !!oppMin || !!oppMax || !!meMin || !!meMax || !!from || !!to
+    || !!opening || !!openingName || !!eco || !!endgame || !!motif || !!position || !!range
+    || !!oppMin || !!oppMax || !!meMin || !!meMax || !!from || !!to
     || analyzed !== 'all'
   // When multi-select is active we can't trust server total — show a hint.
 
@@ -158,6 +194,7 @@ export default function GameList() {
   const clearAll = () => {
     setTimeClasses([]); setColors([]); setResults([])
     setOpening(''); setOppMin(''); setOppMax('')
+    setOpeningName(''); setEco(''); setEndgame(''); setMotif(''); setPosition(''); setRange('')
     setMeMin(''); setMeMax(''); setFrom(''); setTo('')
     setAnalyzed('all'); setSort('played_at'); setOrder('desc')
     setPage(1)
@@ -236,6 +273,36 @@ export default function GameList() {
           Clear all
         </button>
       </div>
+
+      {/* Group filters from links elsewhere in the app */}
+      {(openingName || eco || endgame || motif || position || range) && (
+        <div className="flex gap-2 mb-3 flex-wrap items-center text-xs">
+          <span style={{ color: 'var(--text-muted)' }}>Showing only:</span>
+          {openingName && (
+            <FilterChip label={`Opening: ${openingName}`} onClear={() => { setOpeningName(''); resetPage() }} />
+          )}
+          {eco && <FilterChip label={`ECO ${eco}`} onClear={() => { setEco(''); resetPage() }} />}
+          {endgame && (
+            <FilterChip label={`Won endgame reached: ${endgame}`} onClear={() => { setEndgame(''); resetPage() }} />
+          )}
+          {motif && (
+            <FilterChip
+              label={`Missed tactic: ${motif.replace(/_/g, ' ')}`}
+              onClear={() => { setMotif(''); resetPage() }}
+            />
+          )}
+          {position && (
+            <FilterChip
+              label="Through a position from the move tree"
+              title={position}
+              onClear={() => { setPosition(''); resetPage() }}
+            />
+          )}
+          {range && (
+            <FilterChip label={`Played in the ${RANGE_LABELS[range]}`} onClear={() => { setRange(''); resetPage() }} />
+          )}
+        </div>
+      )}
 
       {/* Advanced filters (Elo + dates + opening) */}
       <div
@@ -411,6 +478,20 @@ export default function GameList() {
         </>
       )}
     </div>
+  )
+}
+
+function FilterChip({ label, title, onClear }: { label: string; title?: string; onClear: () => void }) {
+  return (
+    <span
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border bg-indigo-600/20 border-indigo-500 text-indigo-300"
+      title={title}
+    >
+      {label}
+      <button onClick={onClear} className="ml-0.5 hover:text-white" title="Remove this filter" aria-label={`Remove filter: ${label}`}>
+        ✕
+      </button>
+    </span>
   )
 }
 

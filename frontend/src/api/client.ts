@@ -165,6 +165,9 @@ export function listGames(playerId: string, params?: GameListParams) {
   if (params?.opp_rating_max != null) search.set('opp_rating_max', String(params.opp_rating_max));
   if (params?.user_rating_min != null) search.set('user_rating_min', String(params.user_rating_min));
   if (params?.user_rating_max != null) search.set('user_rating_max', String(params.user_rating_max));
+  if (params?.endgame) search.set('endgame', params.endgame);
+  if (params?.motif) search.set('motif', params.motif);
+  if (params?.position) search.set('position', params.position);
   if (params?.played_from) search.set('played_from', params.played_from);
   if (params?.played_to) search.set('played_to', params.played_to);
   if (params?.analyzed != null) search.set('analyzed', String(params.analyzed));
@@ -342,6 +345,9 @@ export interface ImportStatus {
   cloud_hits: number;
   tablebase_hits: number;
   engine_hits: number;
+  /** Deep pass (critical positions re-run deeper): done / picked so far. */
+  deep_analyzed_positions: number;
+  deep_total_positions: number;
   error: string | null;
   started_at: string;
   completed_at: string | null;
@@ -360,6 +366,12 @@ export interface GameListParams {
   opp_rating_max?: number;
   user_rating_min?: number;
   user_rating_max?: number;
+  /** Won-endgame bucket (e.g. KRPvKR) the game reached. */
+  endgame?: string;
+  /** Tactical motif one of your moves missed (e.g. fork). */
+  motif?: string;
+  /** FEN or fen_key of a position the game passes through. */
+  position?: string;
   played_from?: string;
   played_to?: string;
   analyzed?: boolean;
@@ -406,10 +418,13 @@ export interface GameMove {
   phase: string | null;
   is_user_move: boolean;
   best_move_uci: string | null;
+  /** Engine main line from the position before this move, in SAN (first = best move). */
+  best_line_san: string[];
 }
 
 export interface GameDetail {
   id: string;
+  player_id: string;
   white_username: string;
   black_username: string;
   white_rating: number | null;
@@ -423,6 +438,9 @@ export interface GameDetail {
   opening_name: string | null;
   played_at: string;
   ply_count: number;
+  analyzed_at: string | null;
+  /** Lichess-style accuracy per colour; null until the game is analysed. */
+  accuracy: { white: number | null; black: number | null };
   pgn: string;
   moves: GameMove[];
 }
@@ -566,21 +584,6 @@ export interface RecommendationAction {
   external?: boolean;
 }
 
-export type RecommendationKind =
-  | 'opening_leak'
-  | 'phase_weakness'
-  | 'phase_vs_peer'
-  | 'time_pressure'
-  | 'rating_wall'
-  | 'color_asymmetry'
-  | 'missed_wins'
-  | 'endgame_pattern'
-  | 'anti_repertoire'
-  | 'tactic_blindspot'
-  | 'blunder_pattern'
-  | 'time_of_day'
-  | 'tilt';
-
 export type TrendDirection = 'improving' | 'worsening' | 'stable';
 
 export interface RecommendationTrend {
@@ -589,24 +592,6 @@ export interface RecommendationTrend {
   prior: number;
   delta: number;
   note?: string;
-}
-
-export interface Recommendation {
-  id: string;
-  kind: RecommendationKind;
-  title: string;
-  summary: string;
-  score: number;
-  severity: number;
-  volume: number;
-  evidence: Record<string, unknown>;
-  actions: RecommendationAction[];
-  trend?: RecommendationTrend;
-  /** A description without a reference to compare with (severity 0, no trend). */
-  descriptive?: boolean;
-  /** 'confirmed' (passed the test) or 'tentative' (possible pattern: big
-   * enough, but not enough data yet to pass the test). */
-  layer?: 'confirmed' | 'tentative';
 }
 
 /** evidence.tentative on a tentative item: how far it is from the bar. */
@@ -620,7 +605,252 @@ export interface TentativeEvidence {
   sample_needed: number;
   sample_unit: string;
   tests_in_family: number;
+  noise_floor_p: number;
+  /** Openings only: the arm the item is closest on. */
+  arm?: 'score' | 'cpl';
 }
+
+// Evidence per recommendation kind. The field names are pinned by
+// backend/tests/test_recommendation_evidence.py, which also reads this file:
+// change both together. [lo, hi] intervals are shares (0..1).
+
+/** An example game, opened at the position before move `move_ply`. */
+export interface SampleGame {
+  game_id: string;
+  move_ply: number;
+}
+
+/** opening_leak and anti_repertoire: one (eco, name, colour) group. */
+export interface OpeningEvidence {
+  opening_name: string;
+  eco: string | null;
+  color: 'white' | 'black';
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  score_rate: number;
+  baseline_score_rate: number;
+  score_ci: [number, number];
+  avg_cpl: number;
+  baseline_cpl: number;
+  cpl_z: number | null;
+  flagged_on: ('score' | 'cpl')[];
+  ci_confidence: number;
+  tests_in_family: number;
+  tentative?: TentativeEvidence;
+}
+
+export interface PhaseWeaknessEvidence {
+  phase: string;
+  sample_size: number;
+  games: number;
+  avg_cpl: number;
+  other_phases_cpl: number;
+  ratio: number;
+  diff_se: number;
+  z: number;
+  z_needed: number;
+  blunder_rate: number | null;
+  mistake_rate: number | null;
+  inaccuracy_rate: number | null;
+  baseline_cpl: number;
+  tentative?: TentativeEvidence;
+}
+
+export interface PhaseVsPeerEvidence {
+  phase: string;
+  user_avg_cpl: number;
+  opponent_avg_cpl: number;
+  delta_cp: number;
+  delta_se: number;
+  z: number;
+  z_needed: number;
+  user_moves: number;
+  opponent_moves: number;
+  games: number;
+  tentative?: TentativeEvidence;
+}
+
+export interface TimePressureEvidence {
+  time_class: ClockedTimeClass;
+  worst_bucket: TimePressureBucket;
+  reference_bucket: TimePressureBucket;
+  ratio: number;
+  diff_se: number;
+  z: number;
+  z_needed: number;
+  min_moves_per_bucket: number;
+  tentative?: TentativeEvidence;
+}
+
+export interface RatingWallEvidence {
+  bucket: string;
+  /** Opponent rating range [low, high). */
+  low: number;
+  high: number;
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  score_rate: number;
+  expected_score_rate: number;
+  points: number;
+  expected_points: number;
+  score_ci: [number, number];
+  ci_confidence: number;
+  tests_in_family: number;
+  avg_own_rating: number;
+  avg_opponent_rating: number;
+  avg_cpl: number;
+  baseline_cpl: number;
+  mode: string;
+  tentative?: TentativeEvidence;
+}
+
+export interface ColorSplitEvidence {
+  games: number;
+  wins: number;
+  draws: number;
+  win_rate: number;
+  score_rate: number;
+  /** Absent when no move of that colour has a CPL. */
+  avg_cpl?: number;
+}
+
+export interface ColorAsymmetryEvidence {
+  weaker_color: 'white' | 'black';
+  white: ColorSplitEvidence;
+  black: ColorSplitEvidence;
+  gap_pct: number;
+  z: number;
+  p_value: number;
+  alpha_two_sided: number;
+  tentative?: TentativeEvidence;
+}
+
+export interface MissedWinsEvidence {
+  winning_positions: number;
+  converted: number;
+  drawn: number;
+  lost: number;
+  missed: number;
+  conversion_rate: number;
+  conversion_ci: [number, number];
+  ci_confidence: number;
+  reference_rate: number;
+  threshold_cp: number;
+  min_plies: number;
+  /** Won positions that were not won, at the move where the win slipped. */
+  sample_games: SampleGame[];
+  tentative?: TentativeEvidence;
+}
+
+export interface EndgamePatternEvidence {
+  bucket: string;
+  reached: number;
+  converted: number;
+  drawn: number;
+  score_rate: number;
+  baseline_score_rate: number;
+  score_ci: [number, number];
+  ci_confidence: number;
+  tests_in_family: number;
+  lost_the_win: number;
+  avg_cp_at_entry: number;
+  tentative?: TentativeEvidence;
+}
+
+export interface TacticBlindspotEvidence {
+  motif: string;
+  moves: number;
+  games_affected: number;
+  share_of_missed_tactic_moves: number;
+  total_missed_tactic_moves: number;
+  avg_cp_loss: number;
+  moves_per_motif: Record<string, number>;
+}
+
+export interface BlunderPatternEvidence {
+  total_blunders: number;
+  hung_piece_blunders: number;
+  hung_rate: number;
+  hung_rate_ci: [number, number];
+  ci_confidence: number;
+  reference_rate: number;
+  games_affected: number;
+  /** Games with a hung-piece blunder, at that move. */
+  sample_games: SampleGame[];
+  tentative?: TentativeEvidence;
+}
+
+export interface TimeOfDayEvidence {
+  worst_bucket_local_start_hour: number;
+  worst_bucket_label: string;
+  worst_bucket_games: number;
+  worst_bucket_cpl: number;
+  other_hours_games: number;
+  other_hours_cpl: number;
+  bucket_hours: number;
+  ratio: number;
+  diff_se: number;
+  z: number;
+  z_needed: number;
+  tests_in_family: number;
+  tentative?: TentativeEvidence;
+}
+
+export interface TiltEvidence {
+  post_loss_avg_accuracy: number;
+  post_loss_sample: number;
+  post_win_or_draw_avg_accuracy: number;
+  post_win_or_draw_sample: number;
+  gap_points: number;
+  gap_se: number;
+  z: number;
+  z_needed: number;
+  session_gap_minutes: number;
+  tentative?: TentativeEvidence;
+}
+
+interface RecommendationBase {
+  id: string;
+  title: string;
+  summary: string;
+  score: number;
+  severity: number;
+  volume: number;
+  actions: RecommendationAction[];
+  trend?: RecommendationTrend;
+  /** A description without a reference to compare with (severity 0, no trend). */
+  descriptive?: boolean;
+  /** 'confirmed' (passed the test) or 'tentative' (possible pattern: big
+   * enough, but not enough data yet to pass the test). */
+  layer?: 'confirmed' | 'tentative';
+}
+
+/**
+ * One recommendation; `kind` decides the shape of `evidence`. A kind the
+ * frontend doesn't know yet can still arrive from a newer backend: code that
+ * switches on `kind` needs a default branch that copes with any evidence.
+ */
+export type Recommendation = RecommendationBase & (
+  | { kind: 'opening_leak'; evidence: OpeningEvidence }
+  | { kind: 'anti_repertoire'; evidence: OpeningEvidence }
+  | { kind: 'phase_weakness'; evidence: PhaseWeaknessEvidence }
+  | { kind: 'phase_vs_peer'; evidence: PhaseVsPeerEvidence }
+  | { kind: 'time_pressure'; evidence: TimePressureEvidence }
+  | { kind: 'rating_wall'; evidence: RatingWallEvidence }
+  | { kind: 'color_asymmetry'; evidence: ColorAsymmetryEvidence }
+  | { kind: 'missed_wins'; evidence: MissedWinsEvidence }
+  | { kind: 'endgame_pattern'; evidence: EndgamePatternEvidence }
+  | { kind: 'tactic_blindspot'; evidence: TacticBlindspotEvidence }
+  | { kind: 'blunder_pattern'; evidence: BlunderPatternEvidence }
+  | { kind: 'time_of_day'; evidence: TimeOfDayEvidence }
+  | { kind: 'tilt'; evidence: TiltEvidence }
+);
+
+export type RecommendationKind = Recommendation['kind'];
 
 export interface RecommendationsBaseline {
   games: number;

@@ -573,11 +573,43 @@ async def _step4_fix_tablebase_scores_and_reclassify(conn: AsyncConnection) -> s
     )
 
 
+# --- step 5 --------------------------------------------------------------------
+
+# Columns added to ``import_jobs`` for the deep-pass progress counters. The
+# definitions are literals (never user input) and match ``ImportJob``.
+_STEP5_COLUMNS = (
+    ("deep_analyzed_positions", "INTEGER NOT NULL DEFAULT 0"),
+    ("deep_total_positions", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+async def _step5_add_deep_progress_columns(conn: AsyncConnection) -> str:
+    """Add the deep-pass progress counters to ``import_jobs``.
+
+    ``Base.metadata.create_all`` creates a new table with them but does not
+    add columns to an existing one. A column that is already there (a
+    database created after this change) is left alone, as is a missing
+    table. ``DEFAULT 0`` fills the existing job rows, so the status endpoint
+    (integers) keeps working for jobs from before the change.
+    """
+    rows = (await conn.execute(text("PRAGMA table_info(import_jobs)"))).all()
+    if not rows:
+        return "no import_jobs table"
+    present = {r[1] for r in rows}
+    added = [name for name, _ in _STEP5_COLUMNS if name not in present]
+    for name, definition in _STEP5_COLUMNS:
+        if name in added:
+            await conn.execute(text(f"ALTER TABLE import_jobs ADD COLUMN {name} {definition}"))
+    logger.info("Migration 5: added %d column(s) to import_jobs", len(added))
+    return f"{len(added)} column(s) added" if added else "columns already present"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
     (3, "reset-games-without-deep-pass", _step3_reset_games_without_deep_pass),
     (4, "fix-tablebase-scores-and-reclassify", _step4_fix_tablebase_scores_and_reclassify),
+    (5, "add-deep-progress-columns", _step5_add_deep_progress_columns),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

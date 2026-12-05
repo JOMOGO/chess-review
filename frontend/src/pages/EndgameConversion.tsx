@@ -1,5 +1,4 @@
-import { useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
@@ -16,6 +15,7 @@ import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { colorIcon } from '../lib/format'
+import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
 
 function bucketLabel(bucket: string): string {
   // KRPvKR -> "K+R+P vs K+R" for readability
@@ -43,7 +43,17 @@ export default function EndgameConversion() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
-  const [selected, setSelected] = useState<string | null>(null)
+  // The selected endgame lives in the URL (?bucket=), so "Back" from a game
+  // and links from a recommendation land on it.
+  const [params, setParams] = useSearchParams()
+  const selected = params.get('bucket')
+  const setSelected = (bucket: string | null) => {
+    const next = new URLSearchParams(params)
+    if (bucket) next.set('bucket', bucket)
+    else next.delete('bucket')
+    setParams(next, { replace: true })
+  }
+  const from = useFromHere()
 
   const summaryQuery = useQuery({
     queryKey: ['endgames', id, range, timeClass],
@@ -227,8 +237,8 @@ export default function EndgameConversion() {
                   {(examplesQuery.data ?? []).map((ex) => (
                     <Link
                       key={ex.reach_id}
-                      to={`/games/${ex.game_id}?ply=${Math.max(0, ex.entry_ply - 1)}`}
-                      state={{ from: `/players/${id}/endgames` }}
+                      to={gameHref(ex.game_id, beforeMove(ex.entry_ply))}
+                      state={{ from }}
                       className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
                       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
                     >

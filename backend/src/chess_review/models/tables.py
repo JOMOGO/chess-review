@@ -236,6 +236,15 @@ class ImportJob(Base):
     cloud_hits: Mapped[int] = mapped_column(Integer, default=0)
     tablebase_hits: Mapped[int] = mapped_column(Integer, default=0)
     engine_hits: Mapped[int] = mapped_column(Integer, default=0)
+    # Deep pass (positions around big eval swings re-run at deep_depth):
+    # positions done / positions picked so far. The total grows while games
+    # are analysed. Added by migration 5 on existing databases.
+    deep_analyzed_positions: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0",
+    )
+    deep_total_positions: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0",
+    )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow

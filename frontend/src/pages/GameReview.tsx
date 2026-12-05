@@ -1,13 +1,13 @@
 import { useState, useMemo, useEffect } from 'react'
-import { useParams, useLocation, useSearchParams, Link } from 'react-router-dom'
+import { useParams, useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
-import { Chess } from 'chess.js'
 import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
   ReferenceArea, ReferenceDot,
 } from 'recharts'
-import { getGame, isApiError } from '../api/client'
+import { getGame, isApiError, type GameMove } from '../api/client'
+import { beforeMove, isUserError, parsePlyTarget, resolvePly } from '../lib/gameLinks'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 
@@ -47,16 +47,38 @@ const CLASS_DESCRIPTIONS: Record<string, string> = {
   miss: 'You had held a winning position (≥ +2.0 for at least 4 consecutive plies), played a non-top move, and the winning advantage evaporated. Same severity as a blunder, but specifically a "missed conversion."',
 }
 
+/** A board FEN from a stored fen_key (which has no move counters). */
+function boardFen(key: string): string {
+  return key.split(' ').length === 4 ? `${key} 0 1` : key
+}
+
+/** "12. Nf3 Nc6 13. Bb5" for a line that starts with the move at `ply`. */
+function numberedLine(sans: string[], ply: number): string {
+  return sans
+    .map((san, i) => {
+      const p = ply + i
+      const white = p % 2 === 1
+      const num = Math.ceil(p / 2)
+      if (white) return `${num}. ${san}`
+      return i === 0 ? `${num}... ${san}` : san
+    })
+    .join(' ')
+}
+
 export default function GameReview() {
   const { id } = useParams<{ id: string }>()
   const location = useLocation()
+  const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const [currentPly, setCurrentPly] = useState<number>(() => {
-    // Deep-link: ?ply=N jumps straight to that ply (e.g. from the Tactics
-    // page so the user lands on the position right before a missed move).
-    const p = Number.parseInt(searchParams.get('ply') ?? '', 10)
-    return Number.isFinite(p) && p > 0 ? p : 0
-  })
+  // Deep-link: ?ply=N opens on that ply (e.g. the position right before a
+  // missed move); ?ply=first-error / ?ply=opening are resolved once the game
+  // has loaded (lib/gameLinks.ts). Until the user moves, the board follows
+  // that target; afterwards it shows what they picked.
+  const plyTarget = parsePlyTarget(searchParams.get('ply'))
+  const [chosenPly, setChosenPly] = useState<number | null>(
+    typeof plyTarget === 'number' ? plyTarget : null,
+  )
+  const [copied, setCopied] = useState<'idle' | 'done' | 'failed'>('idle')
   // Hover cursor on the eval chart. We track this ourselves (rounded to the
   // nearest real ply) instead of letting Recharts' Tooltip draw one, because
   // its default cursor snaps to the nearest data point — which now includes
@@ -64,8 +86,11 @@ export default function GameReview() {
   // vertical line whenever the user hovered over a sign flip.
   const [hoverPly, setHoverPly] = useState<number | null>(null)
 
-  // Determine back destination
-  const backTo = location.state?.from || '/'
+  // Back goes to where the user came from (the page passes its path with
+  // its selection as state.from). Without one, step back in the history if
+  // there is any, else to the player's game list.
+  const backFrom: string | undefined = location.state?.from
+  const hasHistory = typeof window !== 'undefined' && (window.history.state?.idx ?? 0) > 0
 
   const query = useQuery({
     queryKey: ['game', id],
@@ -74,28 +99,51 @@ export default function GameReview() {
   })
 
   const game = query.data
+  const moveCount = game?.moves.length ?? 0
+  const currentPly = Math.min(
+    chosenPly ?? (game ? resolvePly(plyTarget, game.moves) : 0),
+    moveCount,
+  )
+  const goTo = (ply: number) => setChosenPly(Math.max(0, Math.min(moveCount, ply)))
 
-  // Keyboard navigation
+  // Your errors (inaccuracy and worse), as the position before each one.
+  const errorPlies = useMemo(
+    () => (game ? [...new Set(game.moves.filter(isUserError).map((m) => beforeMove(m.ply)))] : []),
+    [game],
+  )
+  const nextError = errorPlies.find((p) => p > currentPly)
+  const prevError = [...errorPlies].reverse().find((p) => p < currentPly)
+
+  // Keyboard navigation: arrows, Home/End, N/P for the next/previous error.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') setCurrentPly((p) => Math.max(0, p - 1))
-      else if (e.key === 'ArrowRight') setCurrentPly((p) => Math.min((game?.moves.length ?? 0), p + 1))
-      else if (e.key === 'Home') setCurrentPly(0)
-      else if (e.key === 'End') setCurrentPly(game?.moves.length ?? 0)
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      const el = e.target as HTMLElement | null
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return
+      const go = (ply: number) => setChosenPly(Math.max(0, Math.min(moveCount, ply)))
+      if (e.key === 'ArrowLeft') go(currentPly - 1)
+      else if (e.key === 'ArrowRight') go(currentPly + 1)
+      else if (e.key === 'Home') go(0)
+      else if (e.key === 'End') go(moveCount)
+      else if ((e.key === 'n' || e.key === 'N') && nextError !== undefined) go(nextError)
+      else if ((e.key === 'p' || e.key === 'P') && prevError !== undefined) go(prevError)
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [game])
+  }, [currentPly, moveCount, nextError, prevError])
 
+  // Board positions straight from the API (fen_before of the first move,
+  // then fen_after of every move), so nothing is replayed here and a game
+  // that doesn't start from the initial position shows correctly.
   const positions = useMemo(() => {
-    if (!game) return []
-    const chess = new Chess()
-    const fens = [chess.fen()]
-    for (const move of game.moves) {
-      chess.move(move.san)
-      fens.push(chess.fen())
+    if (!game || game.moves.length === 0) return ['start']
+    const out: string[] = []
+    const first = game.moves[0].fen_before
+    out.push(first ? boardFen(first) : 'start')
+    for (const m of game.moves) {
+      out.push(m.fen_after ? boardFen(m.fen_after) : out[out.length - 1])
     }
-    return fens
+    return out
   }, [game])
 
   const evalData = useMemo(() => {
@@ -170,87 +218,12 @@ export default function GameReview() {
     if (!game) return []
     return game.moves
       .map((m, i) => ({ m, ply: i + 1 }))
-      .filter(({ m }) =>
-        m.is_user_move &&
-        m.classification != null &&
-        ['blunder', 'mistake', 'miss', 'inaccuracy'].includes(m.classification),
-      )
+      .filter(({ m }) => isUserError(m))
       .map(({ m, ply }) => ({
         ply,
         eval: m.eval_after_cp != null ? Math.max(-5, Math.min(5, m.eval_after_cp / 100)) : 0,
         classification: m.classification as string,
       }))
-  }, [game])
-
-  // Lichess accuracy. The previous implementation diverged in three ways that
-  // collectively over-rated games by ~10 points: volatility weights were
-  // computed from the spread of *accuracy* values (which cluster near 100), not
-  // from the spread of win-percent values across the whole game; window/weight
-  // had no upper cap; and the final result was a plain weighted mean instead
-  // of being averaged with the harmonic mean (which punishes a single blunder
-  // much harder than the arithmetic mean does).
-  const accuracy = useMemo(() => {
-    if (!game) return null
-    const clamp = (cp: number) => Math.max(-1000, Math.min(1000, cp))
-    const winPercent = (cp: number) =>
-      50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1)
-
-    // White-POV win percent for every position (start + after each move).
-    const wp: number[] = []
-    const firstBefore = game.moves.find((m) => m.eval_before_cp != null)
-    if (firstBefore?.eval_before_cp != null) {
-      wp.push(winPercent(clamp(firstBefore.eval_before_cp)))
-    }
-    for (const m of game.moves) {
-      if (m.eval_after_cp != null) wp.push(winPercent(clamp(m.eval_after_cp)))
-      else if (wp.length > 0) wp.push(wp[wp.length - 1])
-    }
-    if (wp.length < 2) return null
-
-    // Sliding-window volatility weights (clamped 2..8, 0.5..12 per Lichess).
-    const windowSize = Math.max(2, Math.min(8, Math.ceil(wp.length / 10)))
-    const weights: number[] = []
-    for (let i = 0; i < wp.length; i++) {
-      const slice = wp.slice(i, Math.min(wp.length, i + windowSize))
-      const mean = slice.reduce((s, v) => s + v, 0) / slice.length
-      const variance = slice.reduce((s, v) => s + (v - mean) ** 2, 0) / slice.length
-      weights.push(Math.max(0.5, Math.min(12, Math.sqrt(variance))))
-    }
-
-    // Per-move user accuracy, paired with the weight at the position the move
-    // was played from. wpIdx tracks which position in wp corresponds to the
-    // state *before* each move (i.e. the move's starting position).
-    const accs: number[] = []
-    const accWeights: number[] = []
-    let wpIdx = 0
-    for (const m of game.moves) {
-      const here = wpIdx
-      wpIdx++
-      if (!m.is_user_move) continue
-      if (m.eval_before_cp == null || m.eval_after_cp == null) continue
-      const wpB = winPercent(clamp(m.eval_before_cp))
-      const wpA = winPercent(clamp(m.eval_after_cp))
-      const moverIsWhite = m.ply % 2 === 1
-      const drop = moverIsWhite ? Math.max(0, wpB - wpA) : Math.max(0, wpA - wpB)
-      const a = Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * drop) - 3.1668))
-      accs.push(a)
-      accWeights.push(weights[Math.min(here, weights.length - 1)] ?? 0.5)
-    }
-
-    if (accs.length === 0) return null
-    if (accs.length === 1) return Math.round(accs[0] * 10) / 10
-
-    let weightedSum = 0
-    let totalWeight = 0
-    for (let i = 0; i < accs.length; i++) {
-      weightedSum += accs[i] * accWeights[i]
-      totalWeight += accWeights[i]
-    }
-    const weightedMean = weightedSum / totalWeight
-    const harmonicMean = accs.length /
-      accs.reduce((s, a) => s + 1 / Math.max(1, a), 0)
-
-    return Math.round(((weightedMean + harmonicMean) / 2) * 10) / 10
   }, [game])
 
   const classCounts = useMemo(() => {
@@ -315,7 +288,7 @@ export default function GameReview() {
         <p className="text-sm mb-4" style={{ color: 'var(--text-secondary)' }}>
           There is no game with this address in the local database.
         </p>
-        <Link to={backTo} className="text-sm text-indigo-400 hover:text-indigo-300">
+        <Link to={backFrom ?? '/'} className="text-sm text-indigo-400 hover:text-indigo-300">
           ← Back
         </Link>
       </div>
@@ -324,35 +297,52 @@ export default function GameReview() {
 
   const currentFen = positions[currentPly] || 'start'
   const userIsWhite = game.user_color === 'white'
+  const userAccuracy = userIsWhite ? game.accuracy.white : game.accuracy.black
+  const oppAccuracy = userIsWhite ? game.accuracy.black : game.accuracy.white
+  const backTo = backFrom ?? (hasHistory ? null : `/players/${game.player_id}/games`)
+
+  const copyPgn = async () => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(game.pgn)
+      } else {
+        // Older WebView without the async clipboard API.
+        const ta = document.createElement('textarea')
+        ta.value = game.pgn
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(ta)
+        if (!ok) throw new Error('copy failed')
+      }
+      setCopied('done')
+    } catch {
+      setCopied('failed')
+    }
+    setTimeout(() => setCopied('idle'), 2000)
+  }
   const boardOrientation: 'white' | 'black' = userIsWhite ? 'white' : 'black'
   const currentMove = currentPly > 0 ? game.moves[currentPly - 1] : null
 
   // Best move for the *current* position to move from. moves[currentPly] is
   // the next move in the game, whose position_before is what's on the board.
-  const nextMove = currentPly < game.moves.length ? game.moves[currentPly] : null
+  const nextMove: GameMove | null = currentPly < game.moves.length ? game.moves[currentPly] : null
   const bestUci = nextMove?.best_move_uci ?? null
   const bestArrow = bestUci && bestUci.length >= 4
     ? [{ startSquare: bestUci.slice(0, 2), endSquare: bestUci.slice(2, 4), color: 'rgba(34, 197, 94, 0.75)' }]
     : []
-  let bestSan: string | null = null
-  if (bestUci && bestUci.length >= 4) {
-    try {
-      const c = new Chess(currentFen)
-      const move = c.move({
-        from: bestUci.slice(0, 2),
-        to: bestUci.slice(2, 4),
-        promotion: bestUci.length > 4 ? bestUci.slice(4) : undefined,
-      })
-      bestSan = move?.san ?? null
-    } catch {
-      bestSan = null
-    }
-  }
+  // The engine's line from this position, converted to SAN by the backend.
+  const bestLine = nextMove?.best_line_san ?? []
+  const bestSan = bestLine[0] ?? null
   const playedMatchesBest = bestUci != null && nextMove != null && nextMove.uci === bestUci
 
-  // Who's to move at the displayed position, and whether the game is over here.
+  // Who's to move at the displayed position (from the FEN; the ply parity
+  // is the fallback), and whether the game is over here.
   const gameOver = currentPly === game.moves.length
-  const whiteToMove = currentPly % 2 === 0
+  const fenSide = currentFen.split(' ')[1]
+  const whiteToMove = fenSide ? fenSide === 'w' : currentPly % 2 === 0
   const topPlayer = userIsWhite
     ? { name: game.black_username, rating: game.black_rating, color: 'black' as const, isUser: false }
     : { name: game.white_username, rating: game.white_rating, color: 'white' as const, isUser: false }
@@ -377,13 +367,23 @@ export default function GameReview() {
         className="bg-[#16162a] border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex items-center gap-3 text-sm lg:max-w-[var(--top-bar-w)]"
         style={{ '--top-bar-w': boardSize > 0 ? `${boardSize + 382}px` : 'none' } as React.CSSProperties}
       >
-        <Link
-          to={backTo}
-          className="inline-flex items-center gap-1 hover:text-indigo-400 transition-colors whitespace-nowrap"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          ← Back
-        </Link>
+        {backTo ? (
+          <Link
+            to={backTo}
+            className="inline-flex items-center gap-1 hover:text-indigo-400 transition-colors whitespace-nowrap"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            ← Back
+          </Link>
+        ) : (
+          <button
+            onClick={() => navigate(-1)}
+            className="inline-flex items-center gap-1 hover:text-indigo-400 transition-colors whitespace-nowrap"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            ← Back
+          </button>
+        )}
         <span style={{ color: 'var(--text-muted)' }}>&middot;</span>
         <div className="flex items-center gap-2 flex-1 min-w-0" style={{ color: 'var(--text-secondary)' }}>
           <span className="truncate">{game.opening_name || game.eco || 'Unknown opening'}</span>
@@ -399,6 +399,16 @@ export default function GameReview() {
         }`}>
           {game.result} &middot; {game.user_result === 'win' ? 'You won' : game.user_result === 'loss' ? 'You lost' : 'Draw'}
         </span>
+        {game.pgn && (
+          <button
+            onClick={copyPgn}
+            className="px-2 py-0.5 rounded border border-gray-600 text-xs whitespace-nowrap hover:border-indigo-500 transition-colors"
+            style={{ color: copied === 'failed' ? '#f87171' : 'var(--text-secondary)' }}
+            title="Copy this game's PGN to the clipboard"
+          >
+            {copied === 'done' ? 'Copied ✓' : copied === 'failed' ? 'Copy failed' : 'Copy PGN'}
+          </button>
+        )}
       </div>
 
       {/* Left grid column is pinned to (boardSize + 26) on lg+ via the
@@ -448,13 +458,25 @@ export default function GameReview() {
 
           {/* Navigation buttons */}
           <div className="flex items-center justify-center gap-1.5 mt-1">
-            <NavBtn onClick={() => setCurrentPly(0)} label="⟨⟨" title="Jump to start" />
-            <NavBtn onClick={() => setCurrentPly(Math.max(0, currentPly - 1))} label="⟨" title="Previous move (←)" />
+            <NavBtn
+              onClick={() => prevError !== undefined && goTo(prevError)}
+              label="⟨!"
+              title="Previous error of yours (P)"
+              disabled={prevError === undefined}
+            />
+            <NavBtn onClick={() => goTo(0)} label="⟨⟨" title="Jump to start (Home)" />
+            <NavBtn onClick={() => goTo(currentPly - 1)} label="⟨" title="Previous move (←)" />
             <span className="text-xs px-2 font-mono min-w-[64px] text-center" style={{ color: 'var(--text-secondary)' }}>
               {currentPly > 0 ? `${Math.ceil(currentPly / 2)}.${currentPly % 2 === 1 ? '..' : ''}` : 'Start'}
             </span>
-            <NavBtn onClick={() => setCurrentPly(Math.min(positions.length - 1, currentPly + 1))} label="⟩" title="Next move (→)" />
-            <NavBtn onClick={() => setCurrentPly(positions.length - 1)} label="⟩⟩" title="Jump to end" />
+            <NavBtn onClick={() => goTo(currentPly + 1)} label="⟩" title="Next move (→)" />
+            <NavBtn onClick={() => goTo(moveCount)} label="⟩⟩" title="Jump to end (End)" />
+            <NavBtn
+              onClick={() => nextError !== undefined && goTo(nextError)}
+              label="!⟩"
+              title="Next error of yours: inaccuracy or worse (N)"
+              disabled={nextError === undefined}
+            />
           </div>
 
           {/* Eval graph — width pinned to (eval-bar 22 + gap-1 4 + boardSize)
@@ -477,7 +499,7 @@ export default function GameReview() {
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={evalData} margin={{ top: 4, right: 4, left: 4, bottom: 4 }}
                 onClick={(e) => {
-                  if (e?.activeLabel != null) setCurrentPly(Math.round(Number(e.activeLabel)))
+                  if (e?.activeLabel != null) goTo(Math.round(Number(e.activeLabel)))
                 }}
                 onMouseMove={(e) => {
                   if (e?.activeLabel != null) setHoverPly(Math.round(Number(e.activeLabel)))
@@ -595,9 +617,9 @@ export default function GameReview() {
           {/* Accuracy & classification summary */}
           <div className="bg-[#16162a] border border-gray-700 rounded-lg p-4">
             <div className="text-center mb-3">
-              {accuracy !== null ? (
+              {userAccuracy != null ? (
                 <>
-                  <div className="text-3xl font-bold text-indigo-400">{accuracy}%</div>
+                  <div className="text-3xl font-bold text-indigo-400">{userAccuracy}%</div>
                   <div className="text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
                     Accuracy
                     <InfoTip label="How accuracy is calculated">
@@ -607,6 +629,11 @@ export default function GameReview() {
                       are clamped so one missed mate can't tank the whole game.
                     </InfoTip>
                   </div>
+                  {oppAccuracy != null && (
+                    <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                      Opponent: {oppAccuracy}%
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="text-sm" style={{ color: 'var(--text-muted)' }}>Not yet analyzed</div>
@@ -679,22 +706,48 @@ export default function GameReview() {
             </div>
           )}
 
-          {/* Engine's best move from the current position */}
-          {bestSan && (
-            <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span
-                  className="inline-block rounded-sm"
-                  style={{ width: 10, height: 10, background: 'rgba(34, 197, 94, 0.85)' }}
-                  aria-hidden
-                />
-                <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {whiteToMove ? 'White' : 'Black'} to play &mdash; engine suggests
+          {/* Engine's best move and main line from the current position,
+              and what was played instead */}
+          {bestSan && nextMove && (
+            <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="inline-block rounded-sm"
+                    style={{ width: 10, height: 10, background: 'rgba(34, 197, 94, 0.85)' }}
+                    aria-hidden
+                  />
+                  <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    {whiteToMove ? 'White' : 'Black'} to play &mdash; engine suggests
+                  </span>
+                </div>
+                <span className="font-mono text-sm text-green-400">
+                  {bestSan}{playedMatchesBest ? ' ✓' : ''}
                 </span>
               </div>
-              <span className="font-mono text-sm text-green-400">
-                {bestSan}{playedMatchesBest && currentMove ? ' ✓' : ''}
-              </span>
+              {bestLine.length > 1 && (
+                <div className="mt-1 font-mono text-xs" style={{ color: 'var(--text-secondary)' }} title="Engine main line">
+                  {numberedLine(bestLine, nextMove.ply)}
+                </div>
+              )}
+              {!playedMatchesBest && (
+                <div className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+                  Played:{' '}
+                  <span
+                    className="font-mono"
+                    style={{
+                      color: nextMove.is_user_move && nextMove.classification
+                        ? CLASS_COLORS[nextMove.classification]
+                        : 'var(--text-secondary)',
+                    }}
+                  >
+                    {nextMove.san}
+                  </span>
+                  {nextMove.is_user_move && nextMove.classification && isUserError(nextMove) && (
+                    <span> ({nextMove.classification}{nextMove.cp_loss ? `, −${(nextMove.cp_loss / 100).toFixed(2)}` : ''})</span>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -712,7 +765,7 @@ export default function GameReview() {
                 }, []
               ).map((row) => (
                 <MoveRow key={row.num} num={row.num} white={row.white} black={row.black}
-                  currentPly={currentPly} onSelect={setCurrentPly} />
+                  currentPly={currentPly} onSelect={goTo} />
               ))}
             </div>
           </div>
@@ -722,12 +775,19 @@ export default function GameReview() {
   )
 }
 
-function NavBtn({ onClick, label, title }: { onClick: () => void; label: string; title?: string }) {
+function NavBtn({ onClick, label, title, disabled = false }: {
+  onClick: () => void
+  label: string
+  title?: string
+  disabled?: boolean
+}) {
   return (
     <button
       onClick={onClick}
       title={title}
-      className="w-7 h-7 rounded flex items-center justify-center bg-[#16162a] border border-gray-600 hover:bg-gray-700 text-xs transition-colors"
+      aria-label={title}
+      disabled={disabled}
+      className="w-7 h-7 rounded flex items-center justify-center bg-[#16162a] border border-gray-600 hover:bg-gray-700 text-xs transition-colors disabled:opacity-40 disabled:hover:bg-[#16162a]"
       style={{ color: 'var(--text-primary)' }}
     >
       {label}

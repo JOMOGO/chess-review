@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
@@ -19,12 +19,18 @@ export default function TimePressure() {
   const [range, setRange] = useTimeRange()
   // Time pressure needs one tempo with a running clock, so this page keeps
   // its own choice. It starts from the app-wide tempo when that is one.
+  // A link can pick it with ?tempo= (e.g. from a time-pressure recommendation).
   const [globalTimeClass] = useTimeClass()
-  const [timeClass, setTimeClass] = useState<ClockedTimeClass>(() =>
-    (CLOCKED_TIME_CLASSES as string[]).includes(globalTimeClass)
+  const [params] = useSearchParams()
+  const [timeClass, setTimeClass] = useState<ClockedTimeClass>(() => {
+    const fromUrl = params.get('tempo')
+    if (fromUrl && (CLOCKED_TIME_CLASSES as string[]).includes(fromUrl)) {
+      return fromUrl as ClockedTimeClass
+    }
+    return (CLOCKED_TIME_CLASSES as string[]).includes(globalTimeClass)
       ? (globalTimeClass as ClockedTimeClass)
-      : 'blitz',
-  )
+      : 'blitz'
+  })
 
   const query = useQuery({
     queryKey: ['timePressure', id, timeClass, range],

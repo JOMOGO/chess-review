@@ -336,6 +336,26 @@ export default function ImportToast() {
             done={isDone}
           />
 
+          {/* Step 3: the deep pass re-runs the positions around big eval
+              swings at a higher depth. It is slow (minutes for one game),
+              so it gets its own counter instead of looking stuck. Its total
+              grows as more games reach this stage. */}
+          {(status!.deep_total_positions ?? 0) > 0 && (
+            <StepBlock
+              icon="♚"
+              title="Deep analysis"
+              subtitle={
+                status!.deep_analyzed_positions < status!.deep_total_positions
+                  ? `Critical positions at higher depth: ${status!.deep_analyzed_positions.toLocaleString()} of ${status!.deep_total_positions.toLocaleString()}`
+                  : 'Critical positions re-checked at higher depth'
+              }
+              current={status!.deep_analyzed_positions}
+              total={status!.deep_total_positions}
+              active={status!.deep_analyzed_positions < status!.deep_total_positions}
+              done={false}
+            />
+          )}
+
           {/* Source breakdown */}
           {analyzing && status!.analyzed_positions > 0 && (
             <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] pl-5">

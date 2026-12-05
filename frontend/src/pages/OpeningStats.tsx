@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, LabelList,
@@ -15,6 +15,7 @@ import { colorIcon, resultIcon, resultColor } from '../lib/format'
 import WdlBar from '../components/WdlBar'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
+import { gameHref, useFromHere } from '../lib/gameLinks'
 
 const MAX_LABEL_CHARS = 30
 const CHART_TOP_N = 12
@@ -140,7 +141,16 @@ export default function OpeningStats({
   range: TimeRange
   timeClass: TimeClassFilter
 }) {
-  const [expanded, setExpanded] = useState<string | null>(null)
+  // The open opening lives in the URL (?open=), so "Back" from a game
+  // returns to it.
+  const [params, setParams] = useSearchParams()
+  const expanded = params.get('open')
+  const setExpanded = (key: string | null) => {
+    const next = new URLSearchParams(params)
+    if (key) next.set('open', key)
+    else next.delete('open')
+    setParams(next, { replace: true })
+  }
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [minGames, setMinGames] = useState<MinGames>(2)
   const [groupMode, setGroupMode] = useState<GroupMode>(() => {
@@ -331,7 +341,10 @@ export default function OpeningStats({
                 key={g.key}
                 label={g.label}
                 items={g.items}
-                isOpen={expandedGroups.has(g.key)}
+                isOpen={
+                  expandedGroups.has(g.key)
+                  || g.items.some((o) => `${o.opening_name}-${o.color}-${o.eco ?? ''}` === expanded)
+                }
                 onToggle={() => toggleGroup(g.key)}
                 expandedRowKey={expanded}
                 setExpandedRowKey={setExpanded}
@@ -545,6 +558,7 @@ function OpeningGames({
   accuracyByGameId: Map<string, AccuracyPoint>
 }) {
   const [timeClass] = useTimeClass()
+  const from = useFromHere()
   const q = useQuery({
     queryKey: ['games', playerId, 'opening', opening.opening_name, opening.color, range, timeClass],
     queryFn: () =>
@@ -593,8 +607,9 @@ function OpeningGames({
         return (
           <Link
             key={g.id}
-            to={`/games/${g.id}`}
-            state={{ from: `/players/${playerId}/openings?view=list` }}
+            to={gameHref(g.id, 'opening')}
+            state={{ from }}
+            title="Opens at your first error in the opening, or where the opening ends"
             className="block rounded px-2 py-1.5 text-xs flex items-center justify-between hover:bg-gray-700/50"
             style={{ color: 'var(--text-secondary)' }}
           >

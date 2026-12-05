@@ -1,17 +1,42 @@
 """Game endpoints."""
 
 import uuid
+from datetime import datetime
 
+import chess
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from chess_review.analytics.accuracy import compute_game_accuracy
 from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
-from chess_review.models import Game, GameMove, PositionEval
+from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position, PositionEval
+from chess_review.util.fen import fen_key
 
 router = APIRouter(tags=["games"])
+
+# Moves of the engine's main line returned per position (the stored line is
+# at most 5 moves; see engine/analysis_orchestrator.py).
+PV_MAX_PLIES = 6
+
+
+def _parse_position(position: str | None) -> str | None:
+    """A FEN (full, or the 4-field ``fen_key``) -> its ``fen_key``; 422 for
+    something that isn't a position."""
+    if position is None or not position.strip():
+        return None
+    parts = position.split()
+    if len(parts) == 4:
+        parts += ["0", "1"]
+    try:
+        board = chess.Board(" ".join(parts))
+    except ValueError:
+        raise HTTPException(
+            status_code=422, detail="position: not a valid FEN.",
+        ) from None
+    return fen_key(board)
 
 
 # 404 for an unknown player rather than an empty list.
@@ -30,10 +55,26 @@ async def list_games(
         description="Case-insensitive substring match against opening_name.",
     ),
     eco: str | None = None,
-    opp_rating_min: int | None = None,
-    opp_rating_max: int | None = None,
-    user_rating_min: int | None = None,
-    user_rating_max: int | None = None,
+    # Ratings are on chess.com's scale; anything outside it is a typo.
+    opp_rating_min: int | None = Query(None, ge=0, le=4000),
+    opp_rating_max: int | None = Query(None, ge=0, le=4000),
+    user_rating_min: int | None = Query(None, ge=0, le=4000),
+    user_rating_max: int | None = Query(None, ge=0, le=4000),
+    endgame: str | None = Query(
+        None,
+        description="Won-endgame bucket (e.g. KRPvKR): games that reached it "
+        "with a winning eval (EndgameReach).",
+    ),
+    motif: str | None = Query(
+        None,
+        description="Tactical motif (e.g. fork): games where one of your "
+        "moves missed it (MoveTactic).",
+    ),
+    position: str | None = Query(
+        None,
+        description="FEN or fen_key: games that pass through this position "
+        "(after any move).",
+    ),
     played_from: str | None = Query(
         None,
         description="ISO timestamp. Only include games with played_at >= this.",
@@ -67,6 +108,25 @@ async def list_games(
         filters.append(Game.opening_name.ilike(f"%{opening_search}%"))
     if eco:
         filters.append(Game.eco == eco)
+    # Group filters as ``Game.id IN (subquery)`` rather than joins, so a game
+    # with several matching moves (or a repeated position) counts once.
+    if endgame:
+        filters.append(Game.id.in_(
+            select(EndgameReach.game_id).where(EndgameReach.bucket == endgame)
+        ))
+    if motif:
+        filters.append(Game.id.in_(
+            select(GameMove.game_id)
+            .join(MoveTactic, MoveTactic.game_move_id == GameMove.id)
+            .where(MoveTactic.motif == motif, GameMove.is_user_move.is_(True))
+        ))
+    position_key = _parse_position(position)
+    if position_key is not None:
+        filters.append(Game.id.in_(
+            select(GameMove.game_id)
+            .join(Position, Position.id == GameMove.position_after_id)
+            .where(Position.fen_key == position_key)
+        ))
     if analyzed is True:
         filters.append(Game.analyzed_at.isnot(None))
     elif analyzed is False:
@@ -201,42 +261,42 @@ async def get_game(
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
 
-    # Pull the engine's recommended move for every position in the game so the
-    # frontend can draw a Lichess-style "best move" arrow without re-running
-    # the engine. We take the deepest PositionEval per position.
+    # The engine's recommended move and main line for every position a move
+    # was played from, so the frontend can draw the "best move" arrow and
+    # show the line without re-running the engine. Both come from the same
+    # eval row: the deepest one (the most recent on a tie), the same choice
+    # the analysis makes when it reads its cache.
     position_ids = {m.position_before_id for m in game.moves}
-    best_by_pos: dict[uuid.UUID, str] = {}
+    best_row: dict[uuid.UUID, tuple[tuple[int, datetime], str, str]] = {}
     if position_ids:
-        max_depth_sq = (
+        eval_rows = (await session.execute(
             select(
-                PositionEval.position_id.label("pid"),
-                func.max(PositionEval.depth).label("max_depth"),
+                PositionEval.position_id, PositionEval.depth, PositionEval.computed_at,
+                PositionEval.best_move_uci, PositionEval.pv,
+            ).where(
+                PositionEval.position_id.in_(position_ids),
+                or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
             )
-            .where(PositionEval.position_id.in_(position_ids))
-            .group_by(PositionEval.position_id)
-            .subquery()
-        )
-        eval_stmt = select(
-            PositionEval.position_id, PositionEval.best_move_uci
-        ).join(
-            max_depth_sq,
-            and_(
-                PositionEval.position_id == max_depth_sq.c.pid,
-                PositionEval.depth == max_depth_sq.c.max_depth,
-            ),
-        )
-        for pid, best in (await session.execute(eval_stmt)).all():
-            if best:
-                best_by_pos[pid] = best
+        )).all()
+        for pid, depth, computed_at, best, pv in eval_rows:
+            rank = (depth, computed_at)
+            prev = best_row.get(pid)
+            if prev is None or rank > prev[0]:
+                best_row[pid] = (rank, best or "", pv or "")
 
     moves_out = []
     for m in game.moves:
-        best_uci = best_by_pos.get(m.position_before_id)
+        row = best_row.get(m.position_before_id)
+        best_uci = row[1] if row else None
+        fen_before = m.position_before.fen_key if m.position_before else None
+        line = (
+            _line_san(fen_before, row[2] or row[1]) if row is not None and fen_before else []
+        )
         moves_out.append({
             "ply": m.ply,
             "san": m.san,
             "uci": m.uci,
-            "fen_before": m.position_before.fen_key if m.position_before else None,
+            "fen_before": fen_before,
             "fen_after": m.position_after.fen_key if m.position_after else None,
             "clock_remaining_ms": m.clock_remaining_ms,
             "eval_before_cp": m.eval_before_cp,
@@ -246,10 +306,21 @@ async def get_game(
             "phase": m.phase,
             "is_user_move": m.is_user_move,
             "best_move_uci": best_uci or None,
+            # The engine's main line from the position before this move, in
+            # SAN, at most PV_MAX_PLIES long (its first move is the best move).
+            "best_line_san": line,
         })
+
+    # Accuracy per colour, with the one implementation the rest of the app
+    # uses (analytics/accuracy.py); None until the game is analysed.
+    accuracy: dict[str, float | None] = {}
+    for colour in ("white", "black"):
+        acc, _cpl, n = compute_game_accuracy(list(game.moves), side=colour)
+        accuracy[colour] = acc if n > 0 else None
 
     return {
         "id": str(game.id),
+        "player_id": str(game.player_id),
         "white_username": game.white_username,
         "black_username": game.black_username,
         "white_rating": game.white_rating,
@@ -263,6 +334,29 @@ async def get_game(
         "opening_name": game.opening_name,
         "played_at": game.played_at.isoformat(),
         "ply_count": game.ply_count,
+        "analyzed_at": game.analyzed_at.isoformat() if game.analyzed_at else None,
+        "accuracy": accuracy,
         "pgn": game.pgn,
         "moves": moves_out,
     }
+
+
+def _line_san(fen: str, pv: str, max_plies: int = PV_MAX_PLIES) -> list[str]:
+    """A space-separated UCI line from the position ``fen`` (a ``fen_key``)
+    as SAN, stopping at the first move that isn't legal there (an eval row
+    from another source, or a truncated line) and after ``max_plies``."""
+    try:
+        board = chess.Board(fen + " 0 1")
+    except ValueError:
+        return []
+    out: list[str] = []
+    for uci in pv.split()[:max_plies]:
+        try:
+            move = chess.Move.from_uci(uci)
+        except ValueError:
+            break
+        if move not in board.legal_moves:
+            break
+        out.append(board.san(move))
+        board.push(move)
+    return out

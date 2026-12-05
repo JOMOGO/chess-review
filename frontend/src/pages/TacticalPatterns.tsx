@@ -1,5 +1,4 @@
-import { useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
@@ -16,6 +15,7 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import { resultIcon } from '../lib/format'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
+import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
 
 const MOTIF_LABEL: Record<string, string> = {
   fork: 'Forks',
@@ -60,7 +60,17 @@ export default function TacticalPatterns() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
-  const [selected, setSelected] = useState<string | null>(null)
+  // The selected motif lives in the URL (?motif=), so "Back" from a game
+  // and links from a recommendation land on it.
+  const [params, setParams] = useSearchParams()
+  const selected = params.get('motif')
+  const setSelected = (motif: string | null) => {
+    const next = new URLSearchParams(params)
+    if (motif) next.set('motif', motif)
+    else next.delete('motif')
+    setParams(next, { replace: true })
+  }
+  const from = useFromHere()
 
   const summaryQuery = useQuery({
     queryKey: ['motifs', id, range, timeClass],
@@ -211,8 +221,8 @@ export default function TacticalPatterns() {
                   {(examplesQuery.data ?? []).map((ex) => (
                     <Link
                       key={ex.tactic_id}
-                      to={`/games/${ex.game_id}?ply=${Math.max(0, ex.ply - 1)}`}
-                      state={{ from: `/players/${id}/tactics` }}
+                      to={gameHref(ex.game_id, beforeMove(ex.ply))}
+                      state={{ from }}
                       className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
                       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
                     >

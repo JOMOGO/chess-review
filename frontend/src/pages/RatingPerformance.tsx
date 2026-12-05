@@ -1,5 +1,4 @@
-import { useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
@@ -18,12 +17,22 @@ import { CPL_EXPLANATION } from '../lib/explanations'
 import { colorIcon, resultIcon } from '../lib/format'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
+import { gameHref, useFromHere } from '../lib/gameLinks'
 
 export default function RatingPerformance() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
-  const [openBucket, setOpenBucket] = useState<string | null>(null)
+  // The open bucket lives in the URL (?bucket=), so "Back" from a game
+  // returns to it.
+  const [params, setParams] = useSearchParams()
+  const openBucket = params.get('bucket')
+  const setOpenBucket = (bucket: string | null) => {
+    const next = new URLSearchParams(params)
+    if (bucket) next.set('bucket', bucket)
+    else next.delete('bucket')
+    setParams(next, { replace: true })
+  }
 
   const query = useQuery({
     queryKey: ['ratingPerformance', id, range, timeClass],
@@ -164,6 +173,7 @@ function BucketGames({
   // Mirror the analytics filter so the drill-down count matches the header:
   // analyzed games only, restricted to the active time range and tempo.
   const [timeClass] = useTimeClass()
+  const from = useFromHere()
   const q = useQuery({
     queryKey: ['games', playerId, 'rating', bucket.bucket, range, timeClass],
     queryFn: () =>
@@ -215,8 +225,9 @@ function BucketGames({
         return (
           <Link
             key={g.id}
-            to={`/games/${g.id}`}
-            state={{ from: `/players/${playerId}/ratings` }}
+            to={gameHref(g.id, 'first-error')}
+            state={{ from }}
+            title="Opens at your first error in this game"
             className="block rounded px-2 py-1.5 text-xs flex items-center justify-between hover:bg-gray-700/50"
             style={{ color: 'var(--text-secondary)' }}
           >

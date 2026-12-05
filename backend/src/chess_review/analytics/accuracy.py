@@ -10,6 +10,7 @@ game's accuracy.
 import math
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -94,13 +95,20 @@ def _lichess_accuracy(
     return (weighted_mean + harmonic_mean) / 2
 
 
-def compute_game_accuracy(moves: list[GameMove]) -> tuple[float, float, int]:
-    """Compute accuracy %, avg CPL, and user-move count for one game.
+def compute_game_accuracy(
+    moves: list[GameMove], side: Literal["white", "black"] | None = None,
+) -> tuple[float, float, int]:
+    """Compute accuracy %, avg CPL, and move count for one side of one game.
 
     Accuracy is computed with Lichess's full formula: volatility-weighted mean
-    of per-move user-side accuracies, averaged with the harmonic mean so a
-    single blunder isn't diluted by surrounding calm play.
-    Avg CPL = mean of cp_loss across user moves (still useful as a raw metric).
+    of per-move accuracies, averaged with the harmonic mean so a single
+    blunder isn't diluted by surrounding calm play.
+    Avg CPL = mean of cp_loss across those moves (still useful as a raw metric).
+
+    ``side`` ``None`` scores the user's moves; "white" or "black" the moves
+    of that colour (white moves on odd plies), e.g. the opponent's.
+    ``moves`` must be ordered by ply. The count is 0 (and both numbers 0.0)
+    when no move of that side has both evals, i.e. the game isn't analysed.
     """
     # White-POV win percent for every position (start + after each move).
     win_pcts: list[float] = []
@@ -122,13 +130,14 @@ def compute_game_accuracy(moves: list[GameMove]) -> tuple[float, float, int]:
     for m in moves:
         here = wp_idx
         wp_idx += 1
-        if not m.is_user_move:
+        mover_is_white = m.ply % 2 == 1
+        counted = m.is_user_move if side is None else mover_is_white == (side == "white")
+        if not counted:
             continue
         if m.eval_before_cp is None or m.eval_after_cp is None:
             continue
         cb = _clamp_eval_cp(m.eval_before_cp)
         ca = _clamp_eval_cp(m.eval_after_cp)
-        mover_is_white = m.ply % 2 == 1
         user_accs.append((here, _move_accuracy(cb, ca, mover_is_white)))
         if m.cp_loss is not None:
             cpl_values.append(capped_cpl(m.cp_loss))
@@ -140,24 +149,8 @@ def compute_game_accuracy(moves: list[GameMove]) -> tuple[float, float, int]:
     return avg_acc, avg_cpl, len(user_accs)
 
 
-async def get_game_accuracy(
-    session: AsyncSession,
-    game_id: uuid.UUID,
-) -> dict:
-    """Get accuracy score for a single game."""
-    rows = (await session.execute(
-        select(GameMove)
-        .where(GameMove.game_id == game_id)
-        .order_by(GameMove.ply)
-    )).scalars().all()
-
-    accuracy, avg_cpl, n = compute_game_accuracy(list(rows))
-    return {
-        "game_id": str(game_id),
-        "avg_cpl": avg_cpl,
-        "accuracy": accuracy,
-        "move_count": n,
-    }
+# A single game's accuracy (per colour) is served with the game itself by
+# ``api/games.py::get_game``, from ``compute_game_accuracy``.
 
 
 async def get_accuracy_trend(

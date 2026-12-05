@@ -371,7 +371,7 @@ async def test_step4_matches_live_classification(session: AsyncSession) -> None:
         await s.commit()
     async with app_engine.begin() as conn:
         await conn.execute(text("PRAGMA user_version = 3"))
-    assert await migrations.run_migrations(app_engine) == 4
+    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION
 
     assert await _snapshot(mate_gid) == expected_mate
     assert await _snapshot(other_gid) == expected_other

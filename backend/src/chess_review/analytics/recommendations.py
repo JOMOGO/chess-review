@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import chess
 from sqlalchemy import and_, case, func, select
@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from chess_review.analysis.motifs import _PIECE_VALUE
-from chess_review.analysis.winning import WINNING_CP, WON_MIN_PLIES, held_won_position
+from chess_review.analysis.winning import WINNING_CP, WON_MIN_PLIES, won_run_starts
 from chess_review.analytics.accuracy import compute_game_accuracy
 from chess_review.analytics.common import (
     capped_cpl,
@@ -148,6 +148,8 @@ COLOR_MIN_GAP = 0.10
 # lie below it.
 MISSED_WINS_FLOOR = 0.60
 MISSED_WINS_MIN_GAMES = 5
+# Example games (won positions that were not won) listed with the item.
+MISSED_WINS_SAMPLES = 3
 
 # Hung-piece blunder detection. Reference: 40 % of blunders (no own baseline
 # exists; the interval must lie above it).
@@ -529,6 +531,29 @@ def _opening_browser_url(eco: str | None, name: str | None) -> str:
     return "https://lichess.org/opening"
 
 
+def _games_href(player_id: uuid.UUID, **filters: str | int | None) -> str:
+    """In-app link to the game list, filtered to the group an item is about.
+
+    The keys are the game list's URL parameters (``pages/GameList.tsx``):
+    ``openingName`` (exact name), ``eco``, ``color``, ``result``,
+    ``oppMin``/``oppMax`` (opponent rating, ``[min, max)``), ``endgame``
+    (won-endgame bucket) and ``motif`` (missed tactic). Every detector only
+    counts analysed games, so the link does too. The page adds the
+    app-wide range and tempo, so the list shows the games the item rests on.
+    ``None`` values are left out.
+    """
+    params = {k: str(v) for k, v in filters.items() if v is not None}
+    params["analyzed"] = "yes"
+    return f"/players/{player_id}/games?{urlencode(params)}"
+
+
+def _page_href(player_id: uuid.UUID, page: str, **selection: str) -> str:
+    """In-app link to an analysis page, with its selection (query
+    parameters the page reads, e.g. ``bucket`` or ``motif``)."""
+    qs = f"?{urlencode(selection)}" if selection else ""
+    return f"/players/{player_id}/{page}{qs}"
+
+
 # Lichess Puzzle Storm is the timed puzzle mode (analogous to chess.com Puzzle Rush).
 _PUZZLE_STORM_URL = "https://lichess.org/storm"
 
@@ -879,7 +904,7 @@ async def _detect_opening_leaks(
                 {
                     "kind": "review_games",
                     "label": f"Review your {o['games']} games in this opening",
-                    "href": f"/players/{player_id}/opening-stats",
+                    "href": _opening_games_href(player_id, o),
                 },
                 {
                     "kind": "study_line",
@@ -895,6 +920,14 @@ async def _detect_opening_leaks(
         )
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
+
+
+def _opening_games_href(player_id: uuid.UUID, o: dict[str, Any]) -> str:
+    """The games of one opening group: (eco, exact name, colour), the same
+    grouping as ``get_opening_stats``."""
+    return _games_href(
+        player_id, openingName=o["opening_name"], eco=o["eco"], color=o["color"],
+    )
 
 
 def _route(
@@ -964,7 +997,7 @@ async def _detect_anti_repertoire(
                 {
                     "kind": "review_games",
                     "label": f"Review your {o['games']} games in this line",
-                    "href": f"/players/{player_id}/opening-stats",
+                    "href": _opening_games_href(player_id, o),
                 },
             ],
         }
@@ -1238,8 +1271,8 @@ async def _detect_time_pressure(
                 },
                 {
                     "kind": "view_time",
-                    "label": "Open Time Pressure page",
-                    "href": f"/players/{player_id}/time",
+                    "label": f"Open Time Pressure page ({tc})",
+                    "href": _page_href(player_id, "time", tempo=tc),
                 },
             ],
         }
@@ -1321,7 +1354,7 @@ async def _detect_rating_walls(
         if bucket is None or points is None:
             continue
         b = buckets.setdefault(bucket[0], {
-            "label": bucket[0], "low": bucket[1], "games": 0, "points": 0.0,
+            "label": bucket[0], "low": bucket[1], "high": bucket[2], "games": 0, "points": 0.0,
             "expected": 0.0, "wins": 0, "draws": 0, "losses": 0,
             "own_sum": 0, "opp_sum": 0, "cpl_n": 0, "cpl_sum": 0.0,
         })
@@ -1365,37 +1398,50 @@ async def _detect_rating_walls(
         avg_cpl = b["cpl_sum"] / b["cpl_n"] if b["cpl_n"] else 0.0
         # Distinguish "out-prepared" (CPL ~normal) vs "blundering" (CPL high).
         cpl_ratio = avg_cpl / base_cpl
+        # The losses in this bracket (all its games if there are none: a
+        # bracket can fall short on draws alone).
+        if b["losses"]:
+            review = {
+                "kind": "review_games",
+                "label": f"Review your {b['losses']} losses against this bracket",
+                "href": _games_href(player_id, oppMin=b["low"], oppMax=b["high"], result="loss"),
+            }
+        else:
+            review = {
+                "kind": "review_games",
+                "label": f"Review your {n} games against this bracket",
+                "href": _games_href(player_id, oppMin=b["low"], oppMax=b["high"]),
+            }
+        bracket_page = {
+            "kind": "view_ratings",
+            "label": "Open Performance by Rating (this bracket)",
+            "href": _page_href(player_id, "ratings", bucket=b["label"]),
+        }
         if cpl_ratio < 1.1:
             mode = "out-prepared / positional"
             why = "Your CPL is fine here — losses don't come from blunders."
             actions = [
+                review,
                 {
                     "kind": "study_repertoire",
                     "label": "Strengthen your opening repertoire (Lichess studies)",
                     "href": _OPENING_STUDIES_URL,
                     "external": True,
                 },
-                {
-                    "kind": "review_games",
-                    "label": "Drill into your losses against this bracket",
-                    "href": f"/players/{player_id}/ratings",
-                },
+                bracket_page,
             ]
         else:
             mode = "blunder-driven"
             why = f"CPL is {cpl_ratio:.1f}x baseline against this strength — they punish your mistakes."
             actions = [
+                review,
                 {
                     "kind": "puzzle_theme",
                     "label": "Solve tactics puzzles",
                     "href": _lichess_puzzle_url("tactics"),
                     "external": True,
                 },
-                {
-                    "kind": "review_games",
-                    "label": "Review your losses to this bracket",
-                    "href": f"/players/{player_id}/ratings",
-                },
+                bracket_page,
             ]
 
         severity = _severity(cohens_h(exp_rate, score_rate))
@@ -1415,6 +1461,9 @@ async def _detect_rating_walls(
             "volume": round(volume, 3),
             "evidence": {
                 "bucket": b["label"],
+                # Opponent rating range of the bucket, [low, high).
+                "low": b["low"],
+                "high": b["high"],
                 "games": n,
                 "wins": b["wins"], "draws": b["draws"], "losses": b["losses"],
                 "score_rate": round(score_rate, 3),
@@ -1515,8 +1564,8 @@ async def _detect_color_asymmetry(
             },
             {
                 "kind": "filter_games",
-                "label": f"Filter to your {weaker} games",
-                "href": f"/players/{player_id}/games?color={weaker}",
+                "label": f"Review your {by[weaker]['games']} {weaker} games",
+                "href": _games_href(player_id, color=weaker),
             },
         ],
     }
@@ -1561,33 +1610,50 @@ async def _detect_missed_wins(
 
     game_ids = [r.id for r in rows]
     moves = (await session.execute(
-        select(GameMove.game_id, GameMove.ply, GameMove.eval_after_cp)
+        select(
+            GameMove.game_id, GameMove.ply, GameMove.eval_after_cp,
+            GameMove.is_user_move, GameMove.classification,
+        )
         .where(GameMove.game_id.in_(game_ids))
         .order_by(GameMove.game_id, GameMove.ply)
     )).all()
 
     color_by_game = {r.id: r.user_color for r in rows}
     evals_by_game: dict[uuid.UUID, list[tuple[int, int | None]]] = {}
-    for gid, ply, eval_cp in moves:
+    user_moves_by_game: dict[uuid.UUID, list[tuple[int, str | None]]] = {}
+    for gid, ply, eval_cp, is_user, classification in moves:
         sign = 1 if color_by_game[gid] == "white" else -1
         evals_by_game.setdefault(gid, []).append(
             (ply, None if eval_cp is None else sign * eval_cp)
         )
+        if is_user:
+            user_moves_by_game.setdefault(gid, []).append((ply, classification))
 
     winning_games: list[uuid.UUID] = []
+    # Games that were won on the board but not won: the examples to review,
+    # newest first, each with the move where the win slipped away.
+    missed_samples: list[dict[str, Any]] = []
     converted = 0
     drawn = 0
     lost = 0
     for r in rows:
-        if not held_won_position(evals_by_game.get(r.id, [])):
+        starts = won_run_starts(evals_by_game.get(r.id, []))
+        if not any(s is not None for s in starts):
             continue
         winning_games.append(r.id)
         if r.user_result == "win":
             converted += 1
-        elif r.user_result == "draw":
+            continue
+        if r.user_result == "draw":
             drawn += 1
         else:
             lost += 1
+        if len(missed_samples) < MISSED_WINS_SAMPLES:
+            first_won = next(s for s in starts if s is not None)
+            missed_samples.append({
+                "game_id": str(r.id),
+                "move_ply": _slip_ply(user_moves_by_game.get(r.id, []), first_won),
+            })
 
     n = len(winning_games)
     if n < MISSED_WINS_MIN_GAMES:
@@ -1606,7 +1672,6 @@ async def _detect_missed_wins(
     severity = _severity(cohens_h(MISSED_WINS_FLOOR, conversion))
     volume = _share(n, len(rows))
     missed = drawn + lost
-    samples = [str(g) for g in winning_games[:3]]
 
     item = {
         "id": "missed_wins",
@@ -1633,7 +1698,7 @@ async def _detect_missed_wins(
             "reference_rate": MISSED_WINS_FLOOR,
             "threshold_cp": WINNING_CP,
             "min_plies": WON_MIN_PLIES,
-            "sample_game_ids": samples,
+            "sample_games": missed_samples,
         },
         "actions": [
             {
@@ -1659,6 +1724,22 @@ async def _detect_missed_wins(
             item, info, title="You may be leaving winning positions on the board",
         ))
     return []
+
+
+_SLIP_ORDER = (("miss",), ("blunder", "mistake"), ("inaccuracy",))
+
+
+def _slip_ply(user_moves: list[tuple[int, str | None]], won_from: int) -> int:
+    """The user move where a won position slipped away: the first ``miss``
+    (the classifier's label for exactly that) from ``won_from`` on, else the
+    first blunder or mistake, else the first inaccuracy; ``won_from`` itself
+    when none is found. ``user_moves`` are ``(ply, classification)`` in ply
+    order."""
+    for labels in _SLIP_ORDER:
+        for ply, classification in user_moves:
+            if ply >= won_from and classification in labels:
+                return ply
+    return won_from
 
 
 def _hung_net_loss(board: chess.Board, user_colour: chess.Color, captured_value: int) -> int:
@@ -1758,6 +1839,7 @@ async def _detect_blunder_pattern(
     rows = (await session.execute(
         select(
             GameMove.game_id,
+            GameMove.ply,
             GameMove.uci,
             before.fen_key.label("fen_before"),
             Position.fen_key.label("fen_after"),
@@ -1767,6 +1849,8 @@ async def _detect_blunder_pattern(
         .join(Position, GameMove.position_after_id == Position.id)
         .join(before, GameMove.position_before_id == before.id)
         .where(and_(*filters))
+        # Newest games first, so the examples are recent ones.
+        .order_by(Game.played_at.desc(), GameMove.ply)
     )).all()
 
     total = len(rows)
@@ -1775,14 +1859,14 @@ async def _detect_blunder_pattern(
 
     hung = 0
     hung_games: set[uuid.UUID] = set()
-    sample_game_ids: list[uuid.UUID] = []
+    samples: list[dict[str, Any]] = []
     for r in rows:
         captured = _captured_value(r.fen_before, r.uci)
         if _is_hung_piece_blunder(r.fen_after, r.user_color == "white", captured):
             hung += 1
+            if len(samples) < 3 and r.game_id not in hung_games:
+                samples.append({"game_id": str(r.game_id), "move_ply": r.ply})
             hung_games.add(r.game_id)
-            if len(sample_game_ids) < 3 and r.game_id not in sample_game_ids:
-                sample_game_ids.append(r.game_id)
 
     rate = hung / total
     lo, hi = wilson_interval(hung, total, z_for_one_sided(ALPHA))
@@ -1817,7 +1901,7 @@ async def _detect_blunder_pattern(
             "ci_confidence": _confidence(ALPHA),
             "reference_rate": BLUNDER_PATTERN_HUNG_FLOOR,
             "games_affected": len(hung_games),
-            "sample_game_ids": [str(g) for g in sample_game_ids],
+            "sample_games": samples,
         },
         "actions": [
             {
@@ -2181,9 +2265,14 @@ async def _detect_tactic_blindspot(
             "external": True,
         })
     actions.append({
+        "kind": "review_games",
+        "label": f"Review the {int(top.games)} games where you missed {label}",
+        "href": _games_href(player_id, motif=top.motif),
+    })
+    actions.append({
         "kind": "view_tactics",
-        "label": "Open Tactical Patterns page",
-        "href": f"/players/{player_id}/tactics",
+        "label": f"Open Tactical Patterns ({label}, at the missed move)",
+        "href": _page_href(player_id, "tactics", motif=top.motif),
     })
 
     severity = 0.0
@@ -2317,9 +2406,14 @@ async def _detect_endgame_pattern(
             },
             "actions": [
                 {
+                    "kind": "review_games",
+                    "label": f"Review your {n} games that reached {name} from a won position",
+                    "href": _games_href(player_id, endgame=name),
+                },
+                {
                     "kind": "view_endgames",
-                    "label": "Open Endgames page (drill into this bucket)",
-                    "href": f"/players/{player_id}/endgames",
+                    "label": f"Open Endgames ({name}, at the moment it was won)",
+                    "href": _page_href(player_id, "endgames", bucket=name),
                 },
                 {
                     "kind": "puzzle_theme",

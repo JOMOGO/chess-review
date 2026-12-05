@@ -15,6 +15,9 @@ class JobState:
     status: str = "pending"
     total_items: int = 0
     completed_items: int = 0
+    # Deep analysis pass: positions done / picked so far (import jobs).
+    deep_done: int = 0
+    deep_total: int = 0
     error: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None

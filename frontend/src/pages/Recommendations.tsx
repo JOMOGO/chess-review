@@ -5,17 +5,22 @@ import {
   getRecommendations,
   type Recommendation,
   type RecommendationAction,
+  type RecommendationKind,
   type TentativeEvidence,
+  type TimeClassFilter,
+  type TimeRange,
 } from '../api/client'
 import BackButton from '../components/BackButton'
+import RecommendationEvidence from '../components/RecommendationEvidence'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
+import { withScope } from '../lib/gameLinks'
 
-const KIND_LABELS: Record<Recommendation['kind'], string> = {
+const KIND_LABELS: Record<RecommendationKind, string> = {
   opening_leak: 'Opening',
   phase_weakness: 'Phase',
   phase_vs_peer: 'Phase vs peer',
@@ -31,7 +36,7 @@ const KIND_LABELS: Record<Recommendation['kind'], string> = {
   tilt: 'Tilt',
 }
 
-const KIND_COLORS: Record<Recommendation['kind'], string> = {
+const KIND_COLORS: Record<RecommendationKind, string> = {
   opening_leak: '#a78bfa',
   phase_weakness: '#fb923c',
   phase_vs_peer: '#818cf8',
@@ -46,6 +51,11 @@ const KIND_COLORS: Record<Recommendation['kind'], string> = {
   time_of_day: '#22d3ee',
   tilt: '#fb7185',
 }
+
+// A kind from a newer backend that this page doesn't know yet still renders.
+const kindLabel = (kind: string) =>
+  KIND_LABELS[kind as RecommendationKind] ?? kind.replace(/_/g, ' ')
+const kindColor = (kind: string) => KIND_COLORS[kind as RecommendationKind] ?? '#94a3b8'
 
 const TREND_GLYPH: Record<'improving' | 'worsening' | 'stable', string> = {
   improving: '↓',
@@ -237,7 +247,7 @@ function RecommendationCard({
 }) {
   // Tentative items reuse the card but read quieter: dashed border, muted
   // badge, no rank and no trend chip.
-  const color = KIND_COLORS[r.kind]
+  const color = kindColor(r.kind)
   return (
     <div
       className={`rounded-lg border ${tentative ? 'border-dashed' : ''}`}
@@ -268,7 +278,7 @@ function RecommendationCard({
                   : { background: color + '22', color }
               }
             >
-              {KIND_LABELS[r.kind]}
+              {kindLabel(r.kind)}
             </span>
             <span
               className={tentative ? 'font-medium' : 'font-semibold'}
@@ -296,7 +306,7 @@ function RecommendationCard({
 
 /** For a tentative item: its evidence against the bar it missed. */
 function BarDistance({ rec }: { rec: Recommendation }) {
-  const t = rec.evidence.tentative as TentativeEvidence | undefined
+  const t = (rec.evidence as { tentative?: TentativeEvidence } | undefined)?.tentative
   if (!t) return null
   const tooFew = t.sample < t.sample_needed
   return (
@@ -339,7 +349,6 @@ function TrendChip({ trend }: { trend: NonNullable<Recommendation['trend']> }) {
 }
 
 type CatalogueEntry = {
-  kind: Recommendation['kind']
   title: string
   what: string
   when_triggered: string
@@ -347,9 +356,9 @@ type CatalogueEntry = {
   actions: string
 }
 
-const CATALOGUE: CatalogueEntry[] = [
-  {
-    kind: 'opening_leak',
+// Keyed by kind: a kind without an entry does not compile.
+const CATALOGUE: Record<RecommendationKind, CatalogueEntry> = {
+  opening_leak: {
     title: 'Opening leak',
     what:
       'An opening (split by color) where you score clearly worse, or play clearly less accurately, than you do overall.',
@@ -358,10 +367,9 @@ const CATALOGUE: CatalogueEntry[] = [
     evidence:
       'Opening name, ECO code, color, games, W/D/L, your score in it with its plausible range, your overall score, opening CPL and your overall CPL, and which of the two triggered it.',
     actions:
-      'Review your games in that opening (link to the Openings page filtered to it); open Lichess Opening Explorer for the line.',
+      'Review your games in that opening (the game list filtered to the opening and color, in the current range and tempo); open the line on the Lichess Opening Browser.',
   },
-  {
-    kind: 'phase_weakness',
+  phase_weakness: {
     title: 'Phase weakness',
     what:
       'A game phase (opening, middlegame, endgame) where your accuracy is clearly worse than in your other phases.',
@@ -372,8 +380,7 @@ const CATALOGUE: CatalogueEntry[] = [
     actions:
       'Open the Phase Performance page; jump to Lichess puzzles tagged with that phase theme (opening / middlegame / endgame).',
   },
-  {
-    kind: 'phase_vs_peer',
+  phase_vs_peer: {
     title: 'Phase vs peer',
     what:
       'A phase where the opponents you actually face play clearly better than you do in the same games — catches relative weaknesses that phase_weakness misses (your CPL looks fine for you, but lags the player pool you face).',
@@ -384,8 +391,7 @@ const CATALOGUE: CatalogueEntry[] = [
     actions:
       'Open Phase Performance (which now shows the You/Opp/Δ breakdown); solve Lichess puzzles tagged with that phase theme.',
   },
-  {
-    kind: 'time_pressure',
+  time_pressure: {
     title: 'Time-pressure cliff',
     what:
       'Your accuracy drops sharply once your clock runs low in a given time class (bullet, blitz or rapid; daily games have no running clock).',
@@ -394,22 +400,20 @@ const CATALOGUE: CatalogueEntry[] = [
     evidence:
       'Time class, the flagged bucket and the calm reference bucket (moves, games, CPL, blunder rate), the ratio and how many standard errors the gap is.',
     actions:
-      'Open Time Pressure page; try a slower time control; practise on a clock (puzzle rush link).',
+      'Open the Time Pressure page for that time class; try a slower time control; practise on a clock (Puzzle Storm link).',
   },
-  {
-    kind: 'rating_wall',
+  rating_wall: {
     title: 'Rating wall',
     what:
       'An opponent rating bucket where you score demonstrably below what your rating and theirs predict — either because you blunder against that strength, or because you get out-prepared. Losing more often to stronger players is expected and is not a wall.',
     when_triggered:
       'At least 10 rated games against the bucket, and your score (a draw counts as half) is at least 5 points below the score the ratings predict, with even the most favourable plausible value still below it. The bar is raised for the number of buckets checked.',
     evidence:
-      'Bucket, games, W/D/L, your score with its plausible range, the predicted score, average ratings, CPL in the bucket vs your baseline, and a mode: "blunder-driven" (your CPL is high) or "out-prepared / positional" (your CPL is fine, so something else is losing).',
+      'Bucket, games, W/D/L, your points against the points the ratings predict, your score with its plausible range, average ratings, CPL in the bucket vs your baseline, and a mode: "blunder-driven" (your CPL is high) or "out-prepared / positional" (your CPL is fine, so something else is losing).',
     actions:
-      'Blunder-driven: tactics puzzles + review losses. Out-prepared: study opening repertoire + review losses.',
+      'Review your losses against that rating range (the filtered game list); blunder-driven: tactics puzzles, out-prepared: study your opening repertoire; open the bracket on the Performance by Rating page.',
   },
-  {
-    kind: 'color_asymmetry',
+  color_asymmetry: {
     title: 'Color asymmetry',
     what:
       'A clear gap between how you score with white versus black — almost always means one repertoire is weaker than the other. A small edge for white is normal.',
@@ -418,22 +422,20 @@ const CATALOGUE: CatalogueEntry[] = [
     evidence:
       'Weaker color, full breakdown for each color (games, W/D/L, score rate, win rate, CPL), the gap and how many standard errors it is.',
     actions:
-      'Strengthen the weaker repertoire (Lichess studies link); filter the Games list to the weaker color to find patterns.',
+      'Strengthen the weaker repertoire (Lichess studies link); review your games with the weaker color (the filtered game list).',
   },
-  {
-    kind: 'missed_wins',
+  missed_wins: {
     title: 'Missed wins',
     what:
       'Games where your evaluation reached a winning advantage but you didn\'t convert. Strong signal that the win-conversion stage is leaking points.',
     when_triggered:
       'You held ≥ +2.0 eval for at least 4 consecutive plies in at least 5 games, and you won demonstrably less than 60% of those games (even the most favourable plausible conversion rate is below 60%). Games without a result are left out.',
     evidence:
-      'How many games reached a winning eval, how many you converted, drew, lost, the conversion rate with its plausible range, sample game IDs.',
+      'How many games reached a winning eval, how many you converted, drew, lost, the conversion rate with its plausible range, and up to three games you did not win, each opening at the move where the win slipped away.',
     actions:
       'Drill endgame puzzles; open the Phase Performance page to inspect endgame CPL specifically.',
   },
-  {
-    kind: 'endgame_pattern',
+  endgame_pattern: {
     title: 'Endgame type weakness',
     what:
       'A specific endgame (rook + pawns vs rook, K + P vs K, etc.) where you score clearly worse from a winning position than in your won endgames overall — much more actionable than "your endgame is bad" because it points at a concrete technique to study.',
@@ -442,10 +444,9 @@ const CATALOGUE: CatalogueEntry[] = [
     evidence:
       'Endgame, games reached, wins and draws, your score there with its plausible range, your score across all won endgames, games where you didn\'t win, average eval at entry.',
     actions:
-      'Open the Endgames page (drill into the bucket); solve Lichess endgame puzzles.',
+      'Review the games that reached it (the filtered game list); open the Endgames page on that endgame, where each game opens at the moment it was won; solve Lichess endgame puzzles.',
   },
-  {
-    kind: 'anti_repertoire',
+  anti_repertoire: {
     title: 'Unprepared line',
     what:
       'An opening you have met only 3 or 4 times but score very badly in. With so few games only an extreme result is evidence, so this rarely shows up — a couple of losses in a rare line is not yet a repertoire hole.',
@@ -454,10 +455,9 @@ const CATALOGUE: CatalogueEntry[] = [
     evidence:
       'Opening name, ECO, color, games, W/D/L, your score with its plausible range, your overall score, opening CPL.',
     actions:
-      'Open the Lichess Opening Browser for the line; review the few games you have.',
+      'Open the Lichess Opening Browser for the line; review the few games you have (the filtered game list).',
   },
-  {
-    kind: 'tactic_blindspot',
+  tactic_blindspot: {
     title: 'Most-missed tactic',
     what:
       'Which tactical motif (fork, pin, skewer, …) shows up most among the tactics you missed. This describes your own misses; it is not a comparison: there is no reliable figure for how often players at your level miss each motif, so it does not claim you miss it more than others. It is ranked only on how many of your games it touches.',
@@ -466,22 +466,20 @@ const CATALOGUE: CatalogueEntry[] = [
     evidence:
       'Motif, number of missed-tactic moves with it, games affected, its share of all your missed-tactic moves, average cp loss, and the count for every motif.',
     actions:
-      'Solve Lichess puzzles tagged with the motif (when there\'s a matching theme); open the Tactical Patterns page.',
+      'Solve Lichess puzzles tagged with the motif (when there\'s a matching theme); review the games where you missed it (the filtered game list); open the Tactical Patterns page on that motif, where each example opens at the missed move.',
   },
-  {
-    kind: 'blunder_pattern',
+  blunder_pattern: {
     title: 'Blunder pattern (hung pieces)',
     what:
       'Tells you what *kind* of blunder you make. If most of your blunders simply leave a piece the opponent can win, you need basic-safety training, not deep tactics.',
     when_triggered:
       'At least 20 of your blunders analysed, and demonstrably more than 40% of them left a piece en prise: after your move the opponent can capture a piece of yours and come out at least about the exchange ahead (an undefended piece, or a defended one attacked by something cheaper), counting what your move itself captured.',
     evidence:
-      'Blunders examined, hung-piece count, percentage with its plausible range, games affected, 3 sample game IDs.',
+      'Blunders examined, hung-piece count, percentage with its plausible range, games affected, and three example games that open at the blunder.',
     actions:
       'Solve Lichess "hanging piece" puzzles; build the habit of asking what each move attacks/defends before playing it.',
   },
-  {
-    kind: 'time_of_day',
+  time_of_day: {
     title: 'Time-of-day weakness',
     what:
       'You play clearly worse during certain hours. Often correlates with fatigue or late-night sessions.',
@@ -492,8 +490,7 @@ const CATALOGUE: CatalogueEntry[] = [
     actions:
       'Save serious chess for your strong hours; play casually outside them.',
   },
-  {
-    kind: 'tilt',
+  tilt: {
     title: 'Tilt (post-loss drop)',
     what:
       'Within a single session, the game you play right after a loss is clearly less accurate than the game after a win or a draw. Suggests emotional control, not chess skill, is the bottleneck.',
@@ -504,9 +501,9 @@ const CATALOGUE: CatalogueEntry[] = [
     actions:
       'Hard rule: stop playing after 2 consecutive losses; open Accuracy Trend to see the dip in context.',
   },
-]
+}
 
-const KIND_BADGE: Record<Recommendation['kind'], string> = KIND_LABELS
+const CATALOGUE_KINDS = Object.entries(CATALOGUE) as [RecommendationKind, CatalogueEntry][]
 
 function Catalogue() {
   const [open, setOpen] = useState(false)
@@ -525,7 +522,7 @@ function Catalogue() {
       </summary>
       <div className="p-4 border-t" style={{ borderColor: 'var(--border)' }}>
         <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
-          Every recommendation is one of the kinds below. Most compare a
+          Every recommendation is one of the {CATALOGUE_KINDS.length} kinds below. Most compare a
           group of your games or moves with a reference from your own play
           (your overall score, your other phases, your calm clock, what the
           ratings predict, your opponents in the same games) and only show up
@@ -549,9 +546,9 @@ function Catalogue() {
           shown at all.
         </p>
         <div className="space-y-3">
-          {CATALOGUE.map((c) => (
+          {CATALOGUE_KINDS.map(([kind, c]) => (
             <div
-              key={c.kind}
+              key={kind}
               className="rounded p-3 border"
               style={{ background: 'var(--bg-hover)', borderColor: 'var(--border)' }}
             >
@@ -559,11 +556,11 @@ function Catalogue() {
                 <span
                   className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded"
                   style={{
-                    background: KIND_COLORS[c.kind] + '22',
-                    color: KIND_COLORS[c.kind],
+                    background: KIND_COLORS[kind] + '22',
+                    color: KIND_COLORS[kind],
                   }}
                 >
-                  {KIND_BADGE[c.kind]}
+                  {KIND_LABELS[kind]}
                 </span>
                 <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
                   {c.title}
@@ -608,6 +605,8 @@ function ScoreBar({ score }: { score: number }) {
 }
 
 function RecommendationDetail({ rec }: { rec: Recommendation }) {
+  const [range] = useTimeRange()
+  const [timeClass] = useTimeClass()
   return (
     <div className="px-3 pb-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -623,16 +622,7 @@ function RecommendationDetail({ rec }: { rec: Recommendation }) {
           <p className="text-xs uppercase tracking-wide mt-3 mb-1" style={{ color: 'var(--text-muted)' }}>
             Evidence
           </p>
-          <pre
-            className="text-[11px] p-2 rounded overflow-x-auto"
-            style={{
-              background: 'var(--bg-hover)',
-              color: 'var(--text-secondary)',
-              maxHeight: 200,
-            }}
-          >
-            {JSON.stringify(rec.evidence, null, 2)}
-          </pre>
+          <RecommendationEvidence rec={rec} />
         </div>
         <div>
           <p className="text-xs uppercase tracking-wide mb-2" style={{ color: 'var(--text-muted)' }}>
@@ -640,7 +630,7 @@ function RecommendationDetail({ rec }: { rec: Recommendation }) {
           </p>
           <div className="space-y-1.5">
             {rec.actions.map((a, i) => (
-              <ActionLink key={i} action={a} />
+              <ActionLink key={i} action={a} range={range} timeClass={timeClass} />
             ))}
           </div>
         </div>
@@ -649,7 +639,15 @@ function RecommendationDetail({ rec }: { rec: Recommendation }) {
   )
 }
 
-function ActionLink({ action }: { action: RecommendationAction }) {
+function ActionLink({
+  action,
+  range,
+  timeClass,
+}: {
+  action: RecommendationAction
+  range: TimeRange
+  timeClass: TimeClassFilter
+}) {
   const className =
     'block rounded px-3 py-2 text-sm border transition-colors hover:border-indigo-500'
   const style = {
@@ -680,7 +678,7 @@ function ActionLink({ action }: { action: RecommendationAction }) {
     )
   }
   return (
-    <Link className={className} style={style} to={action.href}>
+    <Link className={className} style={style} to={withScope(action.href, range, timeClass)}>
       {action.label}
     </Link>
   )
