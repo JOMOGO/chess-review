@@ -14,6 +14,9 @@ export interface StoredImport {
   jobId: string
   // Started as a full import (Force import); a retry repeats that.
   full?: boolean
+  // Started by the check for new games when the app opens. Such a job that
+  // found nothing to do ends without a result card (see ImportToast).
+  auto?: boolean
 }
 
 export function getStoredPlayer(): StoredPlayer | null {

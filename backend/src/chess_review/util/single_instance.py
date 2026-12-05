@@ -16,6 +16,8 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +26,15 @@ logger = logging.getLogger(__name__)
 # ``Local\``: per Windows session, like the per-user data folder.
 MUTEX_NAME = "Local\\ChessReview.SingleInstance"
 WINDOW_TITLE = "Chess Review"
+
+# Passed by the installer when it relaunches the app after a silent
+# self-update (see installer/chess-review.iss). The old instance is closed by
+# the Windows Restart Manager just before; should it still be winding down
+# (its handles, and so the mutex, are only gone once the process has ended),
+# the new one waits for the lock instead of saying "already running" and
+# leaving the user with no app at all.
+AFTER_UPDATE_ARG = "--after-update"
+AFTER_UPDATE_WAIT_S = 30.0
 
 ERROR_ALREADY_EXISTS = 183
 ERROR_ACCESS_DENIED = 5
@@ -89,6 +100,28 @@ def acquire_instance_lock(name: str = MUTEX_NAME) -> InstanceLock | None:
         return None
     logger.warning("Could not create the single-instance lock; starting anyway")
     return InstanceLock(None)
+
+
+def wait_for_instance_lock(
+    timeout: float,
+    name: str = MUTEX_NAME,
+    *,
+    interval: float = 0.25,
+    acquire: Callable[[str], InstanceLock | None] = acquire_instance_lock,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> InstanceLock | None:
+    """Like ``acquire_instance_lock``, but keep trying for up to ``timeout``
+    seconds while another instance holds the lock. ``None`` when it is
+    still held after that."""
+    deadline = clock() + timeout
+    while True:
+        lock = acquire(name)
+        if lock is not None:
+            return lock
+        if clock() >= deadline:
+            return None
+        sleep(interval)
 
 
 def activate_existing_window(title: str = WINDOW_TITLE) -> bool:

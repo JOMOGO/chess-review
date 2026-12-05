@@ -13,10 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from chess_review import app_settings
+from chess_review.api.analysis import router as analysis_router
 from chess_review.api.games import router as games_router
 from chess_review.api.insights import router as insights_router
 from chess_review.api.players import router as players_router
 from chess_review.api.settings import router as settings_router
+from chess_review.api.updates import router as updates_router
 from chess_review.config import settings
 from chess_review.db import Base, async_session, engine
 from chess_review.engine.stockfish_pool import StockfishPool
@@ -32,7 +34,7 @@ from chess_review.startup import (
 )
 from chess_review.taskqueue.manager import TaskManager
 from chess_review.util.paths import get_log_path, get_static_dir
-from chess_review.version import __version__
+from chess_review.util.version import __version__
 
 _log_file = get_log_path()
 logging.basicConfig(
@@ -108,8 +110,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Chess Review", version=__version__, lifespan=lifespan)
 
-# Paths that answer while startup is still running.
-_ALWAYS_OPEN = frozenset({"/api/health"})
+# Paths that answer while startup is still running. The update check needs
+# neither the database nor the engine, and keeping it open means a build whose
+# startup fails (say, a broken migration) can still be replaced by a fixed one.
+_ALWAYS_OPEN = frozenset({"/api/health", "/api/update-check"})
+# Paths that answer once startup has ended, also when it ended in an error,
+# but not halfway through it: the installer closes the app, and that should
+# not happen in the middle of a migration.
+_OPEN_AFTER_STARTUP = frozenset({"/api/update/install"})
 
 _PHASE_LABELS = {
     PHASE_STARTING: "starting",
@@ -130,7 +138,10 @@ async def require_ready(
     if path.startswith("/api/") and path not in _ALWAYS_OPEN:
         startup: Startup | None = getattr(request.app.state, "startup", None)
         phase = startup.state.phase if startup else PHASE_STARTING
-        if phase != PHASE_READY:
+        allowed = phase == PHASE_READY or (
+            phase == PHASE_ERROR and path in _OPEN_AFTER_STARTUP
+        )
+        if not allowed:
             if phase == PHASE_ERROR and startup and startup.state.error:
                 detail = startup.state.error
             else:
@@ -157,8 +168,10 @@ if settings.dev_mode:
 # API routes
 app.include_router(players_router, prefix="/api")
 app.include_router(games_router, prefix="/api")
+app.include_router(analysis_router, prefix="/api")
 app.include_router(insights_router, prefix="/api")
 app.include_router(settings_router, prefix="/api")
+app.include_router(updates_router, prefix="/api")
 
 
 @app.get("/api/health", response_model=HealthResponse)

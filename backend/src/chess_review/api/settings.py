@@ -22,7 +22,7 @@ from chess_review.schemas import (
     SettingsUpdate,
 )
 from chess_review.util.paths import get_app_data_dir, get_log_path
-from chess_review.version import __version__
+from chess_review.util.version import __version__
 
 logger = logging.getLogger(__name__)
 

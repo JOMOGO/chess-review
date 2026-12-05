@@ -109,6 +109,18 @@ class TaskManager:
     def get_status(self, job_id: uuid.UUID) -> JobState | None:
         return self._jobs.get(job_id)
 
+    def has_active_jobs(self) -> bool:
+        """True while any job is queued or running (and not being cancelled).
+
+        The live analysis board (``POST /api/analyze``) uses this to run its
+        engine on fewer threads while an import/reanalysis is in flight, so a
+        single-position search doesn't steal CPU from the import pool.
+        """
+        return any(
+            state.status in ("pending", "running") and not state.cancel_requested
+            for state in self._jobs.values()
+        )
+
     def find(self, job_key: str) -> uuid.UUID | None:
         """The id of the job enqueued under ``job_key``, while it is known."""
         return self._keys.get(job_key)

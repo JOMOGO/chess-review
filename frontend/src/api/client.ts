@@ -59,7 +59,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       headers: { 'Content-Type': 'application/json' },
       ...init,
     });
-  } catch {
+  } catch (e) {
+    // Aborted on purpose (e.g. TanStack Query dropping a stale live-engine
+    // request): pass the AbortError on, it is not a connection problem.
+    if (init?.signal?.aborted) throw e;
     throw new ApiError(
       0,
       "Can't reach the Chess Review backend. If this keeps happening, restart the app.",
@@ -189,6 +192,23 @@ export function listGames(playerId: string, params?: GameListParams) {
 
 export function getGame(gameId: string) {
   return request<GameDetail>(`/games/${gameId}`);
+}
+
+// Live engine analysis of an arbitrary position (powers the interactive
+// board's variation explorer). Unlike the per-game evals, this hits Stockfish
+// directly, so it can take a second or two. `signal` lets TanStack Query abort
+// stale requests when the user steps to another position.
+export function analyzePosition(
+  fen: string,
+  multipv = 3,
+  depth = 18,
+  signal?: AbortSignal,
+) {
+  return request<AnalyzePositionResult>('/analyze', {
+    method: 'POST',
+    body: JSON.stringify({ fen, multipv, depth }),
+    signal,
+  });
 }
 
 // Insights
@@ -351,6 +371,15 @@ export function openSettingsPath(target: 'data_dir' | 'log_file') {
   });
 }
 
+// Updates
+export function getUpdateCheck() {
+  return request<UpdateCheck>('/update-check');
+}
+
+export function installUpdate() {
+  return request<UpdateInstall>('/update/install', { method: 'POST' });
+}
+
 // Types
 export interface Player {
   id: string;
@@ -481,6 +510,24 @@ export interface GameDetail {
   accuracy: { white: number | null; black: number | null };
   pgn: string;
   moves: GameMove[];
+}
+
+export interface AnalyzeLine {
+  rank: number;
+  eval_cp: number | null;
+  eval_mate: number | null;
+  best_move_uci: string | null;
+  best_move_san: string | null;
+  pv_san: string[];
+  depth: number;
+}
+
+export interface AnalyzePositionResult {
+  fen: string;
+  turn: 'white' | 'black';
+  game_over: boolean;
+  lines: AnalyzeLine[];
+  reduced: boolean;
 }
 
 export interface OpeningTreeNode {
@@ -614,6 +661,22 @@ export interface EngineRetryResult {
   started: boolean;
   engine_state: EngineState;
   engine_error: string | null;
+}
+
+export interface UpdateCheck {
+  current: string;
+  latest: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  download_url: string | null;
+  can_self_install: boolean;
+}
+
+export interface UpdateInstall {
+  started: boolean;
+  download_url: string | null;
+  release_url: string | null;
+  detail: string;
 }
 
 export interface RecommendationAction {

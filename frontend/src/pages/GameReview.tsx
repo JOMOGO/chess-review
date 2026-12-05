@@ -1,12 +1,15 @@
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useCallback } from 'react'
 import { useParams, useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
+import type { PieceDropHandlerArgs, SquareHandlerArgs } from 'react-chessboard'
+import { Chess } from 'chess.js'
+import type { Square } from 'chess.js'
 import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
   ReferenceArea, ReferenceDot,
 } from 'recharts'
-import { getGame, isApiError, type GameMove } from '../api/client'
+import { analyzePosition, getGame, isApiError, type AnalyzeLine, type GameMove } from '../api/client'
 import { beforeMove, isUserError, parsePlyTarget, resolvePly } from '../lib/gameLinks'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
@@ -21,6 +24,23 @@ const PHASE_COLORS: Record<string, string> = {
   middlegame: '#a855f7',
   endgame: '#22c55e',
 }
+
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+
+// Arrows for the engine's top moves. Rank 1 is green (the move), 2/3 are
+// indigo shades that read as weaker alternatives. Colors are SOLID (no alpha):
+// react-chessboard draws the shaft and arrowhead as two shapes painted with
+// this color, so a translucent color doubles up where they overlap and shows
+// an ugly darker band. Opaque colors render as one flat arrow; the board still
+// shows through because the library applies its own uniform arrow opacity.
+// (Hex, not CSS variables: they end up in SVG attributes.)
+const ENGINE_ARROW_COLORS = [
+  '#22c55e',
+  '#6366f1',
+  '#818cf8',
+]
+
+const ENGINE_PREF_KEY = 'chess_review_engine_on'
 
 /** A board FEN from a stored fen_key (which has no move counters). */
 function boardFen(key: string): string {
@@ -38,6 +58,21 @@ function numberedLine(sans: string[], ply: number): string {
       return i === 0 ? `${num}... ${san}` : san
     })
     .join(' ')
+}
+
+// An exploration line branching off the mainline at `fromPly`. `cursor` is how
+// many of its moves are currently shown (0 = the branch-point position itself).
+interface VariationMove {
+  san: string
+  uci: string
+  fen: string
+  from: string
+  to: string
+}
+interface Variation {
+  fromPly: number
+  moves: VariationMove[]
+  cursor: number
 }
 
 export default function GameReview() {
@@ -61,6 +96,21 @@ export default function GameReview() {
   // vertical line whenever the user hovered over a sign flip.
   const [hoverPly, setHoverPly] = useState<number | null>(null)
 
+  // Interactive exploration: a side variation the user plays out by dragging
+  // (or clicking) pieces, branching from whatever position is on the board.
+  const [variation, setVariation] = useState<Variation | null>(null)
+  // Click-to-move: the currently selected source square (null = nothing held).
+  const [selectedSquare, setSelectedSquare] = useState<string | null>(null)
+
+  // Live engine on/off, persisted. When on, every position the user lands on
+  // (mainline or variation) is sent to Stockfish for top-N moves + eval.
+  const [engineOn, setEngineOn] = useState<boolean>(() => {
+    try { return localStorage.getItem(ENGINE_PREF_KEY) !== 'false' } catch { return true }
+  })
+  useEffect(() => {
+    try { localStorage.setItem(ENGINE_PREF_KEY, engineOn ? 'true' : 'false') } catch { /* ignore */ }
+  }, [engineOn])
+
   // Back goes to where the user came from (the page passes its path with
   // its selection as state.from). Without one, step back in the history if
   // there is any, else to the player's game list.
@@ -79,17 +129,188 @@ export default function GameReview() {
     chosenPly ?? (game ? resolvePly(plyTarget, game.moves) : 0),
     moveCount,
   )
-  const goTo = (ply: number) => setChosenPly(Math.max(0, Math.min(moveCount, ply)))
+
+  // Board positions straight from the API (fen_before of the first move,
+  // then fen_after of every move), so nothing is replayed here and a game
+  // that doesn't start from the initial position shows correctly. Always a
+  // full FEN (never 'start'): it also seeds chess.js for the variation
+  // explorer and is what the live engine analyses.
+  const positions = useMemo(() => {
+    if (!game || game.moves.length === 0) return [START_FEN]
+    const out: string[] = []
+    const first = game.moves[0].fen_before
+    out.push(first ? boardFen(first) : START_FEN)
+    for (const m of game.moves) {
+      out.push(m.fen_after ? boardFen(m.fen_after) : out[out.length - 1])
+    }
+    return out
+  }, [game])
+
+  // FEN currently shown on the board: the variation tip (or its branch point)
+  // when exploring, otherwise the mainline position at `currentPly`.
+  const displayFen = useMemo<string | null>(() => {
+    if (!game) return null
+    if (variation) {
+      return variation.cursor === 0
+        ? positions[variation.fromPly] ?? null
+        : variation.moves[variation.cursor - 1]?.fen ?? null
+    }
+    return positions[currentPly] ?? null
+  }, [game, variation, currentPly, positions])
+
+  // Who's to move at the displayed position (from the FEN; the ply parity
+  // is the fallback).
+  const fenSide = displayFen?.split(' ')[1]
+  const whiteToMove = fenSide
+    ? fenSide === 'w'
+    : (variation ? variation.fromPly + variation.cursor : currentPly) % 2 === 0
+
+  // Debounce the position fed to the engine so rapid arrow-stepping fires a
+  // single request for the position you land on, not one per ply.
+  const [debouncedFen, setDebouncedFen] = useState<string | null>(null)
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedFen(displayFen), 250)
+    return () => clearTimeout(t)
+  }, [displayFen])
+
+  const engineQuery = useQuery({
+    queryKey: ['analyze', debouncedFen],
+    queryFn: ({ signal }) => analyzePosition(debouncedFen!, 3, 18, signal),
+    enabled: engineOn && !!debouncedFen,
+    staleTime: Infinity,   // a position's eval never changes
+    gcTime: 5 * 60 * 1000,
+    retry: false,
+  })
+
+  // Only trust engine output once the debounce has caught up to the displayed
+  // position — otherwise we'd briefly paint the previous position's lines.
+  const engineSettled = debouncedFen === displayFen
+  const engineData = engineSettled ? engineQuery.data : undefined
+  const engineReady = engineOn && !!engineData
+  const engineError = engineOn && engineSettled && engineQuery.isError
+    ? (engineQuery.error instanceof Error ? engineQuery.error.message : 'The engine did not answer.')
+    : null
+  const engineLoading = engineOn && !!displayFen && !engineReady && !engineError
+  // During an import the backend runs the engine on reduced threads (still
+  // usable, just shallower/slower); surface that as a subtle indicator.
+  const engineReduced = engineReady && !!engineData?.reduced
+  const engineLines: AnalyzeLine[] =
+    engineReady && engineData && !engineData.game_over ? engineData.lines : []
+
+  // Apply a move (from drag or click) to the displayed position, extending or
+  // starting a variation. Returns false for illegal moves so the piece snaps
+  // back. Auto-queens unless an explicit promotion piece is supplied.
+  const tryMove = useCallback(
+    (from: string, to: string, promo?: string): boolean => {
+      if (!displayFen) return false
+      let move
+      try {
+        const c = new Chess(displayFen)
+        let promotion = promo
+        if (!promotion) {
+          const piece = c.get(from as Square)
+          if (piece?.type === 'p' && (to.endsWith('8') || to.endsWith('1'))) promotion = 'q'
+        }
+        move = c.move({ from, to, promotion })
+      } catch {
+        return false
+      }
+      if (!move) return false
+      const vm: VariationMove = {
+        san: move.san,
+        uci: move.lan,
+        fen: move.after,
+        from: move.from,
+        to: move.to,
+      }
+      setVariation((prev) => {
+        if (!prev) return { fromPly: currentPly, moves: [vm], cursor: 1 }
+        const kept = prev.moves.slice(0, prev.cursor)
+        return { fromPly: prev.fromPly, moves: [...kept, vm], cursor: prev.cursor + 1 }
+      })
+      setSelectedSquare(null)
+      return true
+    },
+    [displayFen, currentPly],
+  )
+
+  const onPieceDrop = useCallback(
+    ({ sourceSquare, targetSquare }: PieceDropHandlerArgs): boolean => {
+      if (!targetSquare) return false
+      return tryMove(sourceSquare, targetSquare)
+    },
+    [tryMove],
+  )
+
+  const onSquareClick = useCallback(
+    ({ square, piece }: SquareHandlerArgs) => {
+      if (selectedSquare && selectedSquare !== square) {
+        if (tryMove(selectedSquare, square)) return
+      }
+      setSelectedSquare(piece && square !== selectedSquare ? square : null)
+    },
+    [selectedSquare, tryMove],
+  )
+
+  const playUci = useCallback(
+    (uci: string) => {
+      if (!uci || uci.length < 4) return
+      tryMove(uci.slice(0, 2), uci.slice(2, 4), uci.length > 4 ? uci[4] : undefined)
+    },
+    [tryMove],
+  )
+
+  // Navigation. The buttons, the chart, the move list and the error jumps
+  // (N/P) all return to the mainline; the arrow keys and ⟨ ⟩ walk the
+  // variation when one is open, then fall through to the game.
+  const goMainline = useCallback(
+    (ply: number) => {
+      setVariation(null)
+      setSelectedSquare(null)
+      setChosenPly(Math.max(0, Math.min(moveCount, ply)))
+    },
+    [moveCount],
+  )
+
+  const stepBack = useCallback(() => {
+    setSelectedSquare(null)
+    if (variation) {
+      // Walk back through the line; at the branch point, drop the variation
+      // and land on the mainline position we branched from.
+      setVariation(variation.cursor > 0 ? { ...variation, cursor: variation.cursor - 1 } : null)
+    } else {
+      setChosenPly(Math.max(0, currentPly - 1))
+    }
+  }, [variation, currentPly])
+
+  const stepForward = useCallback(() => {
+    setSelectedSquare(null)
+    if (variation) {
+      if (variation.cursor < variation.moves.length) {
+        setVariation({ ...variation, cursor: variation.cursor + 1 })
+      }
+    } else {
+      setChosenPly(Math.min(moveCount, currentPly + 1))
+    }
+  }, [variation, currentPly, moveCount])
+
+  const jumpVariation = useCallback((cursor: number) => {
+    setSelectedSquare(null)
+    setVariation((prev) => (prev ? { ...prev, cursor } : prev))
+  }, [])
 
   // Your errors (inaccuracy and worse), as the position before each one.
   const errorPlies = useMemo(
     () => (game ? [...new Set(game.moves.filter(isUserError).map((m) => beforeMove(m.ply)))] : []),
     [game],
   )
+  // Measured from the mainline position (the branch point while exploring).
   const nextError = errorPlies.find((p) => p > currentPly)
   const prevError = [...errorPlies].reverse().find((p) => p < currentPly)
 
-  // Keyboard navigation: arrows, Home/End, N/P for the next/previous error.
+  // Keyboard navigation: arrows walk the game (or the open variation),
+  // Home/End jump to the start/end of the game, N/P to the next/previous
+  // error of yours. The board itself has no shortcuts of its own.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return
@@ -99,35 +320,57 @@ export default function GameReview() {
         el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
         || el.isContentEditable
       )) return
-      const go = (ply: number) => setChosenPly(Math.max(0, Math.min(moveCount, ply)))
       let handled = true
-      if (e.key === 'ArrowLeft') go(currentPly - 1)
-      else if (e.key === 'ArrowRight') go(currentPly + 1)
-      else if (e.key === 'Home') go(0)
-      else if (e.key === 'End') go(moveCount)
-      else if ((e.key === 'n' || e.key === 'N') && nextError !== undefined) go(nextError)
-      else if ((e.key === 'p' || e.key === 'P') && prevError !== undefined) go(prevError)
+      if (e.key === 'ArrowLeft') stepBack()
+      else if (e.key === 'ArrowRight') stepForward()
+      else if (e.key === 'Home') goMainline(0)
+      else if (e.key === 'End') goMainline(moveCount)
+      else if ((e.key === 'n' || e.key === 'N') && nextError !== undefined) goMainline(nextError)
+      else if ((e.key === 'p' || e.key === 'P') && prevError !== undefined) goMainline(prevError)
       else handled = false
       // Home/End and the arrows would otherwise also scroll the page.
       if (handled) e.preventDefault()
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [currentPly, moveCount, nextError, prevError])
+  }, [stepBack, stepForward, goMainline, moveCount, nextError, prevError])
 
-  // Board positions straight from the API (fen_before of the first move,
-  // then fen_after of every move), so nothing is replayed here and a game
-  // that doesn't start from the initial position shows correctly.
-  const positions = useMemo(() => {
-    if (!game || game.moves.length === 0) return ['start']
-    const out: string[] = []
-    const first = game.moves[0].fen_before
-    out.push(first ? boardFen(first) : 'start')
-    for (const m of game.moves) {
-      out.push(m.fen_after ? boardFen(m.fen_after) : out[out.length - 1])
+  // Last move + selection/legal-target highlights on the board.
+  const squareStyles = useMemo<Record<string, React.CSSProperties>>(() => {
+    const styles: Record<string, React.CSSProperties> = {}
+    if (!game) return styles
+    // Highlight the move that led to the displayed position.
+    let lastFrom: string | null = null
+    let lastTo: string | null = null
+    if (variation && variation.cursor > 0) {
+      const vm = variation.moves[variation.cursor - 1]
+      lastFrom = vm.from
+      lastTo = vm.to
+    } else {
+      const ply = variation ? variation.fromPly : currentPly
+      const uci = ply > 0 ? game.moves[ply - 1]?.uci : null
+      if (uci && uci.length >= 4) {
+        lastFrom = uci.slice(0, 2)
+        lastTo = uci.slice(2, 4)
+      }
     }
-    return out
-  }, [game])
+    if (lastFrom) styles[lastFrom] = { background: 'rgba(234, 179, 8, 0.22)' }
+    if (lastTo) styles[lastTo] = { background: 'rgba(234, 179, 8, 0.22)' }
+    // Selected piece + its legal destinations (click-to-move affordance).
+    if (selectedSquare && displayFen) {
+      styles[selectedSquare] = { background: 'rgba(129, 140, 248, 0.45)' }
+      try {
+        const c = new Chess(displayFen)
+        for (const m of c.moves({ square: selectedSquare as Square, verbose: true })) {
+          const occupied = !!c.get(m.to as Square)
+          styles[m.to] = occupied
+            ? { boxShadow: 'inset 0 0 0 4px rgba(129, 140, 248, 0.55)' }
+            : { background: 'radial-gradient(circle, rgba(129,140,248,0.55) 20%, transparent 22%)' }
+        }
+      } catch { /* ignore illegal selection */ }
+    }
+    return styles
+  }, [game, variation, currentPly, selectedSquare, displayFen])
 
   const evalData = useMemo(() => {
     if (!game) return []
@@ -278,7 +521,6 @@ export default function GameReview() {
     )
   }
 
-  const currentFen = positions[currentPly] || 'start'
   const userIsWhite = game.user_color === 'white'
   const userAccuracy = userIsWhite ? game.accuracy.white : game.accuracy.black
   const oppAccuracy = userIsWhite ? game.accuracy.black : game.accuracy.white
@@ -309,23 +551,45 @@ export default function GameReview() {
   const boardOrientation: 'white' | 'black' = userIsWhite ? 'white' : 'black'
   const currentMove = currentPly > 0 ? game.moves[currentPly - 1] : null
 
-  // Best move for the *current* position to move from. moves[currentPly] is
-  // the next move in the game, whose position_before is what's on the board.
+  // Best move for the *mainline* position, from the game analysis.
+  // moves[currentPly] is the next move in the game, whose position_before is
+  // what's on the board. Shown when the live engine is off or has no lines
+  // yet; variations have no stored analysis.
   const nextMove: GameMove | null = currentPly < game.moves.length ? game.moves[currentPly] : null
   const bestUci = nextMove?.best_move_uci ?? null
-  const bestArrow = bestUci && bestUci.length >= 4
-    ? [{ startSquare: bestUci.slice(0, 2), endSquare: bestUci.slice(2, 4), color: 'rgba(34, 197, 94, 0.75)' }]
+  const storedArrow = bestUci && bestUci.length >= 4
+    ? [{ startSquare: bestUci.slice(0, 2), endSquare: bestUci.slice(2, 4), color: ENGINE_ARROW_COLORS[0] }]
     : []
   // The engine's line from this position, converted to SAN by the backend.
   const bestLine = nextMove?.best_line_san ?? []
   const bestSan = bestLine[0] ?? null
   const playedMatchesBest = bestUci != null && nextMove != null && nextMove.uci === bestUci
 
-  // Who's to move at the displayed position (from the FEN; the ply parity
-  // is the fallback), and whether the game is over here.
-  const gameOver = currentPly === game.moves.length
-  const fenSide = currentFen.split(' ')[1]
-  const whiteToMove = fenSide ? fenSide === 'w' : currentPly % 2 === 0
+  // Arrows on the board: the live engine's top moves when available, else the
+  // stored best move (mainline only).
+  const engineArrows = engineLines
+    .filter((l) => l.best_move_uci && l.best_move_uci.length >= 4)
+    .map((l, i) => ({
+      startSquare: l.best_move_uci!.slice(0, 2),
+      endSquare: l.best_move_uci!.slice(2, 4),
+      color: ENGINE_ARROW_COLORS[i] ?? ENGINE_ARROW_COLORS[ENGINE_ARROW_COLORS.length - 1],
+    }))
+  const boardArrows = engineArrows.length > 0 ? engineArrows : (variation ? [] : storedArrow)
+
+  // Eval bar: live engine eval for the displayed position when ready, else the
+  // mainline stored eval. Variations with the engine off get a neutral bar.
+  const topLine = engineLines[0]
+  let evalBarCp: number | null = null
+  let evalBarMate: number | null = null
+  if (engineReady && topLine) {
+    evalBarCp = topLine.eval_cp
+    evalBarMate = topLine.eval_mate
+  } else if (!variation && currentMove) {
+    evalBarCp = currentMove.eval_after_cp ?? null
+  }
+
+  // Whether the game is over at the displayed position.
+  const gameOver = !variation && currentPly === game.moves.length
   const topPlayer = userIsWhite
     ? { name: game.black_username, rating: game.black_rating, color: 'black' as const, isUser: false }
     : { name: game.white_username, rating: game.white_rating, color: 'white' as const, isUser: false }
@@ -334,6 +598,8 @@ export default function GameReview() {
     : { name: game.black_username, rating: game.black_rating, color: 'black' as const, isUser: true }
   const topToMove = !gameOver && ((topPlayer.color === 'white') === whiteToMove)
   const bottomToMove = !gameOver && ((bottomPlayer.color === 'white') === whiteToMove)
+
+  const shownPly = variation ? variation.fromPly + variation.cursor : currentPly
 
   return (
     // Page wrapper sized to exactly (viewport - nav 52 - main py-6 = 100px).
@@ -409,7 +675,7 @@ export default function GameReview() {
             column so the board can claim the full vertical space here. */}
         <div className="flex flex-col min-h-0">
           <div className="flex gap-1 flex-1 min-h-0 justify-start">
-            <EvalBar cp={currentMove?.eval_after_cp ?? null} flipped={boardOrientation === 'black'} />
+            <EvalBar cp={evalBarCp} mate={evalBarMate} flipped={boardOrientation === 'black'} />
 
             {/* Board slot: inner div is sized to the nearest multiple of 8
                 pixels so the chessboard's 1fr×8 grid never falls on a
@@ -417,7 +683,8 @@ export default function GameReview() {
                 squares). `justify-start` sits the board flush against the
                 eval bar; sizing is computed from the parent grid container
                 (see boardSize effect above) so the slot itself doesn't have
-                to be measured. */}
+                to be measured. Pieces can be dragged (or clicked, then the
+                target clicked) to explore a variation. */}
             <div
               className="flex-1 max-w-[920px] flex items-center justify-start"
               style={{ height: '100%', minHeight: 0 }}
@@ -425,10 +692,13 @@ export default function GameReview() {
               {boardSize > 0 && (
                 <div style={{ width: boardSize, height: boardSize }}>
                   <Chessboard options={{
-                    position: currentFen,
+                    position: displayFen ?? START_FEN,
                     boardOrientation: boardOrientation,
-                    allowDragging: false,
-                    arrows: bestArrow,
+                    allowDragging: true,
+                    onPieceDrop: onPieceDrop,
+                    onSquareClick: onSquareClick,
+                    squareStyles: squareStyles,
+                    arrows: boardArrows,
                   }} />
                 </div>
               )}
@@ -438,20 +708,20 @@ export default function GameReview() {
           {/* Navigation buttons */}
           <div className="flex items-center justify-center gap-1.5 mt-1">
             <NavBtn
-              onClick={() => prevError !== undefined && goTo(prevError)}
+              onClick={() => prevError !== undefined && goMainline(prevError)}
               label="⟨!"
               title="Previous error of yours (P)"
               disabled={prevError === undefined}
             />
-            <NavBtn onClick={() => goTo(0)} label="⟨⟨" title="Jump to start (Home)" />
-            <NavBtn onClick={() => goTo(currentPly - 1)} label="⟨" title="Previous move (←)" />
+            <NavBtn onClick={() => goMainline(0)} label="⟨⟨" title="Jump to start (Home)" />
+            <NavBtn onClick={stepBack} label="⟨" title="Previous move (←)" />
             <span className="text-xs px-2 font-mono min-w-[64px] text-center" style={{ color: 'var(--text-secondary)' }}>
-              {currentPly > 0 ? `${Math.ceil(currentPly / 2)}.${currentPly % 2 === 1 ? '..' : ''}` : 'Start'}
+              {shownPly > 0 ? `${Math.ceil(shownPly / 2)}.${shownPly % 2 === 1 ? '..' : ''}` : 'Start'}
             </span>
-            <NavBtn onClick={() => goTo(currentPly + 1)} label="⟩" title="Next move (→)" />
-            <NavBtn onClick={() => goTo(moveCount)} label="⟩⟩" title="Jump to end (End)" />
+            <NavBtn onClick={stepForward} label="⟩" title="Next move (→)" />
+            <NavBtn onClick={() => goMainline(moveCount)} label="⟩⟩" title="Jump to end (End)" />
             <NavBtn
-              onClick={() => nextError !== undefined && goTo(nextError)}
+              onClick={() => nextError !== undefined && goMainline(nextError)}
               label="!⟩"
               title="Next error of yours: inaccuracy or worse (N)"
               disabled={nextError === undefined}
@@ -490,7 +760,7 @@ export default function GameReview() {
                 // own keyboard layer would add a second, invisible one.
                 accessibilityLayer={false}
                 onClick={(e) => {
-                  if (e?.activeLabel != null) goTo(Math.round(Number(e.activeLabel)))
+                  if (e?.activeLabel != null) goMainline(Math.round(Number(e.activeLabel)))
                 }}
                 onMouseMove={(e) => {
                   if (e?.activeLabel != null) setHoverPly(Math.round(Number(e.activeLabel)))
@@ -566,7 +836,7 @@ export default function GameReview() {
                 {hoverPly != null && hoverPly !== currentPly && hoverPly >= 1 && (
                   <ReferenceLine x={hoverPly} stroke="#818cf8" strokeWidth={1} strokeOpacity={0.5} ifOverflow="hidden" />
                 )}
-                {/* Current-ply cursor */}
+                {/* Current-ply cursor (the branch point while exploring) */}
                 {currentPly >= 1 && (
                   <ReferenceLine x={currentPly} stroke="#818cf8" strokeWidth={1.5} ifOverflow="hidden" />
                 )}
@@ -604,6 +874,28 @@ export default function GameReview() {
               the column reads top-to-bottom like a scoresheet. */}
           <PlayerStrip {...topPlayer} toMove={topToMove} />
           <PlayerStrip {...bottomPlayer} toMove={bottomToMove} />
+
+          {/* Variation breadcrumb — only while exploring a side line. */}
+          {variation && (
+            <VariationBar
+              variation={variation}
+              onJump={jumpVariation}
+              onReturn={() => goMainline(variation.fromPly)}
+            />
+          )}
+
+          {/* Live engine: top moves + eval for whatever's on the board. */}
+          <EnginePanel
+            engineOn={engineOn}
+            onToggle={() => setEngineOn((v) => !v)}
+            lines={engineLines}
+            loading={engineLoading}
+            error={engineError}
+            reduced={engineReduced}
+            gameOver={engineReady && !!engineData?.game_over}
+            whiteToMove={whiteToMove}
+            onPlay={playUci}
+          />
 
           {/* Accuracy & classification summary */}
           <div className="bg-[#16162a] border border-gray-700 rounded-lg p-4">
@@ -666,8 +958,9 @@ export default function GameReview() {
             </div>
           </div>
 
-          {/* Current move info */}
-          {currentMove && (
+          {/* Current move info — mainline only (the variation bar covers the
+              explored line). */}
+          {!variation && currentMove && (
             <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-white">
@@ -692,22 +985,22 @@ export default function GameReview() {
             </div>
           )}
 
-          {/* Engine's best move and main line from the current position,
-              and what was played instead */}
-          {bestSan && nextMove && (
+          {/* The game analysis' best move and main line from the current
+              mainline position, and what was played instead. */}
+          {!variation && bestSan && nextMove && (
             <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <span
                     className="inline-block rounded-sm"
-                    style={{ width: 10, height: 10, background: 'rgba(34, 197, 94, 0.85)' }}
+                    style={{ width: 10, height: 10, background: ENGINE_ARROW_COLORS[0] }}
                     aria-hidden
                   />
                   <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                    {whiteToMove ? 'White' : 'Black'} to play &mdash; engine suggests
+                    {whiteToMove ? 'White' : 'Black'} to play &mdash; game analysis suggests
                   </span>
                 </div>
-                <span className="font-mono text-sm text-green-400">
+                <span className="font-mono text-sm" style={{ color: 'var(--success)' }}>
                   {bestSan}{playedMatchesBest ? ' ✓' : ''}
                 </span>
               </div>
@@ -740,7 +1033,7 @@ export default function GameReview() {
           {/* Move list — `flex-1 min-h-0` fills the remaining height of the
               right column. Since the parent grid row is height-capped above,
               this naturally ends exactly where the eval chart ends on the
-              left. */}
+              left. Clicking a move returns to the mainline at that ply. */}
           <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3 overflow-y-auto flex-1 min-h-0">
             <div className="grid grid-cols-[32px_1fr_1fr] gap-y-0.5 text-sm">
               {game.moves.reduce<Array<{ num: number; white?: typeof game.moves[0]; black?: typeof game.moves[0] }>>(
@@ -751,7 +1044,7 @@ export default function GameReview() {
                 }, []
               ).map((row) => (
                 <MoveRow key={row.num} num={row.num} white={row.white} black={row.black}
-                  currentPly={currentPly} onSelect={goTo} />
+                  currentPly={variation ? -1 : currentPly} onSelect={goMainline} />
               ))}
             </div>
           </div>
@@ -818,6 +1111,169 @@ function PlayerStrip({ name, rating, color, isUser, toMove }: {
   )
 }
 
+// Breadcrumb for the active exploration line. Each move is clickable (jump to
+// that point in the line); "Return to game" drops back onto the mainline.
+function VariationBar({ variation, onJump, onReturn }: {
+  variation: Variation
+  onJump: (cursor: number) => void
+  onReturn: () => void
+}) {
+  const fromNum = Math.ceil((variation.fromPly + 1) / 2)
+  return (
+    <section
+      aria-label="Explored variation"
+      className="border rounded-lg p-2.5"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--focus-ring)' }}
+    >
+      <div className="flex items-center justify-between mb-1.5">
+        <span className="text-[11px] uppercase tracking-wide font-semibold" style={{ color: 'var(--text-secondary)' }}>
+          <span aria-hidden>⎇</span> Exploring from move {fromNum}
+        </span>
+        <button
+          type="button"
+          onClick={onReturn}
+          className="text-[11px] px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white transition-colors"
+        >
+          <span aria-hidden>↩</span> Return to game
+        </button>
+      </div>
+      <div className="flex flex-wrap gap-x-1 gap-y-0.5 text-sm font-mono leading-snug">
+        {variation.moves.map((vm, j) => {
+          const ply = variation.fromPly + 1 + j
+          const isWhite = ply % 2 === 1
+          const num = Math.ceil(ply / 2)
+          const active = variation.cursor === j + 1
+          return (
+            <button
+              type="button"
+              key={j}
+              onClick={() => onJump(j + 1)}
+              aria-current={active ? 'step' : undefined}
+              className={`px-1 rounded transition-colors ${active ? 'bg-indigo-600/30' : 'hover:bg-gray-700/50'}`}
+              style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            >
+              {(isWhite || j === 0) && (
+                <span style={{ color: 'var(--text-muted)' }}>{num}.{isWhite ? '' : '..'} </span>
+              )}
+              {vm.san}
+            </button>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+// White-POV eval string. Mate as "M5" / "−M3"; centipawns as "+1.20".
+function formatEval(cp: number | null, mate: number | null): string {
+  if (mate != null) return `${mate > 0 ? '' : '−'}M${Math.abs(mate)}`
+  if (cp == null) return '—'
+  const v = cp / 100
+  return `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(2)}`
+}
+
+// Live engine readout: a toggle plus up to N ranked lines (eval, best move, PV)
+// for the displayed position. Each line is clickable to play its move into the
+// variation explorer. With the engine off, the game analysis card below still
+// shows the stored best move for mainline positions.
+function EnginePanel({
+  engineOn, onToggle, lines, loading, error, reduced, gameOver, whiteToMove, onPlay,
+}: {
+  engineOn: boolean
+  onToggle: () => void
+  lines: AnalyzeLine[]
+  loading: boolean
+  error: string | null
+  reduced: boolean
+  gameOver: boolean
+  whiteToMove: boolean
+  onPlay: (uci: string) => void
+}) {
+  const depth = lines[0]?.depth
+  return (
+    <section aria-label="Live engine" className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
+      <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+          <span>Engine</span>
+          {engineOn && depth != null && <span className="normal-case">· depth {depth}</span>}
+          {engineOn && reduced && (
+            <span className="normal-case" style={{ color: 'var(--warning)' }}
+              title="Running on reduced threads while an import is in progress">· reduced (import)</span>
+          )}
+          {engineOn && loading && (
+            <span className="normal-case text-indigo-400 animate-pulse">· analyzing…</span>
+          )}
+          <InfoTip label="Live engine analysis">
+            Stockfish analyses whatever position is on the board — including any
+            line you play out by dragging pieces. The arrows show its top moves
+            for the side to move (rank 1 brightest). Click a line to play that
+            move into your variation. While a game import is running it analyses
+            on reduced threads so it doesn't slow the import down.
+          </InfoTip>
+        </div>
+        <button
+          type="button"
+          onClick={onToggle}
+          role="switch"
+          aria-checked={engineOn}
+          aria-label="Live engine"
+          title={engineOn ? 'Turn engine off' : 'Turn engine on'}
+          className={`relative w-9 h-5 rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)] ${engineOn ? 'bg-indigo-600' : 'bg-gray-600'}`}
+        >
+          <span
+            className="absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all"
+            style={{ left: engineOn ? 18 : 2 }}
+          />
+        </button>
+      </div>
+
+      {!engineOn ? (
+        <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+          Engine off — turn on for live best moves in any position.
+        </div>
+      ) : error ? (
+        <div className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }} role="status">
+          Live engine unavailable: {error}
+        </div>
+      ) : gameOver ? (
+        <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+          Game over in this position — no moves to analyse.
+        </div>
+      ) : lines.length === 0 ? (
+        <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+          {loading ? 'Asking Stockfish…' : 'No lines.'}
+        </div>
+      ) : (
+        <div className="space-y-1">
+          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            {whiteToMove ? 'White' : 'Black'} to play · engine suggests
+          </div>
+          {lines.map((l, i) => (
+            <button
+              type="button"
+              key={l.rank}
+              onClick={() => l.best_move_uci && onPlay(l.best_move_uci)}
+              className={`w-full flex items-center gap-2 text-left px-2 py-1 rounded transition-colors hover:bg-gray-700/50 ${i === 0 ? 'bg-gray-700/30' : ''}`}
+              title="Play this move into your variation"
+            >
+              <span
+                className="font-mono text-xs font-bold tabular-nums shrink-0 w-12 text-right"
+                style={{ color: i === 0 ? 'var(--success)' : 'var(--text-secondary)' }}
+              >
+                {formatEval(l.eval_cp, l.eval_mate)}
+              </span>
+              <span className="font-mono text-sm shrink-0" style={{ color: 'var(--text-primary)' }}>{l.best_move_san ?? '—'}</span>
+              <span className="font-mono text-xs truncate" style={{ color: 'var(--text-muted)' }}>
+                {l.pv_san.slice(1, 7).join(' ')}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
 function MoveRow({ num, white, black, currentPly, onSelect }: {
   num: number
   white?: { ply: number; san: string; classification: string | null; is_user_move: boolean }
@@ -852,20 +1308,26 @@ function MoveCell({ move, isActive, onClick }: {
   )
 }
 
-function EvalBar({ cp, flipped }: { cp: number | null; flipped: boolean }) {
+function EvalBar({ cp, mate, flipped }: { cp: number | null; mate: number | null; flipped: boolean }) {
   // Lichess-style: the dark background represents black's share; an absolutely
   // positioned white block fills from the white player's side. Using absolute
   // positioning rather than a flex column avoids the percentage-height collapse
   // that left the white half invisible inside a flex parent with no resolved
   // intrinsic height.
-  const whitePct = cp == null
-    ? 50
-    : Math.max(2, Math.min(98, 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * Math.max(-1500, Math.min(1500, cp)))) - 1)))
-  const evalText = cp == null
-    ? null
-    : Math.abs(cp) >= 1000
+  let whitePct: number
+  let evalText: string | null
+  if (mate != null) {
+    whitePct = mate > 0 ? 100 : 0
+    evalText = `${mate > 0 ? '' : '−'}M${Math.abs(mate)}`
+  } else if (cp == null) {
+    whitePct = 50
+    evalText = null
+  } else {
+    whitePct = Math.max(2, Math.min(98, 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * Math.max(-1500, Math.min(1500, cp)))) - 1)))
+    evalText = Math.abs(cp) >= 1000
       ? `${cp > 0 ? '+' : '−'}${(Math.abs(cp) / 100).toFixed(0)}`
       : `${cp > 0 ? '+' : cp < 0 ? '−' : ''}${(Math.abs(cp) / 100).toFixed(1)}`
+  }
   // The number sits at the bar's vertical midpoint and flips its colour based
   // on whichever side currently covers the centre line — so it's always
   // contrast-readable, no matter the orientation.

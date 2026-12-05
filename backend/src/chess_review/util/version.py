@@ -1,8 +1,10 @@
-"""The app's version, from one source: the backend package version.
+"""Single source of truth for the running app version.
 
-``backend/pyproject.toml`` defines it. Every place that shows or sends a
-version (FastAPI, the chess.com user agent, ``/api/health``, the Settings
-page) uses ``__version__`` from here.
+``backend/pyproject.toml`` defines it (bumped by ``/release``; ``build.py``
+reads the same key to stamp the installer filename). Every place that shows
+or sends a version (FastAPI, the chess.com user agent, ``/api/health``, the
+Settings page, the update check) uses ``__version__`` / ``get_version()``
+from here.
 
 Where it is read:
 
@@ -10,10 +12,11 @@ Where it is read:
   itself. An editable install (``pip install -e backend``) only refreshes
   its package metadata when it is reinstalled, so after a version bump the
   metadata can lag behind the file.
-* Installed or frozen (the PyInstaller ``.exe``): the package metadata via
+* Installed or frozen (the packaged app): the package metadata via
   ``importlib.metadata``. ``chess_review.spec`` bundles it with
-  ``copy_metadata``, and ``build.py`` refuses to build when the installed
-  metadata doesn't match ``pyproject.toml``.
+  ``copy_metadata``, ``build.py`` refuses to build when the installed
+  metadata doesn't match ``pyproject.toml``, and the installer wipes
+  ``_internal`` on upgrade so no stale ``dist-info`` lingers next to it.
 * Neither available: ``0.0.0+unknown``, so the app still starts.
 """
 
@@ -27,8 +30,8 @@ from pathlib import Path
 DIST_NAME = "chess-review"
 UNKNOWN_VERSION = "0.0.0+unknown"
 
-# backend/src/chess_review/version.py -> backend/pyproject.toml
-_PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
+# backend/src/chess_review/util/version.py -> backend/pyproject.toml
+_PYPROJECT = Path(__file__).resolve().parents[3] / "pyproject.toml"
 
 
 def pyproject_version(path: Path = _PYPROJECT) -> str | None:
@@ -61,3 +64,8 @@ def read_version(*, frozen: bool | None = None, pyproject: Path = _PYPROJECT) ->
 
 
 __version__ = read_version()
+
+
+def get_version() -> str:
+    """Return the running application version, e.g. ``"2.1.3"``."""
+    return __version__

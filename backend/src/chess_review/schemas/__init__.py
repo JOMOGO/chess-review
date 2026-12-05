@@ -1,4 +1,7 @@
 from chess_review.schemas.api import (
+    AnalyzeLine,
+    AnalyzePositionRequest,
+    AnalyzePositionResponse,
     CancelImportResponse,
     CreatePlayerRequest,
     EngineRetryResponse,
@@ -10,9 +13,14 @@ from chess_review.schemas.api import (
     SettingItem,
     SettingsResponse,
     SettingsUpdate,
+    UpdateCheckResponse,
+    UpdateInstallResponse,
 )
 
 __all__ = [
+    "AnalyzeLine",
+    "AnalyzePositionRequest",
+    "AnalyzePositionResponse",
     "CancelImportResponse",
     "CreatePlayerRequest",
     "EngineRetryResponse",
@@ -24,4 +32,6 @@ __all__ = [
     "SettingItem",
     "SettingsResponse",
     "SettingsUpdate",
+    "UpdateCheckResponse",
+    "UpdateInstallResponse",
 ]

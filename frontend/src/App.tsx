@@ -18,6 +18,7 @@ import NotFound from './pages/NotFound'
 import ErrorBoundary from './components/ErrorBoundary'
 import ImportToast from './components/ImportToast'
 import StartupScreen from './components/StartupScreen'
+import UpdateBanner from './components/UpdateBanner'
 import { useQuery } from '@tanstack/react-query'
 import { getHealth, isApiError, startImport } from './api/client'
 import {
@@ -64,7 +65,7 @@ function useAutoImportOnOpen(ready: boolean) {
         .then(({ job_id, started }) => {
           if (started) suppressAutoImport()
           else autoImportAfterJob = true
-          setStoredImport({ playerId: saved.id, jobId: job_id })
+          setStoredImport({ playerId: saved.id, jobId: job_id, auto: true })
         })
         .catch((e: unknown) => {
           // The stored player is gone from the database: forget it and show
@@ -169,6 +170,7 @@ function App() {
           Chess Review
         </Link>
         <div className="flex items-center gap-3">
+          <VersionBadge version={health?.version} />
           <PlayerNav />
           {ready && <SettingsLink />}
           {ready && <ToastToggle />}
@@ -179,7 +181,22 @@ function App() {
         {ready ? <AppRoutes /> : <StartupScreen health={health} unreachable={unreachable} />}
       </main>
       {ready && <ImportToast />}
+      {/* The update check answers during startup too (it needs neither the
+          database nor the engine), so a build that can't finish starting
+          can still be replaced by a newer one. */}
+      <UpdateBanner />
     </div>
+  )
+}
+
+// The running app version (from /api/health, which answers from the first
+// second), left of the player name.
+function VersionBadge({ version }: { version: string | undefined }) {
+  if (!version) return null
+  return (
+    <span className="text-xs font-mono" style={{ color: 'var(--text-secondary)' }} title="App version">
+      v{version}
+    </span>
   )
 }
 

@@ -24,6 +24,14 @@ interface RefreshMark {
   value: number
 }
 
+// The on-open check for new games found nothing: no new games, nothing left
+// to analyze, no warning. Not worth a result card; the toast just goes away
+// (a Force import that finds nothing still says "Up to date").
+function isQuietAutoImport(stored: { auto?: boolean }, s: ImportStatus): boolean {
+  return !!stored.auto && s.status === 'done' && !s.error
+    && s.total_games === 0 && s.analyzed_positions === 0
+}
+
 // A job that reached done/failed/cancelled. Kept in component state so the result
 // (and any error) stays on screen after the stored import is cleared.
 interface FinishedJob {
@@ -75,7 +83,7 @@ export default function ImportToast() {
       // and Force import are never blocked by a finished job. A failure or a
       // warning pops the toast open even if it was minimized.
       if (s && isFinalJobStatus(s.status)) {
-        setFinished({ playerId, full, status: s })
+        setFinished(isQuietAutoImport(stored!, s) ? null : { playerId, full, status: s })
         setRetryError(null)
         setStoredImport(null)
         if (s.status === 'failed' || s.error) setToastVisible(true)

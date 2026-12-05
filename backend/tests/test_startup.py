@@ -34,9 +34,13 @@ class FakePool:
 
     instances: list["FakePool"] = []
 
-    def __init__(self, path: str, pool_size: int = 2, hash_mb: int = 256) -> None:
+    def __init__(
+        self, path: str, pool_size: int = 2, hash_mb: int = 256, **interactive: int,
+    ) -> None:
         self.path = path
         self.pool_size = pool_size
+        # interactive_threads / interactive_hash_mb / interactive_busy_threads
+        self.interactive = interactive
         self._started = False
         self.stopped = False
         FakePool.instances.append(self)

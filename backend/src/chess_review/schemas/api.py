@@ -144,3 +144,52 @@ class OpenPathRequest(BaseModel):
 
 class OpenPathResponse(BaseModel):
     opened: str
+
+
+class UpdateCheckResponse(BaseModel):
+    """Result of comparing the running version against the latest GitHub release."""
+
+    current: str
+    latest: str | None
+    update_available: bool
+    release_url: str | None
+    download_url: str | None
+    # True only in the packaged app with a downloadable installer asset — i.e.
+    # when POST /update/install can actually self-upgrade. In dev the UI should
+    # fall back to opening download_url/release_url in the browser.
+    can_self_install: bool
+
+
+class UpdateInstallResponse(BaseModel):
+    started: bool
+    download_url: str | None
+    release_url: str | None
+    detail: str
+
+
+class AnalyzePositionRequest(BaseModel):
+    fen: str
+    multipv: int = 3
+    depth: int = 18
+
+
+class AnalyzeLine(BaseModel):
+    """One engine line for an interactively-analysed position. Evals are from
+    White's perspective, matching the stored per-game evals and the eval bar."""
+
+    rank: int
+    eval_cp: int | None
+    eval_mate: int | None
+    best_move_uci: str | None
+    best_move_san: str | None
+    pv_san: list[str]
+    depth: int
+
+
+class AnalyzePositionResponse(BaseModel):
+    fen: str
+    turn: str  # "white" | "black" — side to move
+    game_over: bool
+    lines: list[AnalyzeLine]
+    # True when an import was in flight, so the engine ran on reduced threads.
+    reduced: bool = False

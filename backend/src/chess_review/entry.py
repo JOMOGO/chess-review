@@ -4,6 +4,7 @@ import html
 import logging
 import os
 import socket
+import sys
 import threading
 import time
 
@@ -12,10 +13,13 @@ import uvicorn
 
 from chess_review.util.paths import get_app_data_dir, get_log_path
 from chess_review.util.single_instance import (
+    AFTER_UPDATE_ARG,
+    AFTER_UPDATE_WAIT_S,
     InstanceLock,
     acquire_instance_lock,
     activate_existing_window,
     show_already_running,
+    wait_for_instance_lock,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,12 +141,25 @@ def _ensure_file_logging() -> None:
 _instance_lock: InstanceLock | None = None
 
 
+def take_instance_lock(args: list[str]) -> InstanceLock | None:
+    """The single-instance lock, or ``None`` when another instance has it.
+
+    After a silent self-update the installer starts the new version with
+    ``--after-update`` right after closing the old one; that start waits
+    (up to ``AFTER_UPDATE_WAIT_S``) for the old process to let go of the
+    lock. Any other start checks once.
+    """
+    if AFTER_UPDATE_ARG in args:
+        return wait_for_instance_lock(AFTER_UPDATE_WAIT_S)
+    return acquire_instance_lock()
+
+
 def main() -> None:
     global _instance_lock
     # Before anything touches the database or picks a port: a second start
     # only brings the running window forward (or says it is running) and
     # exits without starting a server.
-    _instance_lock = acquire_instance_lock()
+    _instance_lock = take_instance_lock(sys.argv[1:])
     if _instance_lock is None:
         if not activate_existing_window():
             show_already_running()

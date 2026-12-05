@@ -1,6 +1,7 @@
 name: Release
 
-# Manual-only build. Builds the Windows .exe for a given tag and attaches it
+# Manual-only build. Builds the Windows installer (ChessReview-Setup-vX.Y.Z.exe,
+# wrapping the PyInstaller one-dir build) for a given tag and attaches it
 # to that tag's GitHub Release — creates the release if one doesn't exist,
 # otherwise uploads the asset without touching the body.
 #
@@ -13,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build and attach .exe to (must already exist on the remote)'
+        description: 'Tag to build and attach the installer to (must already exist on the remote)'
         required: true
         type: string
 
@@ -51,7 +52,7 @@ jobs:
         run: npm ci
 
       # The checks run before anything is built; a failing step stops the
-      # job, so no .exe is built or uploaded. Same checks as ci.yml.
+      # job, so no installer is built or uploaded. Same checks as ci.yml.
       - name: Backend tests
         run: python -m pytest backend -q
 
@@ -63,24 +64,31 @@ jobs:
         working-directory: frontend
         run: npm run build
 
-      # The checks above already ran, so build.py skips them.
-      - name: Build .exe
+      - name: Install Inno Setup
+        # ISCC is NOT preinstalled on the windows-latest (Server 2025) image.
+        run: choco install innosetup -y
+        shell: pwsh
+
+      # The checks above already ran, so build.py skips them. It still checks
+      # that the installed package metadata matches pyproject.toml's version.
+      - name: Build one-dir app + installer
         run: python build.py --skip-checks
 
-      - name: Verify .exe exists
+      - name: Verify installer exists
         shell: pwsh
         run: |
-          if (-not (Test-Path dist/chess-review.exe)) {
-            Write-Error "dist/chess-review.exe not produced"
+          $installer = Get-ChildItem dist/ChessReview-Setup-v*.exe -ErrorAction SilentlyContinue
+          if (-not $installer) {
+            Write-Error "Installer dist/ChessReview-Setup-v*.exe not produced"
             exit 1
           }
-          Get-Item dist/chess-review.exe | Select-Object Name, Length
+          $installer | Select-Object Name, Length
 
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag }}
-          files: dist/chess-review.exe
+          files: dist/ChessReview-Setup-v*.exe
           fail_on_unmatched_files: true
           # Don't generate notes — preserves whatever the /release command
           # (or you) wrote into the release body.

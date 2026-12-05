@@ -30,6 +30,7 @@ from typing import Any
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from chess_review import app_settings
 from chess_review.config import settings
 from chess_review.db import _set_sqlite_pragma, async_session
 from chess_review.engine import sf_download
@@ -241,7 +242,19 @@ class Startup:
             logger.info(
                 "Stockfish Hash: %d MB per engine (%d engines)", hash_mb, self._worker_count,
             )
-            pool = StockfishPool(sf_path, pool_size=self._worker_count, hash_mb=hash_mb)
+            # The pool runs one-thread engines for import throughput; its
+            # separate interactive engine (the live analysis board) gets every
+            # core when idle and drops to the cores the pool leaves free while
+            # an import runs, so it never oversubscribes the CPU.
+            cpu_count = app_settings.cpu_count()
+            pool = StockfishPool(
+                sf_path,
+                pool_size=self._worker_count,
+                hash_mb=hash_mb,
+                interactive_threads=cpu_count,
+                interactive_hash_mb=hash_mb,
+                interactive_busy_threads=max(1, cpu_count - self._worker_count),
+            )
             await pool.start()
             if not pool.available:
                 await pool.stop()

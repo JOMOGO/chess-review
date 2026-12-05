@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Everything since 1.1.4. The version number is still 1.1.4; it is raised at the next release.
+Work done on top of 1.1.4 in parallel with the 2.0.0–2.1.3 releases and merged with them; the analysis board, installer and update system of those releases are kept as they were. The version number is still 2.1.3; it is raised at the next release.
 
 ### Added
 - **Cancel** an import or analysis from the progress panel (with a short confirmation). Finished games stay analyzed, the game being analyzed at that moment stays unanalyzed, and the rest is picked up the next time the app starts (`POST /api/players/{id}/import/cancel`; jobs end with the status `cancelled`).
@@ -23,8 +23,12 @@ Everything since 1.1.4. The version number is still 1.1.4; it is raised at the n
 - Progress of the deep analysis pass in the progress panel (migration 5).
 
 ### Changed
-- One version number for the whole app, taken from the backend package (`backend/pyproject.toml`): FastAPI, the chess.com user agent, `/api/health` and the Settings page. The window title is "Chess Review".
-- Imports are incremental: only the archive months since the last import are fetched (Force import does a full one), months that keep failing are skipped and reported, and already analyzed games are not queued again. One import or reanalysis job per player.
+- The version from `util/version.py` (the one module that reads `backend/pyproject.toml`, on `/api/health` since 2.1.0) is also used for FastAPI, the chess.com user agent and the Settings page; `build.py` refuses to build when the installed package metadata has another version. The window title is "Chess Review".
+- Game review: the analysis board from 2.0.0 now takes its positions from the API (`fen_before`/`fen_after`), shows the accuracy computed by the backend and uses the theme colours; N/P (next/previous error) leave an open variation and return to the game.
+- The update check answers while the app is still starting up, and installing an update is possible once startup has ended (also when it failed), so a build that can't start can still be replaced.
+- The quiet auto-import (2.1.3) applies to the check on opening the app only, and only when it found no new games and nothing left to analyze; a Force import that finds nothing still says "Up to date", and a warning still shows.
+- After a silent self-update the installer starts the app with `--after-update`; that start waits for the old instance to release the single-instance lock instead of reporting "already running".
+- Imports are incremental: only the archive months since the last import are fetched (Force import does a full one), months that keep failing are skipped and reported, and already analyzed games are not queued again. The one-job-per-player rule (2.1.0) is kept in the database: `POST /import` returns the running job with `started: false`, the status endpoint shows an unfinished job first, and startup recovery skips players that already have one.
 - Move classification, phase and derived statistics reworked (one definition of a won position, capped CPL, tablebase distance to mate in moves); migrations 2–4 correct stored evaluations and re-classify from cache.
 - Accessibility: toggles report their state (`aria-pressed`, `aria-expanded`), icon-only buttons and form fields have names, info tips open on keyboard focus and close with Escape, the game-list filter menus close with Escape, the progress panel announces state changes, the game review's keys leave form fields alone and its eval graph can be used with the keyboard.
 - Contrast: muted text, classification, motif and recommendation-kind colours and the progress panel use theme variables with a dark and a light variant of at least 4.5:1.
@@ -35,7 +39,47 @@ Everything since 1.1.4. The version number is still 1.1.4; it is raised at the n
 - Errors and empty states are shown honestly: an error boundary, a not-found page, readable API errors, JSON 404s for unknown API paths, bounded query parameters, and a username check before a player is created.
 
 ### Removed
-- Unused API schemas and the unused `GET /api/positions/{fen_key}/eval` endpoint.
+- Unused API schemas.
+
+## [2.1.3] - 2026-06-01
+
+### Added
+- App icon (generated from the favicon), embedded in the `.exe` and used by the installer, so the window, taskbar, installer and Start Menu / desktop shortcuts carry it.
+
+### Changed
+- Quieter auto-import: when the check for new games on opening the app finds nothing (0 analysed positions), the progress toast no longer parks an "Analysis complete - 0 positions" card.
+
+## [2.1.2] - 2026-06-01
+
+### Added
+- The app version (from `/api/health`) in the navigation bar, left of the player name.
+
+### Fixed
+- Self-update: the app now reopens after a silent install (an explicit silent-only `[Run]` entry instead of the Restart Manager's restart), and the installer wipes `_internal` before copying the new build so no stale package metadata makes the version lookup ambiguous.
+
+## [2.1.1] - 2026-06-01
+
+### Fixed
+- Dashboard game count: shows the full library instead of the size of the last (incremental) import.
+
+## [2.1.0] - 2026-05-31
+
+### Added
+- In-app updates: the version on `/api/health`, `GET /api/update-check` against the latest GitHub release, a banner when a newer version is out, and `POST /api/update/install` (installed app only) that downloads the installer and runs it silently.
+
+### Fixed
+- Analysis stalling under Lichess throttling: timeouts, 429s and server errors count toward a small consecutive-failure budget that switches the cloud off for the rest of the job, so the Stockfish pool keeps working.
+- One analysis job per player: the import endpoint attaches to a job already running for the player (e.g. the startup recovery) instead of starting a competing one that sat at "Starting..."; the recovery job reports a real position total.
+- Engine arrows on the game review use solid colours, so overlapping shaft and head no longer show a darker band.
+
+## [2.0.0] - 2026-05-31
+
+### Added
+- Interactive analysis board on the game review: drag or click pieces to explore variations (breadcrumb with return to the game), and a live engine panel with Stockfish's top three lines, eval and principal variation for the position on the board, ranked arrows and a live eval bar (including mate). `POST /api/analyze` runs on a dedicated multi-threaded engine next to the import pool, on fewer threads while an import runs.
+- Distribution as one per-user Inno Setup installer (`ChessReview-Setup-vX.Y.Z.exe`, no admin prompt, Start Menu shortcut); `build.py` compiles it after PyInstaller and the release workflow installs Inno Setup and uploads the installer.
+
+### Changed
+- PyInstaller builds a one-dir app instead of one file, which fixes multi-minute cold starts (self-extraction plus virus scanning on every launch).
 
 ## [1.1.4]
 

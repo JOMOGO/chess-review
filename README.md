@@ -6,7 +6,7 @@ across all your games — not just one-off blunders.
 
 ## What it shows you
 
-- **Per-game review** with a Lichess-style eval bar, best-move arrow (sourced from the cached engine line, no extra calls), bottom eval chart with phase bands and blunder/mistake dots, and move classification (best / good / inaccuracy / mistake / blunder / miss).
+- **Per-game review** with a Lichess-style eval bar, bottom eval chart with phase bands and blunder/mistake dots, move classification (best / good / inaccuracy / mistake / blunder / miss), the stored best move and main line, jumps to your next/previous error, and an **interactive analysis board**: play out any variation and get live multi-PV Stockfish lines with ranked arrows for the position on the board.
 - **Unified Openings page** with two views of the same data: a *Win Rates* list grouped by ECO family or name prefix (collapsible) and a *Move Tree* showing your moves stacked by shared lines. Win rate uses the chess-standard score = (W + 0.5·D) / N.
 - **Move Tree** with per-position W-D-L bars, score%, and a colour filter so you can view your repertoire one colour at a time.
 - **Phase performance** — opening vs. middlegame vs. endgame CPL.
@@ -17,32 +17,37 @@ across all your games — not just one-off blunders.
 
 - Imports chess.com archives newest-first, parses PGNs with `python-chess`, and **deduplicates positions** across games via a normalized FEN key (halfmove/fullmove stripped).
 - **Two-pass Stockfish analysis**: an inventory pass at depth 14 over every position, then a deep pass at depth 25 on the positions on either side of any move whose eval swings by more than 100 cp, plus a few likely missed tactics per game. Both depths can be changed on the Settings page.
-- **Engine pinned per game** so the transposition table stays hot across overlapping positions in the same game.
-- **Cache layered before the engine**: in-DB `PositionEval` rows → Lichess tablebase (≤7 pieces) → Lichess cloud eval (opening only) → local Stockfish.
+- **Engine pinned per game** so the transposition table stays hot across overlapping positions in the same game. The live analysis board uses one extra, separate engine (all cores when idle, the cores the pool leaves free during an import), so it never takes a pool engine.
+- **Cache layered before the engine**: in-DB `PositionEval` rows → Lichess tablebase (≤7 pieces) → Lichess cloud eval (opening only; switched off for the rest of a job after repeated timeouts or rate limits, so a throttled cloud never stalls the engines) → local Stockfish.
 - **Stockfish is downloaded on first launch** (not bundled): a CPU-tier-matched Stockfish 18 build (AVX-512 → BMI2 → x86-64 fallback chain, picked via CPUID). The window opens right away and shows the download; if it fails, the progress panel has a retry button.
 
 ## Install
 
-Download `chess-review.exe` from the [Releases](../../releases) page and double-click. The first start needs an internet connection to download Stockfish (about 30 MB).
+Download `ChessReview-Setup-vX.Y.Z.exe` from the [Releases](../../releases) page and run it. It installs per-user (no admin prompt) and adds a Start Menu shortcut (and an optional desktop shortcut). Since the installer is unsigned, Windows SmartScreen may warn on first run — choose **More info → Run anyway**. The first start needs an internet connection to download Stockfish (about 30 MB).
 
-App data (SQLite DB, log, downloaded Stockfish binary) lives in `%LOCALAPPDATA%\ChessReview\`; the Settings page shows the paths and opens them in Explorer. Uninstalling is just deleting the `.exe` and that folder.
+App data (SQLite DB, log, the auto-downloaded Stockfish binary, WebView2 profile) lives in `%LOCALAPPDATA%\ChessReview\`, separate from the program files; the Settings page shows the paths and opens them in Explorer. Uninstall via **Settings → Apps → "Chess Review"** (or the Start Menu uninstaller); your data folder is left intact — delete `%LOCALAPPDATA%\ChessReview\` manually to remove it.
 
 Only one copy of the app runs at a time: starting it again brings the open window to the front.
 
+**Updates**: the app checks GitHub for a newer release when it opens (at most every six hours) and shows a banner bottom right. In the installed app, **Update now** downloads the new installer, runs it silently, and the app closes and reopens on the new version; in a dev build the banner opens the download page instead. The running version is shown in the navigation bar and on the Settings page.
+
 ## Using it
 
-- Import a chess.com username; the progress panel (top right) shows the download and the analysis. New games are fetched each time the app opens.
+- Import a chess.com username; the progress panel (top right) shows the download and the analysis. New games are fetched each time the app opens; when that check finds nothing new, the panel closes by itself.
 - The panel's **Cancel** stops an import or analysis. Finished games stay analyzed; the rest is analyzed the next time the app starts.
+- **Game review**: step through the game with the arrow keys, Home/End, and **N**/**P** for your next/previous error (inaccuracy or worse). Drag a piece (or click it, then its target square) to explore a variation; **Return to game** or any move in the move list goes back. The live engine panel shows Stockfish's top three lines for whatever is on the board (it runs on fewer threads while an import is busy) and can be switched off; the game analysis card shows the stored best move, its main line and what was played. **Copy PGN** copies the game.
 - **Settings** (navigation bar): analysis depths, number of Stockfish workers, Lichess cloud on/off, "Check for new games now", the version and the data paths. The page says when each change takes effect: depths for games analyzed from then on, the cloud switch from the next analysis run, the worker count after a restart. A deeper setting does not re-analyze games that are already analyzed.
 
 ## Build from source
 
-Requires Python 3.12+ and Node 22 on Windows (the CI and release builds use Python 3.12 and Node 22).
+Requires Python 3.12+ and Node 22 on Windows (the CI and release builds use Python 3.12 and Node 22). Producing the installer also needs
+[Inno Setup 6](https://jrsoftware.org/isdl.php) (with `ISCC` on `PATH`); without it,
+`build.py` still emits the runnable one-dir build at `dist\chess-review\`.
 
 ```powershell
 pip install -e "backend[dev,build]"
 cd frontend; npm install; cd ..
-python build.py     # tests + lint + frontend build, then dist/chess-review.exe
+python build.py     # tests + lint, frontend build, PyInstaller one-dir, then dist\ChessReview-Setup-v<version>.exe
 python build.py --skip-checks   # build without running the tests and the lint first
 ```
 
@@ -55,7 +60,7 @@ python -m pytest backend          # backend tests (no Stockfish, no network)
 cd frontend; npm run lint; npm run build
 ```
 
-GitHub Actions runs the same three checks on every push and pull request (`.github/workflows/ci.yml`); the release workflow runs them before it builds the `.exe`.
+GitHub Actions runs the same three checks on every push and pull request (`.github/workflows/ci.yml`); the release workflow (`release.yml`, run by hand for a tag) runs them before it builds the installer and attaches it to the GitHub release.
 
 ## Dev loop
 
@@ -90,9 +95,9 @@ The common settings are on the Settings page. Underneath, anything in `backend/s
 
 ## Tech stack
 
-Backend: Python 3.12, FastAPI, SQLAlchemy 2 (async) + SQLite (`aiosqlite`), `python-chess`, an in-process async task queue (no Redis/ARQ), pywebview for the native window, PyInstaller for packaging.
+Backend: Python 3.12, FastAPI, SQLAlchemy 2 (async) + SQLite (`aiosqlite`), `python-chess`, an in-process async task queue (no Redis/ARQ), pywebview for the native window, PyInstaller (one-dir) + Inno Setup for packaging.
 
-Frontend: React 19, Vite, TypeScript, Tailwind 4, TanStack Query, `react-chessboard`, Recharts, react-router v7.
+Frontend: React 19, Vite, TypeScript, Tailwind 4, TanStack Query, `react-chessboard`, `chess.js` (variations on the analysis board), Recharts, react-router v7.
 
 Engine: Stockfish 18, called via UCI subprocess from a per-process engine pool.
 

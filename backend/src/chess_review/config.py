@@ -3,7 +3,7 @@
 from pydantic_settings import BaseSettings
 
 from chess_review.util.paths import get_db_path, get_stockfish_path
-from chess_review.version import __version__
+from chess_review.util.version import __version__
 
 
 class Settings(BaseSettings):

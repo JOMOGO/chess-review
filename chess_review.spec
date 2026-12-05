@@ -12,8 +12,9 @@ a = Analysis(
     binaries=[],
     datas=[
         (os.path.join(base_dir, 'frontend', 'dist'), 'static'),
-        # Package metadata, so chess_review.version can read the version in
-        # the frozen app (importlib.metadata). build.py checks that it
+        # Package metadata, so util/version.py can read the version in the
+        # frozen app (importlib.metadata) — shown in the nav bar and Settings
+        # and used by the in-app update check. build.py checks that it
         # matches backend/pyproject.toml before building.
         *copy_metadata('chess-review'),
     ],
@@ -58,18 +59,32 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
+# One-dir build: the exe stays small and does NOT self-extract to a temp dir
+# on every launch (the one-file behaviour that made cold starts take minutes
+# while Windows Defender re-scanned the unpacked bundle). Output is a folder,
+# dist/chess-review/, containing chess-review.exe + an _internal/ folder; the
+# two must be shipped together.
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='chess-review',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
     console=False,
-    icon=None,
+    icon=os.path.join(base_dir, 'installer', 'chess-review.ico'),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='chess-review',
 )

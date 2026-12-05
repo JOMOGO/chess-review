@@ -14,7 +14,8 @@ from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from chess_review import app_settings, migrations, version
+from chess_review import app_settings, migrations
+from chess_review.util import version
 from chess_review.api import settings as settings_api
 from chess_review.config import Settings, settings
 from chess_review.db import Base, async_session
