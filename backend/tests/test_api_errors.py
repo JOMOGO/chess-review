@@ -365,3 +365,26 @@ async def test_only_known_sources_are_a_provider(
     assert resp.status_code == 422
     assert resp.json()["detail"][0]["loc"] == ["body", "provider"]
     assert chesscom.calls.call_count == 0
+
+
+def test_start_page_is_not_cached_by_the_embedded_browser(static_dir: Path) -> None:
+    """After an update the window must not show the previous version's
+    start page from the browser cache."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    spa = FastAPI()
+    main_mod.mount_spa(spa, static_dir)
+    client = TestClient(spa)
+    for path in ("/", "/players/abc", "/favicon.svg"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "no-cache", path
+
+
+def test_window_address_changes_with_the_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chess_review import entry
+    from chess_review.util import version
+
+    monkeypatch.setattr(version, "get_version", lambda: "9.9.9")
+    assert entry.window_url("http://127.0.0.1:18765") == "http://127.0.0.1:18765/?v=9.9.9"

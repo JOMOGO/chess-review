@@ -154,6 +154,16 @@ def take_instance_lock(args: list[str]) -> InstanceLock | None:
     return acquire_instance_lock()
 
 
+def window_url(base_url: str) -> str:
+    """The address the window opens. The version in the query makes it a
+    different address after every update, so the embedded browser cannot
+    answer it with the previous version's start page from its cache (it did
+    after the update to 2.2.0: the old interface on the new backend)."""
+    from chess_review.util.version import get_version
+
+    return f"{base_url}/?v={get_version()}"
+
+
 def main() -> None:
     global _instance_lock
     # Before anything touches the database or picks a port: a second start
@@ -213,7 +223,7 @@ def main() -> None:
     # Open native window
     webview.create_window(
         "Chess Review",
-        url,
+        window_url(url),
         width=1280,
         height=860,
         min_size=(900, 600),

@@ -265,7 +265,19 @@ def mount_spa(target: FastAPI, static_dir: Path) -> None:
 
     @target.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
-        return FileResponse(resolve_static_file(static_dir, full_path))
+        return FileResponse(
+            resolve_static_file(static_dir, full_path), headers=spa_headers(),
+        )
+
+
+def spa_headers() -> dict[str, str]:
+    """Headers for files served outside ``/assets``. ``no-cache`` makes the
+    embedded browser check with the server before reusing its copy. Without
+    it WebView2 kept showing the previous version's ``index.html`` (and the
+    old bundle it names, also from its cache) for days after an update,
+    because a file that was last modified months ago counts as fresh for a
+    tenth of that time."""
+    return {"Cache-Control": "no-cache"}
 
 
 # Serve React SPA (static files)
