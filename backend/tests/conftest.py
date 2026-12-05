@@ -1,0 +1,137 @@
+"""Test configuration.
+
+Isolation comes first: the app's DB engine and data directory are created at
+import time from settings, so the environment must point at throw-away
+locations *before* anything from ``chess_review`` is imported. Tests never
+touch ``%LOCALAPPDATA%\\ChessReview`` and never start Stockfish.
+"""
+
+import atexit
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+_TMP_ROOT = Path(tempfile.mkdtemp(prefix="chess_review_tests_"))
+atexit.register(shutil.rmtree, _TMP_ROOT, ignore_errors=True)
+os.environ["LOCALAPPDATA"] = str(_TMP_ROOT / "localappdata")
+os.environ["CHESS_REVIEW_DATABASE_URL"] = (
+    "sqlite+aiosqlite:///" + (_TMP_ROOT / "app.db").as_posix()
+)
+os.environ["CHESS_REVIEW_LICHESS_CLOUD_ENABLED"] = "false"
+
+import uuid  # noqa: E402
+from collections.abc import AsyncIterator  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+import chess  # noqa: E402
+import pytest  # noqa: E402
+from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
+
+from chess_review.db import Base, async_session, engine  # noqa: E402
+from chess_review.models import Game, GameMove, Player, Position  # noqa: E402
+from chess_review.util.fen import fen_key  # noqa: E402
+
+
+@pytest.fixture
+async def app_db() -> AsyncIterator[None]:
+    """Fresh schema on the app's (temporary) module-level engine."""
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    # Close pooled connections (each test has its own event loop, and the
+    # temp dir can only be removed at exit when no file handle is open).
+    await engine.dispose()
+
+
+@pytest.fixture
+async def session(app_db: None) -> AsyncIterator[AsyncSession]:
+    async with async_session() as s:
+        yield s
+
+
+async def make_player(session: AsyncSession, username: str = "tester") -> Player:
+    player = Player(provider="chesscom", username=username, username_lower=username.lower())
+    session.add(player)
+    await session.flush()
+    return player
+
+
+async def make_game(
+    session: AsyncSession,
+    player: Player,
+    sans: list[str],
+    *,
+    user_color: str = "white",
+    played_at: datetime | None = None,
+    user_result: str = "win",
+    analyzed: bool = False,
+    time_class: str = "blitz",
+    opening_name: str | None = None,
+) -> Game:
+    """Insert a game (positions + moves) built from SAN moves.
+
+    Positions are deduplicated through ``fen_key`` exactly like the importer.
+    """
+    board = chess.Board()
+    keys = [fen_key(board)]
+    ucis: list[str] = []
+    for san in sans:
+        move = board.parse_san(san)
+        ucis.append(move.uci())
+        board.push(move)
+        keys.append(fen_key(board))
+
+    pos_by_key: dict[str, Position] = {}
+    for k in keys:
+        if k in pos_by_key:
+            continue
+        existing = (await session.execute(
+            Position.__table__.select().where(Position.fen_key == k)
+        )).first()
+        if existing is not None:
+            pos = await session.get(Position, existing.id)
+            assert pos is not None
+        else:
+            pos = Position(fen_key=k, material=0)
+            session.add(pos)
+            await session.flush()
+        pos_by_key[k] = pos
+
+    game = Game(
+        player_id=player.id,
+        provider="chesscom",
+        provider_game_id=str(uuid.uuid4()),
+        pgn="",
+        white_username="w",
+        black_username="b",
+        white_rating=1500,
+        black_rating=1500,
+        user_color=user_color,
+        result="1-0",
+        user_result=user_result,
+        time_control="180",
+        time_class=time_class,
+        opening_name=opening_name,
+        played_at=played_at or datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        ply_count=len(sans),
+        analyzed_at=datetime.now(timezone.utc) if analyzed else None,
+    )
+    session.add(game)
+    await session.flush()
+    for i, uci in enumerate(ucis):
+        ply = i + 1
+        session.add(GameMove(
+            game_id=game.id,
+            ply=ply,
+            san=sans[i],
+            uci=uci,
+            position_before_id=pos_by_key[keys[i]].id,
+            position_after_id=pos_by_key[keys[i + 1]].id,
+            is_user_move=(ply % 2 == 1) == (user_color == "white"),
+        ))
+    await session.flush()
+    return game

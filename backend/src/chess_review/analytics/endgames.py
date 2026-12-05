@@ -14,6 +14,7 @@ async def get_endgame_summary(
     player_id: uuid.UUID,
     since: datetime | None = None,
     min_reached: int = 1,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Per-bucket counts: reached vs. converted.
 
@@ -30,6 +31,8 @@ async def get_endgame_summary(
     ]
     if since:
         filters.append(Game.played_at >= since)
+    if until is not None:
+        filters.append(Game.played_at < until)
 
     stmt = (
         select(

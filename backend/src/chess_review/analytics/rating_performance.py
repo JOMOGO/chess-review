@@ -24,6 +24,7 @@ async def get_rating_performance(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None = None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Win rate and accuracy bucketed by opponent rating."""
     results = []
@@ -47,6 +48,8 @@ async def get_rating_performance(
         ]
         if since is not None:
             base_filters.append(Game.played_at >= since)
+        if until is not None:
+            base_filters.append(Game.played_at < until)
 
         row = (await session.execute(
             select(

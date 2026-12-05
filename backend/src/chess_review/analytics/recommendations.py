@@ -10,7 +10,9 @@ raw numbers that produced it.
 
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import chess
@@ -137,6 +139,16 @@ TOP_N = 12
 
 # --- Helpers ----------------------------------------------------------------
 
+def _window(since: datetime | None, until: datetime | None) -> list:
+    """``played_at`` filters for the half-open period ``[since, until)``."""
+    out = []
+    if since is not None:
+        out.append(Game.played_at >= since)
+    if until is not None:
+        out.append(Game.played_at < until)
+    return out
+
+
 def _clamp01(x: float) -> float:
     return max(0.0, min(1.0, x))
 
@@ -155,11 +167,11 @@ async def _player_baseline(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> dict:
     """Player-wide baseline: total games, accuracy, CPL, blunder rate."""
     game_filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
-    if since is not None:
-        game_filters.append(Game.played_at >= since)
+    game_filters += _window(since, until)
 
     games = (await session.execute(
         select(Game.id).where(and_(*game_filters))
@@ -210,6 +222,7 @@ async def _color_split(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> dict[str, dict]:
     """Win rate + clamped avg CPL split by user_color."""
     clamped_cpl = case(
@@ -217,8 +230,7 @@ async def _color_split(
         else_=GameMove.cp_loss,
     )
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
-    if since is not None:
-        filters.append(Game.played_at >= since)
+    filters += _window(since, until)
 
     rows = (await session.execute(
         select(
@@ -319,6 +331,7 @@ async def _detect_opening_leaks(
     baseline: dict,
     total_games: int,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Openings with high CPL or low win rate vs the player's baseline."""
     if total_games == 0 or baseline["avg_cpl"] == 0:
@@ -328,6 +341,7 @@ async def _detect_opening_leaks(
         session, player_id,
         min_games=MIN_GAMES_FOR_OPENING_LEAK,
         since=since,
+        until=until,
     )
 
     out: list[dict] = []
@@ -395,10 +409,11 @@ async def _detect_phase_weakness(
     player_id: uuid.UUID,
     baseline: dict,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     if baseline["avg_cpl"] == 0:
         return []
-    phases = await get_phase_performance(session, player_id, since)
+    phases = await get_phase_performance(session, player_id, since, until=until)
     out: list[dict] = []
     base_cpl = max(baseline["avg_cpl"], 5.0)
 
@@ -453,10 +468,11 @@ async def _detect_time_pressure(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     out: list[dict] = []
     for tc in ("blitz", "rapid", "bullet", "classical"):
-        buckets = await get_time_pressure(session, player_id, tc, since=since)
+        buckets = await get_time_pressure(session, player_id, tc, since=since, until=until)
         if len(buckets) < 2:
             continue
         # ">120s" is the calm baseline; missing if all games short, then use
@@ -519,8 +535,9 @@ async def _detect_rating_walls(
     player_id: uuid.UUID,
     baseline: dict,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
-    buckets = await get_rating_performance(session, player_id, since=since)
+    buckets = await get_rating_performance(session, player_id, since=since, until=until)
     if not buckets:
         return []
 
@@ -597,8 +614,9 @@ async def _detect_color_asymmetry(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
-    by = await _color_split(session, player_id, since)
+    by = await _color_split(session, player_id, since, until)
     if "white" not in by or "black" not in by:
         return []
     w, b = by["white"], by["black"]
@@ -653,11 +671,11 @@ async def _detect_missed_wins(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Games where the user reached a winning eval and failed to convert."""
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
-    if since is not None:
-        filters.append(Game.played_at >= since)
+    filters += _window(since, until)
 
     rows = (await session.execute(
         select(Game.id, Game.user_color, Game.user_result, Game.played_at)
@@ -758,6 +776,7 @@ async def _detect_anti_repertoire(
     baseline: dict,
     since: datetime | None,
     skip_keys: set[str],
+    until: datetime | None = None,
 ) -> list[dict]:
     """Openings you face only 3-4 times but score badly — clearly unprepared."""
     if baseline["avg_cpl"] == 0:
@@ -767,6 +786,7 @@ async def _detect_anti_repertoire(
         session, player_id,
         min_games=ANTI_REP_MIN_GAMES,
         since=since,
+        until=until,
     )
     out: list[dict] = []
 
@@ -863,6 +883,7 @@ async def _detect_blunder_pattern(
     player_id: uuid.UUID,
     baseline: dict,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Are the user's blunders mostly hung pieces (basic safety failures)?"""
     filters = [
@@ -873,8 +894,7 @@ async def _detect_blunder_pattern(
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
     ]
-    if since is not None:
-        filters.append(Game.played_at >= since)
+    filters += _window(since, until)
 
     rows = (await session.execute(
         select(
@@ -943,6 +963,7 @@ async def _detect_time_of_day(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Find a UTC hour bucket where the user plays meaningfully worse."""
     clamped_cpl = case(
@@ -955,12 +976,13 @@ async def _detect_time_of_day(
         GameMove.is_user_move.is_(True),
         GameMove.cp_loss.isnot(None),
     ]
-    if since is not None:
-        filters.append(Game.played_at >= since)
+    filters += _window(since, until)
 
     # SQLite: extract hour-of-day from played_at (ISO timestamp).
     hour_expr = func.cast(func.strftime("%H", Game.played_at), Integer)
-    bucket_expr = (hour_expr / TIME_OF_DAY_BUCKET_HOURS) * TIME_OF_DAY_BUCKET_HOURS
+    # Floor division: in SQLAlchemy 2.x ``/`` is true division, which would
+    # put every hour in its own bucket.
+    bucket_expr = (hour_expr // TIME_OF_DAY_BUCKET_HOURS) * TIME_OF_DAY_BUCKET_HOURS
 
     rows = (await session.execute(
         select(
@@ -1032,11 +1054,11 @@ async def _detect_tilt(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Compare in-session next-game accuracy after a loss vs after a win."""
     game_filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
-    if since is not None:
-        game_filters.append(Game.played_at >= since)
+    game_filters += _window(since, until)
 
     games = (await session.execute(
         select(Game.id, Game.played_at, Game.user_result)
@@ -1129,6 +1151,7 @@ async def _detect_tactic_blindspot(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Motifs you miss disproportionately often vs how common they are in chess.
 
@@ -1142,8 +1165,7 @@ async def _detect_tactic_blindspot(
         Game.analyzed_at.isnot(None),
         GameMove.is_user_move.is_(True),
     ]
-    if since is not None:
-        filters.append(Game.played_at >= since)
+    filters += _window(since, until)
 
     rows = (await session.execute(
         select(
@@ -1231,6 +1253,7 @@ async def _detect_endgame_pattern(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Endgame buckets (KRPvKR, KPvK, etc.) with poor conversion.
 
@@ -1242,6 +1265,7 @@ async def _detect_endgame_pattern(
     buckets = await get_endgame_summary(
         session, player_id,
         since=since,
+        until=until,
         min_reached=ENDGAME_PATTERN_MIN_REACHED,
     )
     if not buckets:
@@ -1305,6 +1329,7 @@ async def _detect_phase_vs_peer(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Phases where your CPL is meaningfully worse than your opponents'.
 
@@ -1314,7 +1339,7 @@ async def _detect_phase_vs_peer(
     catches "this phase looks normal for me but the people I play do it
     much better."
     """
-    phases = await get_phase_performance(session, player_id, since)
+    phases = await get_phase_performance(session, player_id, since, until=until)
     out: list[dict] = []
     for p in phases:
         if p["opponent_sample_size"] < PHASE_VS_PEER_MIN_OPP_MOVES:
@@ -1369,56 +1394,78 @@ async def _detect_phase_vs_peer(
 
 # --- Trend wrapper ----------------------------------------------------------
 
-def _prior_window(since: datetime | None) -> datetime | None:
-    """For a "current range starting at ``since``", return the cutoff for the
-    equivalent prior period (same length, ending where the current period begins).
+# A trend chip compares the current period with the equally long period just
+# before it. Below this much prior data the comparison says nothing, so no
+# chip ("worsening", "new since prior period", ...) is attached at all.
+TREND_MIN_PRIOR_GAMES = 10
+TREND_MIN_PRIOR_SHARE = 1 / 3  # prior games >= 1/3 of the current period's games
 
-    For ``since is None`` (all-time), prior = "older than 90 days" by convention.
+
+@dataclass(frozen=True, eq=False)
+class _Period:
+    """A half-open ``[since, until)`` window plus the player baseline computed
+    over exactly that window."""
+
+    since: datetime | None
+    until: datetime | None
+    baseline: dict
+
+
+DetectorRun = Callable[[_Period], Awaitable[list[dict]]]
+
+
+def _prior_window(since: datetime | None) -> datetime | None:
+    """For a "current range starting at ``since``", return the start of the
+    equivalent prior period (same length, ending where the current period
+    begins). ``None`` for all-time: there is no prior period.
     """
     if since is None:
-        return None  # signal to caller: compare last 90d vs everything older
+        return None
     delta = datetime.now(timezone.utc) - since
     return since - delta
 
 
-async def _run_with_trend(
-    detector,
-    *args,
-    since: datetime | None,
-    **kwargs,
-) -> list[dict]:
-    """Run a detector for the current period AND the prior period, then
-    attach a ``trend`` field to each current rec.
-
-    Detectors are pure functions of ``since`` plus their other args.
-    """
-    current = await detector(*args, since=since, **kwargs)
-
-    # Build the prior-period ``since``.
-    if since is None:
-        # all-time: prior = older than 90 days; current is "as is" with no
-        # since filter. To make the comparison meaningful, run current as
-        # "last 90 days" too. To avoid changing the public output, leave
-        # current as-is and define prior_since as "since 365 days ago, ending
-        # 90 days ago". Just compare on whether the same id surfaced.
-        prior_since = datetime.now(timezone.utc) - timedelta(days=365)
-        # Prior detection is approximate for all-time view; skip trend chip
-        # there to avoid misleading deltas.
-        return current
-    else:
-        prior_since = _prior_window(since)
-
+async def _prior_period(
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    current: _Period,
+) -> _Period | None:
+    """The period ``[prior_since, current.since)`` with its own baseline, or
+    ``None`` when there is no prior period or too little data in it."""
+    prior_since = _prior_window(current.since)
     if prior_since is None:
-        return current
+        return None
+    baseline = await _player_baseline(session, player_id, prior_since, until=current.since)
+    needed = max(TREND_MIN_PRIOR_GAMES, TREND_MIN_PRIOR_SHARE * current.baseline["games"])
+    if baseline["games"] < needed:
+        return None
+    return _Period(since=prior_since, until=current.since, baseline=baseline)
+
+
+async def _run_with_trend(
+    run: DetectorRun,
+    current: _Period,
+    prior: _Period | None,
+) -> list[dict]:
+    """Run a detector for the current period and, if there is a usable prior
+    period, for that period too; then attach a ``trend`` field to each
+    current rec.
+
+    ``run`` receives the period and must pass its ``since``, ``until`` and
+    ``baseline`` to the detector, so both runs see only their own games.
+    """
+    recs = await run(current)
+    if prior is None:
+        return recs
 
     try:
-        prior = await detector(*args, since=prior_since, **kwargs)
+        prior_recs = await run(prior)
     except Exception:
         logger.exception("Prior-period detector failed; trend chip suppressed")
-        return current
+        return recs
 
-    prior_by_id = {r["id"]: r for r in prior}
-    for rec in current:
+    prior_by_id = {r["id"]: r for r in prior_recs}
+    for rec in recs:
         p = prior_by_id.get(rec["id"])
         cur_sev = float(rec.get("severity", 0))
         if p is None:
@@ -1444,7 +1491,11 @@ async def _run_with_trend(
                 "prior": prior_sev,
                 "delta": round(delta, 3),
             }
-    return current
+    return recs
+
+
+def _leak_key(rec: dict) -> str:
+    return f"{rec['evidence']['opening_name']}:{rec['evidence']['color']}"
 
 
 # --- Public entry point -----------------------------------------------------
@@ -1464,40 +1515,45 @@ async def get_recommendations(
             "message": "No analyzed games in this range yet — finish an import first.",
         }
 
-    # Original detectors. Each gets its trend chip attached for non-"all" ranges.
-    opening_leaks = await _run_with_trend(
-        _detect_opening_leaks, session, player_id, baseline, baseline["games"],
-        since=since,
-    )
-    # Skip-set so anti_repertoire doesn't duplicate any opening already promoted
-    # to a full leak.
-    leak_keys = {
-        f"{r['evidence']['opening_name']}:{r['evidence']['color']}"
-        for r in opening_leaks
-    }
+    current = _Period(since=since, until=None, baseline=baseline)
+    # Trend chips only for non-"all" ranges with enough prior data.
+    prior = await _prior_period(session, player_id, current)
 
-    detectors_simple = [
-        (_detect_phase_weakness, (session, player_id, baseline)),
-        (_detect_phase_vs_peer, (session, player_id)),
-        (_detect_time_pressure, (session, player_id)),
-        (_detect_rating_walls, (session, player_id, baseline)),
-        (_detect_color_asymmetry, (session, player_id)),
-        (_detect_missed_wins, (session, player_id)),
-        (_detect_endgame_pattern, (session, player_id)),
-        (_detect_tactic_blindspot, (session, player_id)),
-        (_detect_blunder_pattern, (session, player_id, baseline)),
-        (_detect_time_of_day, (session, player_id)),
-        (_detect_tilt, (session, player_id)),
+    # Skip-set per period so anti_repertoire doesn't duplicate any opening
+    # already promoted to a full leak in that same period.
+    leak_keys: dict[_Period, set[str]] = {}
+
+    async def opening_leaks_run(p: _Period) -> list[dict]:
+        recs = await _detect_opening_leaks(
+            session, player_id, p.baseline, p.baseline["games"],
+            since=p.since, until=p.until,
+        )
+        leak_keys[p] = {_leak_key(r) for r in recs}
+        return recs
+
+    runs: list[DetectorRun] = [
+        opening_leaks_run,
+        lambda p: _detect_phase_weakness(session, player_id, p.baseline, since=p.since, until=p.until),
+        lambda p: _detect_phase_vs_peer(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_time_pressure(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_rating_walls(session, player_id, p.baseline, since=p.since, until=p.until),
+        lambda p: _detect_color_asymmetry(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_missed_wins(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_endgame_pattern(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_tactic_blindspot(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_blunder_pattern(session, player_id, p.baseline, since=p.since, until=p.until),
+        lambda p: _detect_time_of_day(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_tilt(session, player_id, since=p.since, until=p.until),
+        # Must come after opening_leaks_run (uses its skip-set).
+        lambda p: _detect_anti_repertoire(
+            session, player_id, p.baseline, since=p.since, until=p.until,
+            skip_keys=leak_keys.get(p, set()),
+        ),
     ]
 
-    parts: list[dict] = list(opening_leaks)
-    for det, args in detectors_simple:
-        parts += await _run_with_trend(det, *args, since=since)
-
-    parts += await _run_with_trend(
-        _detect_anti_repertoire, session, player_id, baseline, skip_keys=leak_keys,
-        since=since,
-    )
+    parts: list[dict] = []
+    for run in runs:
+        parts += await _run_with_trend(run, current, prior)
 
     parts.sort(key=lambda r: r["score"], reverse=True)
     # Top-N — the user has a finite attention budget.

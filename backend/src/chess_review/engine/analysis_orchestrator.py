@@ -13,6 +13,17 @@ from chess_review.engine.stockfish_pool import StockfishPool
 logger = logging.getLogger(__name__)
 
 
+# Centipawn value of "already checkmated" (white POV sign). Same scale as
+# ``eval_to_cp``'s mate mapping, where mate-in-1 is 9990.
+MATED_CP = 10000
+
+
+def mated_cp(white_to_move: bool) -> int:
+    """White-POV centipawn value of a checkmated position. In a checkmate
+    the side to move is the side that has been mated."""
+    return -MATED_CP if white_to_move else MATED_CP
+
+
 def score_to_cp(info: chess.engine.InfoDict) -> tuple[int | None, int | None]:
     """Extract centipawn and mate scores from White's perspective."""
     score = info.get("score")
@@ -20,7 +31,14 @@ def score_to_cp(info: chess.engine.InfoDict) -> tuple[int | None, int | None]:
         return None, None
     pov = score.white()
     if pov.is_mate():
-        return None, pov.mate()
+        mate = pov.mate()
+        if mate == 0:
+            # Stockfish reports a checkmated position as "mate 0" relative to
+            # the side to move. An int 0 can't carry a sign, so store it as a
+            # signed centipawn sentinel instead (python-chess keeps the sign in
+            # MateGiven vs Mate(-0), which .score(mate_score=...) resolves).
+            return pov.score(mate_score=MATED_CP), None
+        return None, mate
     return pov.score(), None
 
 
@@ -201,7 +219,13 @@ def classify_phase(board: chess.Board, ply: int) -> str:
 
 
 def eval_to_cp(eval_cp: int | None, eval_mate: int | None) -> int:
-    """Convert eval to centipawns. Mate scores mapped to large values."""
+    """Convert eval to centipawns. Mate scores mapped to large values.
+
+    ``eval_mate == 0`` is ambiguous (its sign is lost) and is no longer
+    written: ``score_to_cp`` stores checkmated positions as ``MATED_CP`` and
+    migration 2 rewrote older rows. Callers must not pass ``(None, None)``
+    for a real position — that means "no evaluation", not "equal".
+    """
     if eval_cp is not None:
         return eval_cp
     if eval_mate is not None:

@@ -13,8 +13,11 @@ async def get_phase_performance(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None = None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Compute average CPL and error rates per game phase.
+
+    ``since``/``until`` bound ``played_at`` to ``[since, until)``.
 
     Returns one row per phase with both user and opponent stats. The
     user-vs-opponent CPL delta is the actionable signal: an absolute CPL of
@@ -31,6 +34,8 @@ async def get_phase_performance(
     ]
     if since:
         filters.append(Game.played_at >= since)
+    if until is not None:
+        filters.append(Game.played_at < until)
 
     clamped_cpl = case(
         (GameMove.cp_loss > 1000, 1000),

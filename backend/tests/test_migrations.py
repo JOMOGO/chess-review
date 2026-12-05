@@ -1,0 +1,230 @@
+"""PRAGMA user_version migrations."""
+
+import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+from pathlib import Path
+
+import chess
+import pytest
+from sqlalchemy import func, insert, select, text, update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
+
+from chess_review import migrations
+from chess_review.db import Base, async_session, engine as app_engine
+from chess_review.models import (
+    EndgameReach,
+    Game,
+    GameMove,
+    ImportJob,
+    MoveTactic,
+    Player,
+    Position,
+    PositionEval,
+)
+from chess_review.taskqueue import tasks
+from chess_review.taskqueue.manager import JobState
+
+from conftest import make_game, make_player
+from test_analysis_pipeline import RUY_EXCHANGE, SCHOLARS_MATE, FakeOrchestrator
+
+
+@pytest.fixture
+async def file_engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
+    eng = create_async_engine("sqlite+aiosqlite:///" + (tmp_path / "m.db").as_posix())
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield eng
+    await eng.dispose()
+
+
+async def _version(eng: AsyncEngine) -> int:
+    async with eng.connect() as conn:
+        return await migrations.get_user_version(conn)
+
+
+async def test_fresh_database_goes_straight_to_latest(file_engine: AsyncEngine) -> None:
+    assert await _version(file_engine) == 0
+    assert await migrations.run_migrations(file_engine) == migrations.LATEST_VERSION
+    assert await _version(file_engine) == migrations.LATEST_VERSION
+    # Idempotent: nothing left to run.
+    assert await migrations.run_migrations(file_engine) == migrations.LATEST_VERSION
+
+
+async def test_failing_step_rolls_back_data_and_version(file_engine: AsyncEngine) -> None:
+    async def ok(conn: AsyncConnection) -> str:
+        await conn.execute(insert(Player).values(provider="x", username="a", username_lower="a"))
+        return "ok"
+
+    async def boom(conn: AsyncConnection) -> str:
+        await conn.execute(insert(Player).values(provider="x", username="b", username_lower="b"))
+        raise RuntimeError("step failed")
+
+    steps = [(1, "ok", ok), (2, "boom", boom)]
+    with pytest.raises(RuntimeError):
+        await migrations.run_migrations(file_engine, steps)
+    assert await _version(file_engine) == 1
+    async with file_engine.connect() as conn:
+        names = (await conn.execute(select(Player.username))).scalars().all()
+    assert names == ["a"]
+
+    # Fixed step is retried on the next start; step 1 is not re-run.
+    async def fixed(conn: AsyncConnection) -> str:
+        return "fixed"
+
+    assert await migrations.run_migrations(file_engine, [(1, "ok", ok), (2, "boom", fixed)]) == 2
+    async with file_engine.connect() as conn:
+        assert (await conn.execute(select(func.count()).select_from(Player))).scalar_one() == 1
+
+
+# --- step 1 --------------------------------------------------------------------
+
+async def _add_eval(session: AsyncSession, fen: str, cp: int | None = 0, mate: int | None = None, depth: int = 14) -> None:
+    pos_id = (await session.execute(select(Position.id).where(Position.fen_key == fen))).scalar_one()
+    session.add(PositionEval(
+        position_id=pos_id, engine="stockfish-18", depth=depth, eval_cp=cp, eval_mate=mate,
+        best_move_uci="", pv="", computed_at=datetime.now(timezone.utc),
+    ))
+
+
+def _keys(sans: list[str], start: str | None = None) -> list[str]:
+    board = chess.Board(start) if start else chess.Board()
+    out = [" ".join(board.fen().split()[:4])]
+    for san in sans:
+        board.push_san(san)
+        out.append(" ".join(board.fen().split()[:4]))
+    return out
+
+
+async def test_step1_resets_only_games_with_unevaluated_positions(session: AsyncSession) -> None:
+    player = await make_player(session)
+    good = await make_game(session, player, ["e4", "e5"], analyzed=True)
+    bad = await make_game(session, player, ["d4", "d5", "c4"], analyzed=True)
+    pending = await make_game(session, player, ["c4"], analyzed=False)
+    for fen in set(_keys(["e4", "e5"])) | set(_keys(["d4", "d5"])):
+        await _add_eval(session, fen)
+    # "bad": the position after c4 never got an eval row.
+    bad_moves = (await session.execute(
+        select(GameMove).where(GameMove.game_id == bad.id).order_by(GameMove.ply)
+    )).scalars().all()
+    for m in bad_moves:
+        m.classification, m.cp_loss, m.eval_before_cp, m.eval_after_cp, m.phase = "best", 0, 0, 0, "opening"
+    session.add(MoveTactic(game_move_id=bad_moves[0].id, motif="fork"))
+    session.add(EndgameReach(game_id=bad.id, entry_ply=1, bucket="KvK", user_cp_at_entry=300, converted=True))
+    session.add(EndgameReach(game_id=good.id, entry_ply=1, bucket="KvK", user_cp_at_entry=300, converted=True))
+    await session.commit()
+
+    summary = await _run_step(migrations._step1_reset_games_with_missing_evals)
+    assert summary.startswith("1 game(s)")
+
+    async with async_session() as s:
+        assert (await s.get(Game, good.id)).analyzed_at is not None  # type: ignore[union-attr]
+        assert (await s.get(Game, bad.id)).analyzed_at is None  # type: ignore[union-attr]
+        assert (await s.get(Game, pending.id)).analyzed_at is None  # type: ignore[union-attr]
+        moves = (await s.execute(select(GameMove).where(GameMove.game_id == bad.id))).scalars().all()
+        assert all(m.classification is None and m.cp_loss is None for m in moves)
+        assert (await s.execute(select(func.count()).select_from(MoveTactic))).scalar_one() == 0
+        reach_games = (await s.execute(select(EndgameReach.game_id))).scalars().all()
+        assert reach_games == [good.id]
+
+
+async def test_step1_does_not_count_forced_positions(session: AsyncSession) -> None:
+    """A forced-move position whose after-position has an eval used to get
+    its eval derived without a row of its own; that is not pollution."""
+    player = await make_player(session)
+    forced_start = "k7/8/8/8/8/8/1q6/K7 w - - 0 1"
+    assert chess.Board(forced_start).legal_moves.count() == 1
+    before, after = _keys(["Kxb2"], start=forced_start)
+    for fen in (before, after):
+        session.add(Position(fen_key=fen, material=0))
+    await session.flush()
+    await _add_eval(session, after)
+    ids = dict((await session.execute(select(Position.fen_key, Position.id))).all())
+    game = Game(
+        player_id=player.id, provider="chesscom", provider_game_id="f", pgn="",
+        white_username="w", black_username="b", user_color="white", result="*",
+        user_result="draw", time_control="180", time_class="blitz",
+        played_at=datetime.now(timezone.utc), ply_count=1,
+        analyzed_at=datetime.now(timezone.utc),
+    )
+    session.add(game)
+    await session.flush()
+    session.add(GameMove(
+        game_id=game.id, ply=1, san="Kxb2", uci="a1b2",
+        position_before_id=ids[before], position_after_id=ids[after], is_user_move=True,
+    ))
+    await session.commit()
+
+    summary = await _run_step(migrations._step1_reset_games_with_missing_evals)
+    assert summary.startswith("0 game(s)")
+    async with async_session() as s:
+        assert (await s.get(Game, game.id)).analyzed_at is not None  # type: ignore[union-attr]
+
+
+async def _run_step(step: migrations.MigrationStep) -> str:
+    async with app_engine.begin() as conn:
+        return await step(conn)
+
+
+# --- step 2 --------------------------------------------------------------------
+
+async def _analyze(session: AsyncSession, sans: list[str]) -> uuid.UUID:
+    player = await make_player(session, username=f"p{uuid.uuid4().hex[:6]}")
+    game = await make_game(session, player, sans)
+    job = ImportJob(player_id=player.id, status="running")
+    session.add(job)
+    await session.commit()
+    assert await tasks._analyze_single_game(
+        game.id, job.id, None, FakeOrchestrator(), tasks._Stats(), JobState()
+    )
+    return game.id
+
+
+async def _snapshot(gid: uuid.UUID) -> list[tuple[object, ...]]:
+    async with async_session() as s:
+        return [tuple(r) for r in (await s.execute(
+            select(
+                GameMove.ply, GameMove.eval_before_cp, GameMove.eval_after_cp,
+                GameMove.cp_loss, GameMove.classification, GameMove.phase,
+            ).where(GameMove.game_id == gid).order_by(GameMove.ply)
+        )).all()]
+
+
+async def test_step2_fixes_legacy_mate_zero_and_matches_live_classification(session: AsyncSession) -> None:
+    mate_gid = await _analyze(session, SCHOLARS_MATE)
+    other_gid = await _analyze(session, RUY_EXCHANGE)
+    expected_mate = await _snapshot(mate_gid)
+    expected_other = await _snapshot(other_gid)
+    assert expected_mate[-1][2] == 10000  # mating move, after the fix
+
+    # Recreate the pre-fix state: the mated position stored as mate 0 and the
+    # moves classified from it (or simply scrambled).
+    mated_fen = _keys(SCHOLARS_MATE)[-1]
+    async with async_session() as s:
+        mated_id = (await s.execute(select(Position.id).where(Position.fen_key == mated_fen))).scalar_one()
+        await s.execute(update(PositionEval).where(PositionEval.position_id == mated_id).values(eval_cp=None, eval_mate=0))
+        await s.execute(update(GameMove).values(classification="blunder", cp_loss=999, eval_after_cp=-10000))
+        await s.commit()
+
+    async with app_engine.begin() as conn:
+        await conn.execute(text("PRAGMA user_version = 1"))
+    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION
+
+    async with async_session() as s:
+        rows = (await s.execute(
+            select(PositionEval.eval_cp, PositionEval.eval_mate).where(PositionEval.position_id == mated_id)
+        )).all()
+        assert rows and all(r == (10000, None) for r in rows)  # black to move = black mated
+        assert (await s.get(Game, mate_gid)).analyzed_at is not None  # type: ignore[union-attr]
+    assert await _snapshot(mate_gid) == expected_mate
+    assert await _snapshot(other_gid) == expected_other
+
+
+async def test_step2_resets_game_that_still_lacks_evals(session: AsyncSession) -> None:
+    player = await make_player(session)
+    game = await make_game(session, player, ["e4"], analyzed=True)
+    await session.commit()
+    summary = await _run_step(migrations._step2_fix_mate_sign_and_reclassify)
+    assert "1 reset" in summary
+    async with async_session() as s:
+        assert (await s.get(Game, game.id)).analyzed_at is None  # type: ignore[union-attr]

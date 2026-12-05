@@ -22,6 +22,7 @@ async def get_time_pressure(
     player_id: uuid.UUID,
     time_class: str = "blitz",
     since: datetime | None = None,
+    until: datetime | None = None,
 ) -> list[dict]:
     """Compute CPL per time-remaining bucket for user moves."""
     results = []
@@ -46,6 +47,8 @@ async def get_time_pressure(
             filters.append(GameMove.clock_remaining_ms < high)
         if since is not None:
             filters.append(Game.played_at >= since)
+        if until is not None:
+            filters.append(Game.played_at < until)
 
         stmt = (
             select(

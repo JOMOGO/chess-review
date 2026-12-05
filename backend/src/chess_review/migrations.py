@@ -1,0 +1,351 @@
+"""Run-once data/schema migrations, tracked in SQLite ``PRAGMA user_version``.
+
+``run_migrations`` runs in the app lifespan right after
+``Base.metadata.create_all``. Each numbered step runs at most once, inside
+its own transaction, and bumps ``user_version`` in that same transaction —
+a step that raises leaves both the data and the version untouched, and is
+retried on the next start.
+
+A fresh database starts at version 0 with empty tables; every step is a
+no-op on empty tables, so it ends up at the latest version without doing
+anything. Steps must stay safe to run on any data the app could have
+written before them.
+
+To add a step: append ``(next_number, "short-name", coroutine)`` to
+``MIGRATIONS``. Never renumber or edit an already-released step.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from typing import Any, TypeVar
+
+from sqlalchemy import bindparam, delete, exists, insert, or_, select, text, update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.orm import aliased
+
+from chess_review.analysis.game_classification import (
+    EvalEntry,
+    MoveView,
+    PositionView,
+    classify_game_moves,
+    fill_forced_positions,
+    finding_rows,
+    is_forced,
+    missing_positions,
+)
+from chess_review.engine.analysis_orchestrator import mated_cp
+from chess_review.models import (
+    EndgameReach,
+    Game,
+    GameMove,
+    MoveTactic,
+    Position,
+    PositionEval,
+)
+
+logger = logging.getLogger(__name__)
+
+MigrationStep = Callable[[AsyncConnection], Awaitable[str]]
+
+_CHUNK = 500  # keeps IN (...) lists well under SQLite's parameter limit
+_RECLASSIFY_GAMES_PER_BATCH = 200
+
+T = TypeVar("T")
+
+
+def _chunks(items: Sequence[T], size: int = _CHUNK) -> Iterable[Sequence[T]]:
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+async def get_user_version(conn: AsyncConnection) -> int:
+    return int((await conn.execute(text("PRAGMA user_version"))).scalar_one())
+
+
+async def run_migrations(
+    engine: AsyncEngine,
+    steps: Sequence[tuple[int, str, MigrationStep]] | None = None,
+) -> int:
+    """Apply every step newer than the DB's ``user_version``. Returns the
+    resulting version."""
+    steps = MIGRATIONS if steps is None else steps
+    async with engine.connect() as conn:
+        current = await get_user_version(conn)
+
+    for version, name, step in steps:
+        if version <= current:
+            continue
+        started = time.monotonic()
+        async with engine.begin() as conn:
+            summary = await step(conn)
+            # PRAGMA takes no bound parameters; ``version`` is an int literal
+            # from MIGRATIONS, never user input.
+            await conn.execute(text(f"PRAGMA user_version = {int(version)}"))
+        logger.info(
+            "Migration %d (%s) applied in %.2fs: %s",
+            version, name, time.monotonic() - started, summary,
+        )
+        current = version
+    return current
+
+
+# --- shared helpers ------------------------------------------------------------
+
+def _scored_eval_exists(position_id_col: Any) -> Any:
+    return exists().where(
+        PositionEval.position_id == position_id_col,
+        or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
+    )
+
+
+async def _reset_games(conn: AsyncConnection, game_ids: Sequence[uuid.UUID]) -> None:
+    """Mark games unanalyzed and drop everything derived from their evals,
+    so the startup recovery re-analyzes them from scratch."""
+    for chunk in _chunks(list(game_ids)):
+        move_ids = select(GameMove.id).where(GameMove.game_id.in_(chunk))
+        await conn.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(move_ids)))
+        await conn.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(chunk)))
+        await conn.execute(
+            update(GameMove).where(GameMove.game_id.in_(chunk)).values(
+                eval_before_cp=None, eval_after_cp=None, cp_loss=None,
+                classification=None, phase=None,
+            )
+        )
+        await conn.execute(update(Game).where(Game.id.in_(chunk)).values(analyzed_at=None))
+
+
+# --- step 1 --------------------------------------------------------------------
+
+async def _step1_reset_games_with_missing_evals(conn: AsyncConnection) -> str:
+    """Before this fix, a position the engine failed on was classified as if
+    it were 0.00 and the game still got ``analyzed_at``. Such a position has
+    no ``PositionEval`` row. Find analyzed games with a move whose before- or
+    after-position has no scored eval row and reset them.
+
+    A forced-move position (one legal move) whose after-position does have
+    an eval is not counted: the analysis used to derive its eval without
+    writing a row.
+    """
+    pos_before = aliased(Position)
+    rows = (await conn.execute(
+        select(
+            GameMove.game_id,
+            pos_before.fen_key,
+            _scored_eval_exists(GameMove.position_before_id).label("before_ok"),
+            _scored_eval_exists(GameMove.position_after_id).label("after_ok"),
+        )
+        .join(Game, Game.id == GameMove.game_id)
+        .join(pos_before, pos_before.id == GameMove.position_before_id)
+        .where(
+            Game.analyzed_at.isnot(None),
+            or_(
+                ~_scored_eval_exists(GameMove.position_before_id),
+                ~_scored_eval_exists(GameMove.position_after_id),
+            ),
+        )
+    )).all()
+
+    polluted: set[uuid.UUID] = set()
+    forced_excluded = 0
+    for game_id, before_fen, before_ok, after_ok in rows:
+        if not after_ok:
+            polluted.add(game_id)
+        elif not before_ok:
+            if is_forced(before_fen):
+                forced_excluded += 1
+            else:
+                polluted.add(game_id)
+
+    if polluted:
+        await _reset_games(conn, sorted(polluted))
+    logger.info(
+        "Migration 1: reset %d analyzed game(s) with unevaluated positions "
+        "(%d forced-move position(s) not counted)",
+        len(polluted), forced_excluded,
+    )
+    return f"{len(polluted)} game(s) reset to unanalyzed"
+
+
+# --- step 2 --------------------------------------------------------------------
+
+async def _step2_fix_mate_sign_and_reclassify(conn: AsyncConnection) -> str:
+    """(a) Rewrite stored ``eval_mate = 0`` rows (checkmated positions, sign
+    lost) to the signed ``MATED_CP`` sentinel that ``score_to_cp`` now
+    writes. (b) Re-classify every analyzed game from its stored evals with
+    the shared classifier — no engine work.
+    """
+    # (a) mate-0 rows -> signed centipawns. The side to move is the mated side.
+    mate_rows = (await conn.execute(
+        select(PositionEval.id, Position.fen_key)
+        .join(Position, Position.id == PositionEval.position_id)
+        .where(PositionEval.eval_mate == 0)
+    )).all()
+    if mate_rows:
+        await conn.execute(
+            update(PositionEval.__table__)
+            .where(PositionEval.__table__.c.id == bindparam("b_id"))
+            .values(eval_cp=bindparam("b_cp"), eval_mate=None),
+            [
+                {"b_id": row_id, "b_cp": mated_cp(fen.split(" ")[1] == "w")}
+                for row_id, fen in mate_rows
+            ],
+        )
+
+    # (b) re-classify.
+    games = (await conn.execute(
+        select(Game.id, Game.user_color, Game.user_result)
+        .where(Game.analyzed_at.isnot(None))
+        .order_by(Game.id)
+    )).all()
+
+    reclassified = 0
+    moves_changed = 0
+    reset: list[uuid.UUID] = []
+    for batch in _chunks(games, _RECLASSIFY_GAMES_PER_BATCH):
+        done, changed, failed = await _reclassify_batch(conn, batch)
+        reclassified += done
+        moves_changed += changed
+        reset.extend(failed)
+    if reset:
+        await _reset_games(conn, reset)
+
+    logger.info(
+        "Migration 2: rewrote %d mate-0 eval row(s); re-classified %d game(s), "
+        "%d move(s) changed; %d game(s) reset for missing evals",
+        len(mate_rows), reclassified, moves_changed, len(reset),
+    )
+    return (
+        f"{len(mate_rows)} mate-0 eval(s) fixed, {reclassified} game(s) re-classified "
+        f"({moves_changed} move(s) changed), {len(reset)} reset"
+    )
+
+
+async def _reclassify_batch(
+    conn: AsyncConnection,
+    games: Sequence[Any],
+) -> tuple[int, int, list[uuid.UUID]]:
+    game_ids = [g.id for g in games]
+    pos_before = aliased(Position)
+    pos_after = aliased(Position)
+    move_rows = (await conn.execute(
+        select(
+            GameMove.id, GameMove.game_id, GameMove.ply, GameMove.uci,
+            GameMove.is_user_move, GameMove.position_before_id,
+            GameMove.position_after_id, GameMove.classification, GameMove.cp_loss,
+            pos_before.fen_key.label("before_fen"),
+            pos_after.fen_key.label("after_fen"),
+        )
+        .join(pos_before, pos_before.id == GameMove.position_before_id)
+        .join(pos_after, pos_after.id == GameMove.position_after_id)
+        .where(GameMove.game_id.in_(game_ids))
+        .order_by(GameMove.game_id, GameMove.ply)
+    )).all()
+
+    moves_by_game: dict[uuid.UUID, list[MoveView]] = {}
+    old_by_move: dict[uuid.UUID, tuple[str | None, int | None]] = {}
+    position_ids: set[uuid.UUID] = set()
+    for r in move_rows:
+        moves_by_game.setdefault(r.game_id, []).append(MoveView(
+            id=r.id, ply=r.ply, uci=r.uci, is_user_move=r.is_user_move,
+            position_before_id=r.position_before_id,
+            position_after_id=r.position_after_id,
+            position_before=PositionView(r.before_fen),
+            position_after=PositionView(r.after_fen),
+        ))
+        old_by_move[r.id] = (r.classification, r.cp_loss)
+        position_ids.add(r.position_before_id)
+        position_ids.add(r.position_after_id)
+
+    # Best stored eval per position: deepest, then most recent. Same choice
+    # the live analysis makes when it reads its cache.
+    best: dict[str, tuple[int, Any, EvalEntry]] = {}
+    for chunk in _chunks(sorted(position_ids)):
+        eval_rows = (await conn.execute(
+            select(
+                PositionEval.position_id, PositionEval.engine, PositionEval.depth,
+                PositionEval.eval_cp, PositionEval.eval_mate,
+                PositionEval.best_move_uci, PositionEval.pv, PositionEval.computed_at,
+            ).where(
+                PositionEval.position_id.in_(chunk),
+                or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
+            )
+        )).all()
+        for e in eval_rows:
+            key = str(e.position_id)
+            prev = best.get(key)
+            rank = (e.depth, e.computed_at)
+            if prev is not None and (prev[0], prev[1]) >= rank:
+                continue
+            best[key] = (e.depth, e.computed_at, {
+                "eval_cp": e.eval_cp, "eval_mate": e.eval_mate,
+                "best_move_uci": e.best_move_uci, "pv": e.pv,
+                "engine": e.engine, "depth": e.depth,
+            })
+    evals: dict[str, EvalEntry] = {k: v[2] for k, v in best.items()}
+
+    move_updates: list[dict[str, Any]] = []
+    motif_rows: list[dict[str, Any]] = []
+    reach_rows: list[dict[str, Any]] = []
+    classified_game_ids: list[uuid.UUID] = []
+    failed: list[uuid.UUID] = []
+    changed = 0
+    for g in games:
+        moves = moves_by_game.get(g.id, [])
+        # A forced fill only depends on the position (its single legal move
+        # and the resulting position), so filling the shared dict is safe.
+        fill_forced_positions(moves, evals)
+        if missing_positions(moves, evals):
+            failed.append(g.id)
+            continue
+        result = classify_game_moves(moves, g.user_color, evals)
+        classified_game_ids.append(g.id)
+        m_rows, r_rows = finding_rows(g.id, result, g.user_result)
+        motif_rows.extend(m_rows)
+        reach_rows.extend(r_rows)
+        for m in moves:
+            if old_by_move[m.id] != (m.classification, m.cp_loss):
+                changed += 1
+            move_updates.append({
+                "b_id": m.id,
+                "b_eval_before_cp": m.eval_before_cp,
+                "b_eval_after_cp": m.eval_after_cp,
+                "b_cp_loss": m.cp_loss,
+                "b_classification": m.classification,
+                "b_phase": m.phase,
+            })
+
+    gm = GameMove.__table__
+    if move_updates:
+        await conn.execute(
+            update(gm).where(gm.c.id == bindparam("b_id")).values(
+                eval_before_cp=bindparam("b_eval_before_cp"),
+                eval_after_cp=bindparam("b_eval_after_cp"),
+                cp_loss=bindparam("b_cp_loss"),
+                classification=bindparam("b_classification"),
+                phase=bindparam("b_phase"),
+            ),
+            move_updates,
+        )
+    for chunk in _chunks(classified_game_ids):
+        move_ids = select(GameMove.id).where(GameMove.game_id.in_(chunk))
+        await conn.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(move_ids)))
+        await conn.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(chunk)))
+    if motif_rows:
+        await conn.execute(insert(MoveTactic), motif_rows)
+    if reach_rows:
+        await conn.execute(insert(EndgameReach), reach_rows)
+
+    return len(classified_game_ids), changed, failed
+
+
+MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
+    (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
+    (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
+]
+
+LATEST_VERSION = MIGRATIONS[-1][0]
+

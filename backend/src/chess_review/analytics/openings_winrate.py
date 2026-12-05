@@ -15,8 +15,12 @@ async def get_opening_stats(
     min_games: int = 3,
     color: str | None = None,
     since: datetime | None = None,
+    until: datetime | None = None,
 ) -> list[dict]:
-    """Win/draw/loss rate and average CPL per opening."""
+    """Win/draw/loss rate and average CPL per opening.
+
+    ``since``/``until`` bound ``played_at`` to ``[since, until)``.
+    """
     filters = [
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
@@ -32,6 +36,8 @@ async def get_opening_stats(
         filters.append(Game.user_color == color)
     if since is not None:
         filters.append(Game.played_at >= since)
+    if until is not None:
+        filters.append(Game.played_at < until)
 
     rows = (await session.execute(
         select(
@@ -62,6 +68,8 @@ async def get_opening_stats(
         ]
         if since is not None:
             cpl_filters.append(Game.played_at >= since)
+        if until is not None:
+            cpl_filters.append(Game.played_at < until)
         clamped_cpl = case(
             (GameMove.cp_loss > 1000, 1000),
             else_=GameMove.cp_loss,

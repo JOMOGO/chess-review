@@ -8,16 +8,21 @@ import chess
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from chess_review.analysis.game_classification import (
+    classify_game_moves,
+    forced_entry,
+    has_eval,
+    missing_positions,
+    replace_game_findings,
+)
 from chess_review.config import settings
 from chess_review.db import async_session
 from chess_review.ingestion.chesscom import ChessComClient
 from chess_review.ingestion.pgn_parser import parse_chesscom_game
 from chess_review.models import (
-    EndgameReach,
     Game,
     GameMove,
     ImportJob,
-    MoveTactic,
     Player,
     Position,
     PositionEval,
@@ -27,6 +32,19 @@ from chess_review.taskqueue.manager import JobState
 logger = logging.getLogger(__name__)
 
 _SENTINEL = "DONE"
+
+ENGINE_UNAVAILABLE_MESSAGE = (
+    "Imported {n} games, but analysis was skipped: the Stockfish engine is "
+    "not available. Analysis will run automatically on the next start once "
+    "the engine is available."
+)
+
+
+def _incomplete_message(n: int) -> str:
+    return (
+        f"{n} game(s) could not be fully analyzed (engine error) and were left "
+        "unanalyzed; they will be retried on the next start."
+    )
 
 
 class _Stats:
@@ -38,7 +56,13 @@ class _Stats:
         self.analyzed = 0
         self.total_positions = 0
         self.estimated_total = 0
+        # Games fully analyzed and classified (or already analyzed before).
         self.games_done = 0
+        # Games picked up for analysis (for log numbering only).
+        self.games_started = 0
+        # Games left unanalyzed because a position could not be evaluated.
+        # They keep analyzed_at = NULL so startup recovery retries them.
+        self.games_incomplete = 0
         self.cache_hits = 0
         self.cloud_hits = 0
         self.tablebase_hits = 0
@@ -81,16 +105,38 @@ async def import_and_analyze(
             job.status = "running"
             await session.commit()
 
-        # Run import and analysis concurrently
-        await asyncio.gather(
-            _import_games(pid, jid, username, client, stats, progress, game_queue),
-            _analyze_from_queue(pid, jid, sf_pool, stats, progress, game_queue),
-        )
+        analysis_enabled = bool(getattr(sf_pool, "available", False))
+        if analysis_enabled:
+            # Run import and analysis concurrently
+            await asyncio.gather(
+                _import_games(pid, jid, username, client, stats, progress, game_queue),
+                _analyze_from_queue(pid, jid, sf_pool, stats, progress, game_queue),
+            )
+        else:
+            # No engine: import only. Games keep analyzed_at = NULL, so the
+            # startup recovery analyzes them once an engine is available.
+            logger.warning(
+                "Stockfish engine not available; importing games for %s without analysis",
+                username,
+            )
+            await _import_games(pid, jid, username, client, stats, progress, game_queue)
 
         # Mark complete
         async with async_session() as session:
             job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
-            job.status = "done"
+            if analysis_enabled:
+                job.status = "done"
+                job.error = (
+                    _incomplete_message(stats.games_incomplete)
+                    if stats.games_incomplete else None
+                )
+            else:
+                # The UI only treats "done"/"failed" as final and only shows
+                # ``error`` for "failed", so a skipped analysis ends as failed
+                # with an explicit reason rather than as a plain "done".
+                job.status = "failed"
+                job.error = ENGINE_UNAVAILABLE_MESSAGE.format(n=stats.imported)
+                progress.error = job.error
             job.imported_games = stats.imported
             job.analyzed_positions = stats.analyzed
             job.total_positions = stats.total_positions
@@ -102,7 +148,10 @@ async def import_and_analyze(
             job.completed_at = datetime.now(timezone.utc)
             await session.commit()
 
-        logger.info("All done: %d games, %d positions analyzed", stats.imported, stats.analyzed)
+        logger.info(
+            "All done: %d games imported, %d analyzed, %d left unanalyzed, %d positions evaluated",
+            stats.imported, stats.games_done, stats.games_incomplete, stats.analyzed,
+        )
 
     except Exception as e:
         logger.exception("Import/analysis failed for player %s", player_id)
@@ -145,6 +194,13 @@ async def reanalyze_player(
     stats = _Stats()
     game_queue: asyncio.Queue[str] = asyncio.Queue()
 
+    if not getattr(sf_pool, "available", False):
+        logger.warning(
+            "Stockfish engine not available; not re-analyzing games for player %s",
+            player_id,
+        )
+        return
+
     async with async_session() as session:
         game_ids = (await session.execute(
             select(Game.id).where(
@@ -183,10 +239,12 @@ async def reanalyze_player(
             job.completed_at = datetime.now(timezone.utc)
             job.analyzed_games = stats.games_done
             job.analyzed_positions = stats.analyzed
+            if stats.games_incomplete:
+                job.error = _incomplete_message(stats.games_incomplete)
             await session.commit()
         logger.info(
-            "Reanalysis done for player %s: %d games, %d positions",
-            player_id, stats.games_done, stats.analyzed,
+            "Reanalysis done for player %s: %d games analyzed, %d left unanalyzed, %d positions",
+            player_id, stats.games_done, stats.games_incomplete, stats.analyzed,
         )
     except Exception as e:
         logger.exception("Reanalysis failed for player %s", player_id)
@@ -402,12 +460,7 @@ async def _analyze_from_queue(
     through the same engine — keeping the transposition table warm across
     moves that share most of their search tree.
     """
-    from chess_review.engine.analysis_orchestrator import (
-        AnalysisOrchestrator,
-        classify_move,
-        classify_phase,
-        eval_to_cp,
-    )
+    from chess_review.engine.analysis_orchestrator import AnalysisOrchestrator
 
     orchestrator = AnalysisOrchestrator(sf_pool)  # type: ignore[arg-type]
     max_concurrent = max(1, getattr(sf_pool, "pool_size", 1))
@@ -423,10 +476,10 @@ async def _analyze_from_queue(
         try:
             await _analyze_single_game(
                 gid, jid, pinned_engine, orchestrator, stats, progress,
-                classify_move, classify_phase, eval_to_cp,
             )
         except Exception:
-            logger.exception("Failed to analyze game %s, skipping", gid)
+            stats.games_incomplete += 1
+            logger.exception("Failed to analyze game %s, leaving it unanalyzed", gid)
         finally:
             sf_pool.release(pinned_engine)  # type: ignore[attr-defined]
 
@@ -464,17 +517,22 @@ async def _analyze_single_game(
     orchestrator: object,
     stats: _Stats,
     progress: JobState,
-    classify_move_fn: object,
-    classify_phase_fn: object,
-    eval_to_cp_fn: object,
-) -> None:
+) -> bool:
     """Analyze a single game: eval positions, classify moves, update DB.
 
     Pins one Stockfish engine for the duration of the game. Non-SF lookups
     (tablebase + Lichess cloud) run concurrently per position; local SF runs
     serially on the pinned engine in game order so the transposition table
     stays hot across positions.
+
+    Returns ``True`` when the game ends up analyzed. If any position cannot
+    be evaluated (inventory or deep pass), the evals that did succeed are
+    committed as cache, but the game is NOT classified and ``analyzed_at``
+    stays NULL so the startup recovery retries it — a missing eval must never
+    be stored as if it were 0.00.
     """
+    from chess_review.engine.analysis_orchestrator import eval_to_cp
+
     async with async_session() as session:
         game = (await session.execute(
             select(Game).where(Game.id == gid)
@@ -487,10 +545,10 @@ async def _analyze_single_game(
         # Skip if already analyzed
         if game.analyzed_at is not None:
             stats.games_done += 1
-            return
+            return True
 
-        stats.games_done += 1
-        logger.info("Analyzing game %d (%s)", stats.games_done, game.id)
+        stats.games_started += 1
+        logger.info("Analyzing game %d (%s)", stats.games_started, game.id)
         move_evals: dict[str, dict[str, object]] = {}
 
         # Collect unique positions for this game (preserving game order, position_before first).
@@ -511,7 +569,6 @@ async def _analyze_single_game(
                     continue
                 seen_ids.add(pos_id_str)
                 unique_positions.append(pos)
-                move_evals[pos_id_str] = {}
 
         # Bulk cache lookup at inventory depth — one query, pick best per position_id.
         position_ids = [pos.id for pos in unique_positions]  # type: ignore[attr-defined]
@@ -525,6 +582,8 @@ async def _analyze_single_game(
                 )
             )).scalars().all()
             for row in rows:
+                if row.eval_cp is None and row.eval_mate is None:
+                    continue
                 key = str(row.position_id)
                 prev = cached_inv.get(key)
                 if prev is None or row.depth > prev.depth:
@@ -535,23 +594,22 @@ async def _analyze_single_game(
             pos_id_str = str(pos.id)  # type: ignore[attr-defined]
             existing = cached_inv.get(pos_id_str)
             if existing:
-                move_evals[pos_id_str] = {
-                    "eval_cp": existing.eval_cp, "eval_mate": existing.eval_mate,
-                    "best_move_uci": existing.best_move_uci,
-                    "pv": existing.pv,
-                }
+                move_evals[pos_id_str] = _eval_entry_from_row(existing)
                 stats.cache_hits += 1
                 stats.analyzed += 1
             else:
                 uncached.append((pos_id_str, pos))
 
-        stats.total_positions += len(move_evals)
+        stats.total_positions += len(unique_positions)
 
         # A3: forced-move skip. When a position has exactly one legal move, the
         # engine's eval is identical to the eval of the resulting position
         # (mover has no choice). If the forced position isn't reachable any
         # other way in this game, we can skip searching it and copy the after
         # position's eval after analysis.
+        # NOTE: every position_before except ply 1's is also the previous
+        # move's position_after, so in practice this only ever applies to a
+        # game's initial position.
         positions_as_after: set[str] = {str(m.position_after_id) for m in game.moves}
         forced_skip: dict[str, tuple[str, str]] = {}  # before_id -> (after_id, forced_uci)
         if uncached:
@@ -575,6 +633,7 @@ async def _analyze_single_game(
         # local Stockfish serially on the pinned engine in game order so the
         # engine's transposition table stays warm across positions.
         game_token = str(gid)
+        failed_fen: str | None = None
         if uncached:
             prefetch_results = await asyncio.gather(*[
                 orchestrator.prefetch_non_sf(  # type: ignore[attr-defined]
@@ -586,7 +645,7 @@ async def _analyze_single_game(
             ])
             sf_needed: list[tuple[str, object]] = []
             for (pid_s, pos), res in zip(uncached, prefetch_results):
-                if res:
+                if res and _has_score(res):
                     _record_inventory_eval(session, pos, pid_s, res, move_evals, stats)
                 else:
                     sf_needed.append((pid_s, pos))
@@ -602,27 +661,39 @@ async def _analyze_single_game(
                         ply=position_min_ply.get(pid_s),
                         engine=pinned_engine,
                     )
-                    _record_inventory_eval(session, pos, pid_s, result, move_evals, stats)
                 except Exception:
                     logger.exception("Failed to analyze %s", pos.fen_key)  # type: ignore[attr-defined]
-                    move_evals[pid_s] = {"eval_cp": None, "eval_mate": None, "best_move_uci": ""}
-                    stats.analyzed += 1
+                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
+                    # Usually the engine died; the rest of this game would
+                    # fail the same way. Stop and let a later run retry.
+                    break
+                if not _has_score(result):
+                    logger.warning("No score returned for %s", pos.fen_key)  # type: ignore[attr-defined]
+                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
+                    break
+                _record_inventory_eval(session, pos, pid_s, result, move_evals, stats)
 
             # Commit (not just flush) so SQLite write lock is released before
             # the slow deep-pass below; otherwise concurrent imports block.
+            # Evals that succeeded are kept as cache even if the game fails.
             await session.commit()
 
-        # Post-fill forced-skip positions from their after-position eval.
+        if failed_fen is not None:
+            return await _leave_unanalyzed(session, gid, jid, stats, f"inventory pass failed at {failed_fen}")
+
+        # Post-fill forced-skip positions from their after-position eval, and
+        # persist them so the position has its own cached eval row.
         for pid_before, (pid_after, forced_uci) in forced_skip.items():
             ae = move_evals.get(pid_after)
-            if not ae or "eval_cp" not in ae:
+            if not has_eval(ae):
                 continue
-            move_evals[pid_before] = {
-                "eval_cp": ae["eval_cp"],
-                "eval_mate": ae["eval_mate"],
-                "best_move_uci": forced_uci,
-            }
-            stats.analyzed += 1
+            _record_forced_eval(session, pid_before, forced_uci, ae, move_evals, stats)  # type: ignore[arg-type]
+
+        missing = missing_positions(game.moves, move_evals)
+        if missing:
+            return await _leave_unanalyzed(
+                session, gid, jid, stats, f"{len(missing)} position(s) without evaluation",
+            )
 
         # Deep pass candidates come from two feeders:
         #   1. Eval swings — |cp_before - cp_after| > swing_threshold. Catches
@@ -636,10 +707,10 @@ async def _analyze_single_game(
         deep_candidates: list[object] = []
         deep_seen: set[str] = set()
         for move in game.moves:
-            be = move_evals.get(str(move.position_before_id), {})
-            ae = move_evals.get(str(move.position_after_id), {})
-            cb = eval_to_cp_fn(be.get("eval_cp"), be.get("eval_mate"))
-            ca = eval_to_cp_fn(ae.get("eval_cp"), ae.get("eval_mate"))
+            be = move_evals[str(move.position_before_id)]
+            ae = move_evals[str(move.position_after_id)]
+            cb = eval_to_cp(be.get("eval_cp"), be.get("eval_mate"))  # type: ignore[arg-type]
+            ca = eval_to_cp(ae.get("eval_cp"), ae.get("eval_mate"))  # type: ignore[arg-type]
 
             if abs(cb - ca) > settings.swing_threshold_cp:
                 for pos in [move.position_before, move.position_after]:
@@ -655,13 +726,13 @@ async def _analyze_single_game(
         for move in game.moves:
             if not move.is_user_move:
                 continue
-            be = move_evals.get(str(move.position_before_id), {})
-            ae = move_evals.get(str(move.position_after_id), {})
+            be = move_evals[str(move.position_before_id)]
+            ae = move_evals[str(move.position_after_id)]
             best_uci = be.get("best_move_uci", "")
             if not best_uci or best_uci == move.uci:
                 continue
-            cb = eval_to_cp_fn(be.get("eval_cp"), be.get("eval_mate"))
-            ca = eval_to_cp_fn(ae.get("eval_cp"), ae.get("eval_mate"))
+            cb = eval_to_cp(be.get("eval_cp"), be.get("eval_mate"))  # type: ignore[arg-type]
+            ca = eval_to_cp(ae.get("eval_cp"), ae.get("eval_mate"))  # type: ignore[arg-type]
             if abs(cb - ca) > settings.swing_threshold_cp:
                 continue  # swing path already covered this move
             pid_before = str(move.position_before_id)
@@ -700,6 +771,8 @@ async def _analyze_single_game(
                 )
             )).scalars().all()
             for row in rows:
+                if row.eval_cp is None and row.eval_mate is None:
+                    continue
                 key = str(row.position_id)
                 prev = cached_deep.get(key)
                 if prev is None or row.depth > prev.depth:
@@ -710,10 +783,7 @@ async def _analyze_single_game(
             pid_s = str(pos.id)  # type: ignore[attr-defined]
             ed = cached_deep.get(pid_s)
             if ed:
-                move_evals[pid_s] = {
-                    "eval_cp": ed.eval_cp, "eval_mate": ed.eval_mate,
-                    "best_move_uci": ed.best_move_uci, "pv": ed.pv,
-                }
+                move_evals[pid_s] = _eval_entry_from_row(ed)
             else:
                 deep_needed.append((pid_s, pos))
 
@@ -729,7 +799,7 @@ async def _analyze_single_game(
             ])
             deep_sf: list[tuple[str, object]] = []
             for (pid_s, pos), res in zip(deep_needed, deep_prefetch):
-                if res:
+                if res and _has_score(res):
                     _record_deep_eval(session, pos, pid_s, res, move_evals)
                 else:
                     deep_sf.append((pid_s, pos))
@@ -743,103 +813,31 @@ async def _analyze_single_game(
                         ply=position_min_ply.get(pid_s),
                         engine=pinned_engine,
                     )
-                    _record_deep_eval(session, pos, pid_s, result, move_evals)
                 except Exception:
                     logger.exception("Deep analysis failed for %s", pos.fen_key)  # type: ignore[attr-defined]
+                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
+                    break
+                if not _has_score(result):
+                    logger.warning("No deep score returned for %s", pos.fen_key)  # type: ignore[attr-defined]
+                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
+                    break
+                _record_deep_eval(session, pos, pid_s, result, move_evals)
             await session.commit()
 
-        # Classify moves
-        from chess_review.analysis.motifs import detect_motifs
+        if failed_fen is not None:
+            return await _leave_unanalyzed(session, gid, jid, stats, f"deep pass failed at {failed_fen}")
 
-        board = chess.Board()
-        motif_rows: list[MoveTactic] = []
-        for move in game.moves:
-            be = move_evals.get(str(move.position_before_id), {})
-            ae = move_evals.get(str(move.position_after_id), {})
-            cp_before = eval_to_cp_fn(be.get("eval_cp"), be.get("eval_mate"))
-            cp_after = eval_to_cp_fn(ae.get("eval_cp"), ae.get("eval_mate"))
-            best_uci = be.get("best_move_uci", "")
-
-            if not best_uci:
-                cp_after_best = cp_before
-            elif best_uci == move.uci:
-                cp_after_best = cp_after
-            else:
-                cp_after_best = cp_before
-
-            mover_is_white = move.ply % 2 == 1
-            classification, cp_loss = classify_move_fn(cp_before, cp_after, cp_after_best, mover_is_white)
-
-            move.eval_before_cp = cp_before
-            move.eval_after_cp = cp_after
-            move.cp_loss = cp_loss
-            move.classification = classification
-            move.phase = classify_phase_fn(board, move.ply)
-
-            # Motif detection on user mistakes/blunders/misses where the
-            # engine recommended a different move. The detector runs on the
-            # engine's preferred line (the tactic the user missed), not on
-            # the move that was played.
-            if (
-                move.is_user_move
-                and classification in ("mistake", "blunder", "miss")
-                and best_uci
-                and best_uci != move.uci
-                and isinstance(be, dict)
-            ):
-                pv_str = be.get("pv", "")
-                if isinstance(pv_str, str):
-                    try:
-                        motifs = detect_motifs(
-                            board.fen(),
-                            best_uci,
-                            pv_str,
-                            be.get("eval_mate") if isinstance(be.get("eval_mate"), int) else None,  # type: ignore[arg-type]
-                        )
-                    except Exception:
-                        logger.exception("Motif detection failed for move %s", move.id)
-                        motifs = []
-                    for motif in motifs:
-                        motif_rows.append(MoveTactic(game_move_id=move.id, motif=motif))
-
-            try:
-                board.push_uci(move.uci)
-            except Exception:
-                pass
-
-        if motif_rows:
-            session.add_all(motif_rows)
-
-        # Endgame reach: first ply where the user has a sustained >=+200cp
-        # advantage in the endgame phase. One row per game. Skipped if a
-        # row already exists (re-analysis of a previously-analyzed game).
-        from chess_review.analysis.endgames import detect_won_endgame
-
-        reach = detect_won_endgame(game.moves, game.user_color)
-        if reach is not None:
-            existing_reach = (await session.execute(
-                select(EndgameReach.id).where(EndgameReach.game_id == game.id)
-            )).scalar_one_or_none()
-            if existing_reach is None:
-                session.add(EndgameReach(
-                    game_id=game.id,
-                    entry_ply=reach["entry_ply"],
-                    bucket=reach["bucket"],
-                    user_cp_at_entry=reach["user_cp_at_entry"],
-                    converted=(game.user_result == "win"),
-                ))
+        # Classify moves + motifs + endgame reach (shared with migration 2).
+        classified = classify_game_moves(game.moves, game.user_color, move_evals)
+        await replace_game_findings(
+            session, game.id, [m.id for m in game.moves], classified, game.user_result,
+        )
 
         game.analyzed_at = datetime.now(timezone.utc)
+        stats.games_done += 1
 
         # Write stats + game result in same transaction
-        job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
-        job.analyzed_positions = stats.analyzed
-        job.analyzed_games = stats.games_done
-        # Don't overwrite total_positions — import side sets the real count
-        job.cache_hits = stats.cache_hits
-        job.cloud_hits = stats.cloud_hits
-        job.tablebase_hits = stats.tablebase_hits
-        job.engine_hits = stats.engine_hits
+        await _write_job_progress(session, jid, stats)
         await session.commit()
 
     logger.info(
@@ -847,6 +845,59 @@ async def _analyze_single_game(
         stats.games_done, stats.analyzed,
         stats.cache_hits, stats.cloud_hits, stats.tablebase_hits, stats.engine_hits,
     )
+    return True
+
+
+async def _leave_unanalyzed(
+    session: object,
+    gid: uuid_mod.UUID,
+    jid: uuid_mod.UUID,
+    stats: _Stats,
+    reason: str,
+) -> bool:
+    """Bail out of a game without classifying it. Already-recorded evals
+    are committed (cache); ``analyzed_at`` stays NULL for a later retry."""
+    stats.games_incomplete += 1
+    logger.warning("Game %s left unanalyzed (will be retried): %s", gid, reason)
+    await _write_job_progress(session, jid, stats)
+    await session.commit()  # type: ignore[attr-defined]
+    return False
+
+
+async def _write_job_progress(session: object, jid: uuid_mod.UUID, stats: _Stats) -> None:
+    job = (await session.execute(  # type: ignore[attr-defined]
+        select(ImportJob).where(ImportJob.id == jid)
+    )).scalar_one()
+    job.analyzed_positions = stats.analyzed
+    job.analyzed_games = stats.games_done
+    # Don't overwrite total_positions — import side sets the real count
+    job.cache_hits = stats.cache_hits
+    job.cloud_hits = stats.cloud_hits
+    job.tablebase_hits = stats.tablebase_hits
+    job.engine_hits = stats.engine_hits
+
+
+def _has_score(result: dict[str, object] | None) -> bool:
+    return bool(result) and (
+        result.get("eval_cp") is not None or result.get("eval_mate") is not None  # type: ignore[union-attr]
+    )
+
+
+def _eval_entry_from_row(row: PositionEval) -> dict[str, object]:
+    return {
+        "eval_cp": row.eval_cp, "eval_mate": row.eval_mate,
+        "best_move_uci": row.best_move_uci, "pv": row.pv,
+        "engine": row.engine, "depth": row.depth,
+    }
+
+
+def _eval_entry_from_result(result: dict[str, object]) -> dict[str, object]:
+    return {
+        "eval_cp": result["eval_cp"], "eval_mate": result["eval_mate"],
+        "best_move_uci": result["best_move_uci"],
+        "pv": result.get("pv", ""),
+        "engine": result["engine"], "depth": result["depth"],
+    }
 
 
 def _record_inventory_eval(
@@ -864,11 +915,7 @@ def _record_inventory_eval(
         best_move_uci=result["best_move_uci"], pv=result["pv"],
         nodes=result["nodes"], computed_at=result["computed_at"],
     ))
-    move_evals[pid_s] = {
-        "eval_cp": result["eval_cp"], "eval_mate": result["eval_mate"],
-        "best_move_uci": result["best_move_uci"],
-        "pv": result.get("pv", ""),
-    }
+    move_evals[pid_s] = _eval_entry_from_result(result)
     engine_name = result["engine"]
     if engine_name == "lichess-cloud":
         stats.cloud_hits += 1
@@ -876,6 +923,29 @@ def _record_inventory_eval(
         stats.tablebase_hits += 1
     else:
         stats.engine_hits += 1
+    stats.analyzed += 1
+
+
+def _record_forced_eval(
+    session: object,
+    pid_before: str,
+    forced_uci: str,
+    after: dict[str, object],
+    move_evals: dict[str, dict[str, object]],
+    stats: _Stats,
+) -> None:
+    """Persist the eval of a forced-move position, copied from the position
+    after its only legal move, so it has its own cached row."""
+    entry = forced_entry(after, forced_uci)
+    session.add(PositionEval(  # type: ignore[attr-defined]
+        position_id=uuid_mod.UUID(pid_before),
+        engine=str(entry["engine"] or "forced-move"),
+        depth=int(entry["depth"] or 0),  # type: ignore[call-overload]
+        eval_cp=entry["eval_cp"], eval_mate=entry["eval_mate"],
+        best_move_uci=forced_uci, pv=entry["pv"],
+        nodes=0, computed_at=datetime.now(timezone.utc),
+    ))
+    move_evals[pid_before] = entry
     stats.analyzed += 1
 
 
@@ -894,8 +964,4 @@ def _record_deep_eval(
         best_move_uci=result["best_move_uci"], pv=result["pv"],
         nodes=result["nodes"], computed_at=result["computed_at"],
     ))
-    move_evals[pid_s] = {
-        "eval_cp": result["eval_cp"], "eval_mate": result["eval_mate"],
-        "best_move_uci": result["best_move_uci"],
-        "pv": result.get("pv", ""),
-    }
+    move_evals[pid_s] = _eval_entry_from_result(result)

@@ -17,6 +17,7 @@ from chess_review.api.players import router as players_router
 from chess_review.config import settings
 from chess_review.db import Base, async_session, engine
 from chess_review.engine.stockfish_pool import StockfishPool, auto_hash_mb
+from chess_review.migrations import run_migrations
 from chess_review.models import Game
 from chess_review.schemas import HealthResponse
 from chess_review.taskqueue.manager import TaskManager
@@ -46,6 +47,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("Database tables ensured")
+
+    # Run-once data migrations (PRAGMA user_version), before anything reads
+    # or analyzes games.
+    db_version = await run_migrations(engine)
+    logger.info("Database at migration version %d", db_version)
 
     # Auto-detect worker count. Leave 2 cores free for the user (browser,
     # OS, IDE) so analysis doesn't freeze the machine, then run one worker
