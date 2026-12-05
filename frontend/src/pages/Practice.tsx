@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
@@ -9,7 +9,7 @@ import {
   checkPracticeMove, getPractice, getPracticeDaily, getPracticeProgress, recordPracticeAttempt,
   recordPracticeDailyOutcome, startPracticeDaily,
   type PracticeAttemptInput, type PracticeCheck, type PracticeDaily, type PracticeDailyItem,
-  type PracticeDailyOutcome, type PracticeItem, type PracticeQueue, type PracticeTally,
+  type PracticeDailyOutcome, type PracticeItem, type PracticeQueue, type PracticeStatus, type PracticeTally,
 } from '../api/client'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
@@ -17,12 +17,13 @@ import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import ClassificationBadge from '../components/ClassificationBadge'
+import StreakBlock from '../components/StreakBlock'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLinks'
 import { MOTIFS, isMotif, motifLabel } from '../lib/motifs'
 import { boardColor, motifColor, tint } from '../lib/palette'
-import { formatDate, formatDueIn, formatUserEval, streakText } from '../lib/format'
+import { formatDate, formatDueIn, formatUserEval, timeClassLabel } from '../lib/format'
 
 // Practice: your own errors as puzzles. The rules (which positions, the
 // repetition schedule, when a move counts as right) are in the backend's
@@ -122,21 +123,6 @@ function uciMove(fen: string, uci: string): Move | null {
   return m ? makeMove(fen, m[1], m[2], m[3]) : null
 }
 
-/** A typed move, in SAN ("Nf3", "exd5", "O-O", "e8=Q") or UCI ("g1f3",
- * "e7e8q", also "e1h1" for castling); null when it can't be read or is not
- * legal. */
-function parseTypedMove(fen: string, raw: string): Move | null {
-  const text = raw.trim().replace(/[!?]+$/, '').replace(/^0-0-0/, 'O-O-O').replace(/^0-0/, 'O-O')
-  if (!text) return null
-  try {
-    return new Chess(fen).move(text)
-  } catch {
-    // not SAN; try UCI below
-  }
-  const uci = /^([a-h][1-8])-?([a-h][1-8])=?([qrbnQRBN])?$/.exec(text)
-  return uci ? makeMove(fen, uci[1], uci[2], uci[3]?.toLowerCase()) : null
-}
-
 interface LineStep {
   san: string
   from: string
@@ -179,6 +165,115 @@ const focusLabel = (f: { kind: string; key: string } | string | null): string | 
   return `the ${(PHASE_LABEL[key] ?? key).toLowerCase()}`
 }
 
+// A motif as focus would give the puzzle away while it is being solved, so
+// only a phase is named above the board.
+const isPhaseFocus = (f: { kind: string; key: string } | string | null): boolean => {
+  if (!f) return false
+  return (typeof f === 'string' ? f.split(':', 1)[0] : f.kind) === 'phase'
+}
+
+// --- coming back, looking back --------------------------------------------------
+//
+// The state of every puzzle of a session (in progress or finished) is kept
+// in memory, so a puzzle you leave (to look back at an earlier one, or to
+// open its game) is as you left it when you come back: the tries, the hint,
+// the result. The session itself (which position is current, which one is
+// on screen) is remembered too, and its place is put in the URL (?puzzle=),
+// which `from` carries to the game and back. Coming back with that
+// parameter restores the session; a visit without it, or with one that
+// doesn't match (other filters, another day, an app restart), starts as
+// usual. Nothing is saved twice: a finished puzzle counts as recorded, and
+// looking back at an earlier position only shows it.
+
+const SHOWN_PARAM = 'puzzle'
+
+/** What a puzzle looks like: in progress (`solving`) or finished. */
+interface PuzzleState {
+  status: 'solving' | 'solved' | 'revealed'
+  tries: number
+  hintUsed: boolean
+  lastCheck: PracticeCheck | null
+  feedback: { tone: Tone; text: string } | null
+  record: { attempt: PracticeAttemptInput; error: unknown } | null
+}
+
+/** Puzzle states by `${playerId}|${memoKey}`; the memo key names the session. */
+const puzzleStates = new Map<string, PuzzleState>()
+
+const stateKey = (playerId: string, memoKey: string) => `${playerId}|${memoKey}`
+
+/** A position tried again from the day's summary; `counts`: it had no
+ * outcome yet (skipped), so this try is its result for the day; `key`:
+ * this replay, so a second one starts fresh. */
+interface Replay {
+  id: string
+  counts: boolean
+  key: string
+}
+
+/** A free-practice position with the batch it came in. */
+interface FreeEntry {
+  item: PracticeItem
+  batch: string
+}
+
+type NavFocus = 'previous' | 'next' | null
+
+interface DailyPlace {
+  index: number
+  view: number | null
+  replay: Replay | null
+}
+
+interface FreePlace {
+  entries: FreeEntry[]
+  index: number
+  view: number | null
+}
+
+const remembered: {
+  daily: (DailyPlace & { playerId: string; day: string }) | null
+  free: (FreePlace & { playerId: string; filtersKey: string }) | null
+  /** The positions of a finished batch, carried into the next one. */
+  freeCarry: { playerId: string; filtersKey: string; entries: FreeEntry[] } | null
+} = { daily: null, free: null, freeCarry: null }
+
+const dailyToken = (p: DailyPlace) => `${p.index}.${p.view ?? ''}.${p.replay?.key ?? ''}`
+
+const freeToken = (p: FreePlace) =>
+  `${p.entries.length ? p.entries[p.entries.length - 1].batch : ''}.${p.index}.${p.view ?? ''}`
+
+const freeKey = (e: FreeEntry) => `${e.batch}:${e.item.game_id}:${e.item.ply}`
+
+/** Keeps ?puzzle= on the session's place (replacing the history entry). */
+function useShownParam(token: string) {
+  const [params, setParams] = useSearchParams()
+  useEffect(() => {
+    if (params.get(SHOWN_PARAM) === token) return
+    setParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.set(SHOWN_PARAM, token)
+      return next
+    }, { replace: true })
+  }, [token, params, setParams])
+}
+
+/** What is announced when an earlier position comes on screen. */
+function lookBackLabel(shown: number, total: number): string {
+  return `Position ${shown + 1} of ${total}, looking back.`
+}
+
+function LookingBack() {
+  return (
+    <span
+      className="inline-block text-xs px-2 py-0.5 rounded-full border ml-2"
+      style={{ ...CARD_STYLE, color: 'var(--text-secondary)' }}
+    >
+      Looking back
+    </span>
+  )
+}
+
 export default function Practice() {
   const { id } = useParams<{ id: string }>()
   const playerId = id!
@@ -204,6 +299,8 @@ export default function Practice() {
 
   const setParam = (changes: Record<string, string | null>) => {
     const next = new URLSearchParams(params)
+    // Another mode or filter: the finished puzzle is no longer the one shown.
+    next.delete(SHOWN_PARAM)
     for (const [key, value] of Object.entries(changes)) {
       if (value) next.set(key, value)
       else next.delete(key)
@@ -227,7 +324,8 @@ export default function Practice() {
     refetchOnWindowFocus: false,
   })
   const queue = queueQuery.data
-  const sessionKey = `${JSON.stringify([playerId, range, timeClass, phase ?? '', motif ?? '', opening ?? '', color ?? ''])}#${batchNo}`
+  const filtersKey = JSON.stringify([playerId, range, timeClass, phase ?? '', motif ?? '', opening ?? '', color ?? ''])
+  const sessionKey = `${filtersKey}#${batchNo}`
 
   return (
     <div>
@@ -345,6 +443,7 @@ export default function Practice() {
                 <PracticeSession
                   key={sessionKey}
                   playerId={playerId}
+                  filtersKey={filtersKey}
                   queue={queue}
                   fetchedAt={queueQuery.dataUpdatedAt}
                   refetch={() => queueQuery.refetch()}
@@ -370,25 +469,20 @@ const OUTCOME_LABEL: Record<PracticeDailyOutcome, string> = {
   skipped: 'Skipped',
 }
 
-const SOURCE_LABEL: Record<PracticeDailyItem['source'], string> = {
-  again: 'Missed last time',
-  review: 'Review: right last time',
-  focus: 'New',
-  new: 'New',
+// Why a position is in today's set, as the status tag of the puzzle (the
+// focus group is said in the line above the puzzle).
+const SOURCE_KIND: Record<PracticeDailyItem['source'], PracticeStatus> = {
+  again: 'again',
+  review: 'review',
+  focus: 'new',
+  new: 'new',
 }
 
 function DailyHeader({ daily }: { daily: PracticeDaily }) {
-  const { streak } = daily
   return (
-    <div className="flex items-baseline justify-between gap-2 flex-wrap mb-3">
-      <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
-        Today&apos;s {daily.started ? daily.items.length : daily.size}
-      </h2>
-      <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-        Streak: <b style={{ color: 'var(--text-primary)' }}>{streakText(streak)}</b>
-        {streak.current > 0 && !streak.today_done && ' · do today\'s set to keep it'}
-      </p>
-    </div>
+    <h2 className="text-lg font-semibold mb-3" style={{ color: 'var(--text-primary)' }}>
+      Today&apos;s {daily.started ? daily.items.length : daily.size}
+    </h2>
   )
 }
 
@@ -423,7 +517,8 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
     return (
       <div>
         <DailyHeader daily={daily} />
-        <DailySession key={daily.day} playerId={playerId} daily={daily} announce={announce} />
+        <DailySession key={daily.day} playerId={playerId} daily={daily} fetchedAt={query.dataUpdatedAt}
+          announce={announce} />
       </div>
     )
   }
@@ -433,6 +528,11 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
   return (
     <div>
       <DailyHeader daily={daily} />
+      {(daily.total ?? 0) > 0 && (
+        <div className="mb-4">
+          <StreakBlock daily={daily} fetchedAt={query.dataUpdatedAt} />
+        </div>
+      )}
       {available === 0 && (daily.total ?? 0) === 0 ? (
         <AnalysisEmpty playerId={playerId}>
           No practice positions yet. They come from your mistakes, blunders
@@ -442,11 +542,7 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
         <div className="rounded-lg border p-4" style={CARD_STYLE}>
           <p className="font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>All caught up</p>
           <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-            You have practised every position and none is due again yet, so
-            there is no set for today.
-            {daily.next_due_at
-              ? ` The next one comes up ${formatDueIn(daily.next_due_at, query.dataUpdatedAt)}.`
-              : ''}
+            You have practised every position and none is due again yet.
           </p>
           <button type="button" onClick={() => query.refetch()} disabled={query.isFetching}
             className={`${BUTTON} mt-3`} style={BUTTON_STYLE}>
@@ -474,8 +570,7 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
           )}
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
             The set stays the same all day, also when you leave this page or
-            restart the app. It counts for your streak once every position is
-            done and you played a move on at least half of them.
+            restart the app.
           </p>
           <button type="button" onClick={() => start.mutate()} disabled={start.isPending}
             className={PRIMARY} style={PRIMARY_STYLE}>
@@ -499,25 +594,75 @@ function nextOpen(items: PracticeDailyItem[], index: number): number {
   return k === -1 ? items.length : k
 }
 
+const dailyKey = (day: string, itemId: string) => `${day}:${itemId}`
+
+/** An earlier position of today's set as it ended: from memory when it was
+ * done since the app started (with your answer), else from its stored
+ * outcome. A skipped one is shown without the solution: it can still be
+ * tried again from the summary. */
+function dailyReview(playerId: string, day: string, it: PracticeDailyItem): PuzzleState {
+  const kept = puzzleStates.get(stateKey(playerId, dailyKey(day, it.id)))
+  if (kept && kept.status !== 'solving') return kept
+  const base = { tries: it.tries ?? 0, hintUsed: false, lastCheck: null, record: null }
+  if (it.outcome === 'correct' || it.outcome === 'solved') {
+    return { ...base, status: 'solved', feedback: { tone: 'good', text: `${OUTCOME_LABEL[it.outcome]}.` } }
+  }
+  if (it.outcome === 'revealed') {
+    return { ...base, status: 'revealed', feedback: { tone: 'info', text: `Solution: ${it.item.best.san}.` } }
+  }
+  return {
+    ...base,
+    status: 'solving',
+    feedback: {
+      tone: 'info',
+      text: it.outcome === 'skipped'
+        ? 'Skipped: not solved. You can try it again from the summary at the end of the set.'
+        : 'Not done yet.',
+    },
+  }
+}
+
 function DailySession({
   playerId,
   daily,
+  fetchedAt,
   announce,
 }: {
   playerId: string
   daily: PracticeDaily
+  /** When `daily` was fetched (for "comes up in …"). */
+  fetchedAt: number
   announce: (text: string) => void
 }) {
   const queryClient = useQueryClient()
   const from = useFromHere()
+  const [params] = useSearchParams()
   const items = daily.items
-  // Starts at the first position without an outcome (coming back later).
-  const [index, setIndex] = useState(() => nextOpen(items, -1))
-  // A position tried again from the summary; `counts`: it had no outcome
-  // yet (skipped), so this try is its result for the day. Fixed when the
-  // replay starts, so the note doesn't change once the try is saved.
-  const [replay, setReplay] = useState<{ id: string; counts: boolean } | null>(null)
+  // Back from a game (the URL names the place): where the session was;
+  // else the first position without an outcome (coming back later).
+  const [start] = useState<DailyPlace>(() => {
+    const d = remembered.daily
+    if (d && d.playerId === playerId && d.day === daily.day && params.get(SHOWN_PARAM) === dailyToken(d)) {
+      const replayId = d.replay?.id
+      const valid = d.index <= items.length
+        && (d.view === null || d.view < d.index)
+        && (replayId === undefined || items.some((it) => it.id === replayId))
+      if (valid) return d
+    }
+    return { index: nextOpen(items, -1), view: null, replay: null }
+  })
+  // The position you are on; the earlier one on screen while looking back.
+  const [index, setIndex] = useState(start.index)
+  const [view, setView] = useState<number | null>(start.view)
+  // Fixed when the replay starts, so the note doesn't change once the try is saved.
+  const [replay, setReplay] = useState<Replay | null>(start.replay)
+  const [navFocus, setNavFocus] = useState<NavFocus>(null)
   const [skip, setSkip] = useState<{ busy: boolean; error: unknown }>({ busy: false, error: null })
+
+  useShownParam(dailyToken({ index, view, replay }))
+  useEffect(() => {
+    remembered.daily = { playerId, day: daily.day, index, view, replay }
+  }, [playerId, daily.day, index, view, replay])
 
   const store = (data: PracticeDaily) => {
     queryClient.setQueryData(['practiceDaily', playerId], data)
@@ -533,6 +678,7 @@ function DailySession({
 
   const goTo = (next: number) => {
     announce('')
+    setNavFocus(null)
     setIndex(next)
     if (next >= items.length) {
       const first = items.filter((it) => it.outcome === 'correct').length
@@ -551,11 +697,30 @@ function DailySession({
       .catch((error: unknown) => setSkip({ busy: false, error }))
   }
 
+  // Looking back: `v` an earlier position, null the one you are on.
+  const look = (v: number | null, focus: NavFocus) => {
+    setView(v)
+    setNavFocus(focus)
+    announce(v !== null
+      ? lookBackLabel(v, items.length)
+      : index < items.length ? `Position ${index + 1} of ${items.length}, the one you are on.` : "Today's result.")
+  }
+  const shown = view ?? index
+  const onPrevious = shown > 0 ? () => look(shown - 1, 'previous') : null
+
+  // The streak, compact, above a puzzle (the summary shows the full block).
+  const streakLine = (
+    <div className="mb-3">
+      <StreakBlock daily={daily} fetchedAt={fetchedAt} variant="compact" />
+    </div>
+  )
+
   const replayed = replay ? items.find((it) => it.id === replay.id) : undefined
   if (replay && replayed) {
     const { counts } = replay
     return (
       <div>
+        {streakLine}
         <p className="text-xs mb-2" style={{ color: 'var(--text-muted)' }}>
           Position {replayed.position} of {items.length} again.{' '}
           {counts
@@ -563,8 +728,9 @@ function DailySession({
             : "Today's result stays as it was; this try counts for when the position comes back."}
         </p>
         <Puzzle
-          key={`replay:${replayed.id}`}
+          key={`replay:${replay.key}`}
           item={replayed.item}
+          memoKey={`replay:${replay.key}`}
           playerId={playerId}
           engineCheck={daily.engine_check}
           engineNote={daily.engine_note}
@@ -580,13 +746,58 @@ function DailySession({
     )
   }
 
+  const counter = (
+    <p className="text-sm mb-2" style={{ color: 'var(--text-secondary)' }}>
+      <b style={{ color: 'var(--text-primary)' }}>{shown + 1} of {items.length}</b>
+      {view !== null && <LookingBack />}
+      <span style={{ color: 'var(--text-muted)' }}>
+        {view !== null && (index < items.length ? ` · you are at ${index + 1}` : ' · set finished')}
+        {' · '}{daily.done} done{items[shown]?.source === 'focus' && isPhaseFocus(items[shown].focus)
+          ? ` · from ${focusLabel(items[shown].focus)}` : ''}
+      </span>
+    </p>
+  )
+
+  if (view !== null && items[view]) {
+    const it = items[view]
+    return (
+      <div>
+        {streakLine}
+        {counter}
+        <Puzzle
+          key={`look:${it.id}`}
+          item={it.item}
+          memoKey={dailyKey(daily.day, it.id)}
+          review={dailyReview(playerId, daily.day, it)}
+          statusKind={SOURCE_KIND[it.source]}
+          playerId={playerId}
+          engineCheck={daily.engine_check}
+          engineNote={daily.engine_note}
+          announce={announce}
+          onNext={() => look(view + 1 >= index ? null : view + 1, 'next')}
+          onSkip={() => {}}
+          onPrevious={onPrevious}
+          onCurrent={view < index - 1 ? () => look(null, null) : undefined}
+          focusNav={navFocus}
+          nextLabel={view + 1 >= items.length ? "Today's result" : 'Next'}
+        />
+      </div>
+    )
+  }
+
   if (index >= items.length) {
     return (
       <DailySummary
         playerId={playerId}
         daily={daily}
+        fetchedAt={fetchedAt}
         from={from}
-        onReplay={(it) => setReplay({ id: it.id, counts: it.outcome === null || it.outcome === 'skipped' })}
+        onPrevious={items.length > 0 ? () => look(items.length - 1, 'previous') : undefined}
+        onReplay={(it) => {
+          setNavFocus(null)
+          // The time of the click names this replay (a later one starts fresh).
+          setReplay({ id: it.id, counts: it.outcome === null || it.outcome === 'skipped', key: `${it.id}.${Date.now()}` })
+        }}
       />
     )
   }
@@ -594,13 +805,8 @@ function DailySession({
   const current = items[index]
   return (
     <div>
-      <p className="text-sm mb-2" style={{ color: 'var(--text-secondary)' }}>
-        <b style={{ color: 'var(--text-primary)' }}>{index + 1} of {items.length}</b>
-        <span style={{ color: 'var(--text-muted)' }}>
-          {' · '}{daily.done} done{current.source === 'focus' && current.focus
-            ? ` · from ${focusLabel(current.focus)}` : ''}
-        </span>
-      </p>
+      {streakLine}
+      {counter}
       {skip.error != null && (
         <div className="-mx-3">
           <QueryError compact message="Couldn't skip this position." error={skip.error} />
@@ -609,7 +815,8 @@ function DailySession({
       <Puzzle
         key={current.id}
         item={current.item}
-        statusLabel={SOURCE_LABEL[current.source]}
+        memoKey={dailyKey(daily.day, current.id)}
+        statusKind={SOURCE_KIND[current.source]}
         playerId={playerId}
         engineCheck={daily.engine_check}
         engineNote={daily.engine_note}
@@ -617,6 +824,8 @@ function DailySession({
         onRecord={(a) => saveOutcome(current.id, a)}
         onNext={() => goTo(nextOpen(items, index))}
         onSkip={(tries, hintUsed) => skipItem(current, tries, hintUsed)}
+        onPrevious={onPrevious}
+        focusNav={navFocus}
         skipBusy={skip.busy}
         skipTitle="Go to the next position; counts as not solved in today's set"
         nextLabel={index + 1 >= items.length ? "See today's result" : 'Next'}
@@ -628,89 +837,118 @@ function DailySession({
 function DailySummary({
   playerId,
   daily,
+  fetchedAt,
   from,
   onReplay,
+  onPrevious,
 }: {
   playerId: string
   daily: PracticeDaily
+  fetchedAt: number
   from: string
   onReplay: (item: PracticeDailyItem) => void
+  /** Look back at the positions of the set, from the last one. */
+  onPrevious?: () => void
 }) {
   const items = daily.items
   const notFirst = items.filter((it) => it.outcome !== 'correct')
   return (
-    <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
-      <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-        Today&apos;s set is done
-      </p>
-      <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-        <b style={{ color: 'var(--text-primary)' }}>{daily.first_try} of {items.length}</b>{' '}
-        right at the first move.
-      </p>
-      <p className="text-sm" style={{ color: daily.completed ? 'var(--success)' : 'var(--text-secondary)' }}>
-        {daily.completed
-          ? `Today counts for your streak: ${streakText(daily.streak)}.`
-          : `Today doesn't count for your streak yet: play a move on at least ${daily.min_tried} of the ${items.length} positions (now ${daily.tried}). Try the skipped ones below.`}
-      </p>
+    <div className="space-y-4">
+      {/* The streak with today's place in it (and, when today counts, a word on it). */}
+      <StreakBlock daily={daily} fetchedAt={fetchedAt} confirm />
+      <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
+        <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+          Today&apos;s set is done
+        </p>
+        <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+          <b style={{ color: 'var(--text-primary)' }}>{daily.first_try} of {items.length}</b>{' '}
+          right at the first move.
+        </p>
 
-      {notFirst.length > 0 && (
-        <div>
-          <p className="text-xs uppercase tracking-wide mb-1" style={{ color: 'var(--text-muted)' }}>
-            Not right at once
-          </p>
-          <ul className="space-y-1.5">
-            {notFirst.map((it) => (
-              <li key={it.id} className="flex items-center gap-x-3 gap-y-1 flex-wrap text-sm">
-                <span className="font-mono w-6" style={{ color: 'var(--text-muted)' }}>{it.position}.</span>
-                <span style={{ color: 'var(--text-secondary)' }}>
-                  {it.item.user_color === 'white' ? 'White' : 'Black'} to move · you played{' '}
-                  <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
-                    {moveText(it.item.ply, it.item.played.san)}
+        {notFirst.length > 0 && (
+          <div>
+            <p className="text-xs uppercase tracking-wide mb-1" style={{ color: 'var(--text-muted)' }}>
+              Not right at once
+            </p>
+            <ul className="space-y-1.5">
+              {notFirst.map((it) => (
+                <li key={it.id} className="flex items-center gap-x-3 gap-y-1 flex-wrap text-sm">
+                  <span className="font-mono w-6" style={{ color: 'var(--text-muted)' }}>{it.position}.</span>
+                  <span style={{ color: 'var(--text-secondary)' }}>
+                    {it.item.user_color === 'white' ? 'White' : 'Black'} to move · you played{' '}
+                    <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
+                      {moveText(it.item.ply, it.item.played.san)}
+                    </span>
+                    {' · '}
+                    <span style={{ color: it.outcome === 'solved' ? 'var(--text-secondary)' : 'var(--text-danger)' }}>
+                      {it.outcome ? OUTCOME_LABEL[it.outcome] : 'Not saved'}
+                    </span>
                   </span>
-                  {' · '}
-                  <span style={{ color: it.outcome === 'solved' ? 'var(--text-secondary)' : 'var(--text-danger)' }}>
-                    {it.outcome ? OUTCOME_LABEL[it.outcome] : 'Not saved'}
+                  <span className="flex items-center gap-3 ml-auto">
+                    <button type="button" onClick={() => onReplay(it)} className={BUTTON} style={BUTTON_STYLE}>
+                      Try again
+                    </button>
+                    <Link
+                      to={gameHref(it.item.game_id, beforeMove(it.item.ply))}
+                      state={{ from }}
+                      className={`text-sm text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}
+                    >
+                      Open the game →
+                    </Link>
                   </span>
-                </span>
-                <span className="flex items-center gap-3 ml-auto">
-                  <button type="button" onClick={() => onReplay(it)} className={BUTTON} style={BUTTON_STYLE}>
-                    Try again
-                  </button>
-                  <Link
-                    to={gameHref(it.item.game_id, beforeMove(it.item.ply))}
-                    state={{ from }}
-                    className={`text-sm text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}
-                  >
-                    Open the game →
-                  </Link>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
-      <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-        A new set comes tomorrow. Want more today?{' '}
-        <Link to={practiceHref(playerId, { mode: 'free' })} className={`text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}>
-          Free practice
-        </Link>
-        {' · '}
-        <Link to={`/players/${playerId}`} className={`text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}>
-          Back to the dashboard
-        </Link>
-      </p>
+        {onPrevious && (
+          <button type="button" onClick={onPrevious} className={BUTTON} style={BUTTON_STYLE}
+            title="Look back at the positions of today's set, from the last one; they are only shown, nothing is saved">
+            ← Look back at the positions
+          </button>
+        )}
+
+        <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+          A new set comes tomorrow. Want more today?{' '}
+          <Link to={practiceHref(playerId, { mode: 'free' })} className={`text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}>
+            Free practice
+          </Link>
+          {' · '}
+          <Link to={`/players/${playerId}`} className={`text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}>
+            Back to the dashboard
+          </Link>
+        </p>
+      </div>
     </div>
   )
 }
 
 // --- Free practice ------------------------------------------------------------------
 
-// One batch of positions, walked through in order. `queue` is the latest
+/** An earlier free-practice position as it ended (a skipped one without
+ * the solution). */
+function freeReview(playerId: string, e: FreeEntry): PuzzleState {
+  const kept = puzzleStates.get(stateKey(playerId, freeKey(e)))
+  if (kept && kept.status !== 'solving') return kept
+  return {
+    status: 'solving',
+    tries: kept?.tries ?? 0,
+    hintUsed: false,
+    lastCheck: null,
+    feedback: { tone: 'info', text: 'Skipped: not solved.' },
+    record: null,
+  }
+}
+
+// The positions of this visit, walked through in order, ten at a time. A
+// new batch remounts the session on the fresh queue and carries the
+// positions done so far, so you can look back at them. `queue` is the latest
 // answer of the queue query (its counts and engine status may move on in the
-// background); the positions are the ones it held when this batch started.
+// background); the positions are the ones it held when the batch started.
 function PracticeSession({
   playerId,
+  filtersKey,
   queue,
   fetchedAt,
   refetch,
@@ -718,37 +956,145 @@ function PracticeSession({
   announce,
 }: {
   playerId: string
+  /** The filters of this session (without the batch counter). */
+  filtersKey: string
   queue: PracticeQueue
   fetchedAt: number
   refetch: () => Promise<{ isError: boolean; error: unknown }>
   onFresh: () => void
   announce: (text: string) => void
 }) {
-  const [items] = useState(() => queue.items)
-  const [index, setIndex] = useState(0)
+  const [params] = useSearchParams()
+  // Back from a game (the URL names the place): the session as it was (the
+  // queue has moved on meanwhile). Else the fetched batch, after the
+  // positions of the batches before it in this visit.
+  const [start] = useState<FreePlace & { emptyBatch: boolean }>(() => {
+    const f = remembered.free
+    if (f && f.playerId === playerId && f.filtersKey === filtersKey && params.get(SHOWN_PARAM) === freeToken(f)) {
+      return { ...f, emptyBatch: f.index >= f.entries.length }
+    }
+    const c = remembered.freeCarry
+    const carried = c && c.playerId === playerId && c.filtersKey === filtersKey ? c.entries : []
+    const batch = String(fetchedAt)
+    return {
+      entries: [...carried, ...queue.items.map((item) => ({ item, batch }))],
+      index: carried.length,
+      view: null,
+      emptyBatch: queue.items.length === 0,
+    }
+  })
+  const entries = start.entries
+  // The position you are on; the earlier one on screen while looking back.
+  const [index, setIndex] = useState(start.index)
+  const [view, setView] = useState<number | null>(start.view)
+  const [navFocus, setNavFocus] = useState<NavFocus>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   const [moreError, setMoreError] = useState<unknown>(null)
 
-  // Fetch a fresh batch; on success the parent remounts this session on it.
+  useShownParam(freeToken({ entries, index, view }))
+  useEffect(() => {
+    remembered.free = { playerId, filtersKey, entries, index, view }
+  }, [playerId, filtersKey, entries, index, view])
+  // The carried positions are in this session now.
+  useEffect(() => {
+    remembered.freeCarry = null
+  }, [])
+
+  // Fetch a fresh batch; on success the parent remounts this session on it,
+  // with the positions so far carried over (and not this session restored).
   const loadMore = () => {
     setLoadingMore(true)
     setMoreError(null)
     void refetch().then((r) => {
       setLoadingMore(false)
-      if (r.isError) setMoreError(r.error)
-      else onFresh()
+      if (r.isError) {
+        setMoreError(r.error)
+        return
+      }
+      // Every caller has finished the batch (and `index` here may be the
+      // one before the last), so all of it is carried.
+      remembered.freeCarry = { playerId, filtersKey, entries }
+      remembered.free = null
+      onFresh()
     })
   }
 
   const advance = () => {
     announce('')
+    setNavFocus(null)
     const next = index + 1
     setIndex(next)
-    if (next >= items.length) loadMore()
+    if (next >= entries.length) loadMore()
   }
 
-  if (items.length === 0) {
-    if (queue.total === 0) {
+  // Looking back: `v` an earlier position, null the one you are on.
+  const look = (v: number | null, focus: NavFocus) => {
+    setView(v)
+    setNavFocus(focus)
+    announce(v !== null
+      ? lookBackLabel(v, entries.length)
+      : index < entries.length ? `Position ${index + 1} of ${entries.length}, the one you are on.` : '')
+  }
+  const shown = view ?? index
+  const onPrevious = shown > 0 ? () => look(shown - 1, 'previous') : null
+
+  const counter = (
+    <p className="text-xs mb-2" style={{ color: 'var(--text-muted)' }}>
+      Position {shown + 1} of {entries.length} in this session
+      {view !== null && <LookingBack />}
+      {view !== null && index < entries.length && ` · you are at ${index + 1}`}
+    </p>
+  )
+
+  if (view !== null && entries[view]) {
+    const e = entries[view]
+    return (
+      <div>
+        {counter}
+        <Puzzle
+          key={`look:${freeKey(e)}`}
+          item={e.item}
+          memoKey={freeKey(e)}
+          review={freeReview(playerId, e)}
+          playerId={playerId}
+          engineCheck={queue.engine_check}
+          engineNote={queue.engine_note}
+          announce={announce}
+          onNext={() => look(view + 1 >= index ? null : view + 1, 'next')}
+          onSkip={() => {}}
+          onPrevious={onPrevious}
+          onCurrent={view < index - 1 ? () => look(null, null) : undefined}
+          focusNav={navFocus}
+        />
+      </div>
+    )
+  }
+
+  if (index >= entries.length) {
+    if (!start.emptyBatch) {
+      return (
+        <div className="rounded-lg border p-4" style={CARD_STYLE}>
+          {moreError != null ? (
+            <>
+              <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+                You went through this batch.
+              </p>
+              <div className="-mx-3 mt-1">
+                <QueryError
+                  compact
+                  message="Couldn't load the next positions."
+                  error={moreError}
+                  onRetry={loadMore}
+                />
+              </div>
+            </>
+          ) : (
+            <p style={{ color: 'var(--text-secondary)' }}>Loading the next positions...</p>
+          )}
+        </div>
+      )
+    }
+    if (queue.total === 0 && entries.length === 0) {
       return (
         <AnalysisEmpty playerId={playerId}>
           No practice positions for these filters. Positions come from your
@@ -777,9 +1123,17 @@ function PracticeSession({
             {queue.due.toLocaleString()} position{queue.due === 1 ? ' is' : 's are'} ready.
           </p>
         )}
-        <button type="button" onClick={loadMore} disabled={loadingMore} className={`${BUTTON} mt-3`} style={BUTTON_STYLE}>
-          {loadingMore ? 'Checking…' : queue.due === 0 ? 'Check again' : 'Load them'}
-        </button>
+        <div className="flex items-center gap-2 flex-wrap mt-3">
+          <button type="button" onClick={loadMore} disabled={loadingMore} className={BUTTON} style={BUTTON_STYLE}>
+            {loadingMore ? 'Checking…' : queue.due === 0 ? 'Check again' : 'Load them'}
+          </button>
+          {onPrevious && (
+            <button type="button" onClick={onPrevious} className={BUTTON} style={BUTTON_STYLE}
+              title="Look back at the last position of this session; it is only shown, nothing is saved">
+              ← Previous position
+            </button>
+          )}
+        </div>
         {moreError != null && (
           <div className="mt-2 -mx-3">
             <QueryError compact message="Couldn't load the positions." error={moreError} />
@@ -789,45 +1143,22 @@ function PracticeSession({
     )
   }
 
-  if (index >= items.length) {
-    return (
-      <div className="rounded-lg border p-4" style={CARD_STYLE}>
-        {moreError != null ? (
-          <>
-            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-              You went through this batch.
-            </p>
-            <div className="-mx-3 mt-1">
-              <QueryError
-                compact
-                message="Couldn't load the next positions."
-                error={moreError}
-                onRetry={loadMore}
-              />
-            </div>
-          </>
-        ) : (
-          <p style={{ color: 'var(--text-secondary)' }}>Loading the next positions...</p>
-        )}
-      </div>
-    )
-  }
-
-  const item = items[index]
+  const e = entries[index]
   return (
     <div>
-      <p className="text-xs mb-2" style={{ color: 'var(--text-muted)' }}>
-        Position {index + 1} of {items.length} in this batch
-      </p>
+      {counter}
       <Puzzle
-        key={`${item.game_id}:${item.ply}`}
-        item={item}
+        key={freeKey(e)}
+        item={e.item}
+        memoKey={freeKey(e)}
         playerId={playerId}
         engineCheck={queue.engine_check}
         engineNote={queue.engine_note}
         announce={announce}
         onNext={advance}
         onSkip={advance}
+        onPrevious={onPrevious}
+        focusNav={navFocus}
       />
     </div>
   )
@@ -844,15 +1175,29 @@ const TONE_COLOR: Record<Tone, string> = {
   info: 'var(--text-primary)',
 }
 
-const STATUS_LABEL: Record<string, string> = {
-  new: 'New position',
-  again: 'Missed last time',
-  review: 'Review: right last time',
+const MAX_TRIES = 3
+
+// The tag above a puzzle: why it is here, in the same words in both modes
+// (Today's 10 passes the reason the position is in the set).
+const STATUS_TAG: Record<PracticeStatus, { label: string; note?: string }> = {
+  new: { label: 'New' },
+  again: { label: 'Again', note: 'missed last time' },
+  review: { label: 'Review', note: 'right last time' },
+}
+
+/** One of the dots that count the tries: filled when used, a thick ring
+ * for the try you are on, a thin ring for the ones left. */
+function tryDotStyle(i: number, used: number): CSSProperties {
+  if (i < used) return { background: 'var(--text-secondary)' }
+  if (i === used) return { boxShadow: 'inset 0 0 0 2px var(--text-primary)' }
+  return { boxShadow: 'inset 0 0 0 1.5px var(--text-muted)' }
 }
 
 function Puzzle({
   item,
-  statusLabel,
+  memoKey,
+  review,
+  statusKind,
   playerId,
   engineCheck,
   engineNote,
@@ -860,14 +1205,21 @@ function Puzzle({
   onNext,
   onSkip,
   onRecord,
+  onPrevious,
+  onCurrent,
+  focusNav = null,
   skipBusy = false,
   skipTitle = 'Go to the next position without recording anything',
   skipLabel = 'Skip',
   nextLabel = 'Next',
 }: {
   item: PracticeItem
-  /** Overrides the line under "White to move" (default: from the item's status). */
-  statusLabel?: string
+  /** Names this puzzle within its session (its state is kept under it). */
+  memoKey: string
+  /** Looking back: the puzzle as it ended, only shown (nothing is played or saved). */
+  review?: PuzzleState
+  /** Overrides the tag next to "White to move" (default: the item's status). */
+  statusKind?: PracticeStatus
   playerId: string
   engineCheck: boolean
   engineNote: string | null
@@ -877,6 +1229,12 @@ function Puzzle({
   onSkip: (tries: number, hintUsed: boolean) => void
   /** Stores the finished attempt (default: a free-practice attempt). */
   onRecord?: (attempt: PracticeAttemptInput) => Promise<unknown>
+  /** Look back at the position before; null at the first, no button without it. */
+  onPrevious?: (() => void) | null
+  /** Back to the position you are on (looking back more than one step). */
+  onCurrent?: () => void
+  /** The navigation button to focus when the puzzle appears. */
+  focusNav?: NavFocus
   skipBusy?: boolean
   skipTitle?: string
   skipLabel?: string
@@ -884,27 +1242,49 @@ function Puzzle({
 }) {
   const queryClient = useQueryClient()
   const from = useFromHere()
+  const key = stateKey(playerId, memoKey)
+  const readOnly = review !== undefined
 
-  const [status, setStatus] = useState<Status>('solving')
+  // As it was left (see "coming back, looking back"), or new.
+  const [initial] = useState<PuzzleState | null>(() => review ?? puzzleStates.get(key) ?? null)
+  const startedDone = initial !== null && initial.status !== 'solving'
+  const [status, setStatus] = useState<Status>(initial?.status ?? 'solving')
   // Moves played so far (every one before the end was wrong).
-  const [tries, setTries] = useState(0)
-  const [hintUsed, setHintUsed] = useState(false)
+  const [tries, setTries] = useState(initial?.tries ?? 0)
+  const [hintUsed, setHintUsed] = useState(initial?.hintUsed ?? false)
   // The move being checked, shown on the board meanwhile.
   const [pending, setPending] = useState<{ fen: string; from: string; to: string } | null>(null)
-  const [feedback, setFeedback] = useState<{ tone: Tone; text: string } | null>(null)
-  const [lastCheck, setLastCheck] = useState<PracticeCheck | null>(null)
+  const [feedback, setFeedback] = useState<{ tone: Tone; text: string } | null>(initial?.feedback ?? null)
+  const [lastCheck, setLastCheck] = useState<PracticeCheck | null>(initial?.lastCheck ?? null)
   const [checkError, setCheckError] = useState<unknown>(null)
   const [selected, setSelected] = useState<string | null>(null)
-  const [typed, setTyped] = useState('')
-  const [typedError, setTypedError] = useState<string | null>(null)
   // After the end: how many moves of the engine's line are on the board.
   const [lineIndex, setLineIndex] = useState(0)
-  const [record, setRecord] = useState<{ attempt: PracticeAttemptInput; error: unknown } | null>(null)
-  const recorded = useRef(false)
+  const [record, setRecord] = useState<{ attempt: PracticeAttemptInput; error: unknown } | null>(
+    initial?.record ?? null,
+  )
+  const recorded = useRef(readOnly || startedDone)
+  // The buttons the page shortcuts press (H, S, N, P).
+  const hintRef = useRef<HTMLButtonElement>(null)
+  const solutionRef = useRef<HTMLButtonElement>(null)
+  const skipRef = useRef<HTMLButtonElement>(null)
+  const nextRef = useRef<HTMLButtonElement>(null)
+  const prevRef = useRef<HTMLButtonElement>(null)
 
   const done = status === 'solved' || status === 'revealed'
+  // Moves can be played: your own puzzle, not over, no move being checked.
+  const playable = !readOnly && status === 'solving'
   const line = useMemo(() => buildLine(item.fen, item.best.line_san), [item.fen, item.best.line_san])
   const sideToMove = item.user_color === 'white' ? 'White' : 'Black'
+  // In words as well as on the board (the highlighted square).
+  const hintText = `Hint: move your ${item.best.piece} on ${item.best.from_square}.`
+
+  // Keep the state for when you come back to this puzzle (not while a move
+  // is checked: that ends in a state of its own).
+  useEffect(() => {
+    if (readOnly || status === 'checking') return
+    puzzleStates.set(key, { status, tries, hintUsed, lastCheck, feedback, record })
+  }, [readOnly, key, status, tries, hintUsed, lastCheck, feedback, record])
 
   const say = (tone: Tone, text: string, spoken = text) => {
     setFeedback({ tone, text })
@@ -916,40 +1296,58 @@ function Puzzle({
     const save = onRecord ?? ((a: PracticeAttemptInput) => recordPracticeAttempt(playerId, a))
     save(attempt)
       .then(() => queryClient.invalidateQueries({ queryKey: ['practiceProgress', playerId] }))
-      .catch((error: unknown) => setRecord({ attempt, error }))
+      .catch((error: unknown) => {
+        setRecord({ attempt, error })
+        // Also when the puzzle is no longer on screen.
+        const kept = puzzleStates.get(key)
+        if (kept) puzzleStates.set(key, { ...kept, record: { attempt, error } })
+      })
   }
 
   // The puzzle is over: show the answer on the board and store the attempt
   // (once). The board goes back to the puzzle position, with the best move,
   // your move in the game and your own answer marked (see the legend); the
-  // buttons under it play the engine's line from there.
+  // buttons under it play the engine's line from there. The state is kept
+  // at once, so leaving while the attempt is saved can't lose it.
   const end = (outcome: 'solved' | 'revealed', movesPlayed: number, hint: boolean, check: PracticeCheck | null) => {
     setStatus(outcome)
     setPending(null)
     setSelected(null)
     setLineIndex(0)
-    setTypedError(null)
+    let result: { tone: Tone; text: string }
     if (outcome === 'solved' && check) {
       const text = check.verdict === 'mate'
         ? `Correct: ${check.move_san} is mate.`
         : check.verdict === 'alternative'
           ? `Correct: ${check.move_san} works too. The stored best move was ${item.best.san}.`
           : `Correct: ${check.move_san} is the best move.`
-      say('good', text)
+      result = { tone: 'good', text }
     } else {
       const text = `Solution: ${item.best.san}.`
-      say('info', movesPlayed >= 3 ? `Not the move. ${text}` : text)
+      result = { tone: 'info', text: movesPlayed >= MAX_TRIES ? `Not the move. ${text}` : text }
     }
-    if (recorded.current) return
-    recorded.current = true
-    sendRecord({
+    say(result.tone, result.text)
+    const attempt: PracticeAttemptInput | null = recorded.current ? null : {
       game_id: item.game_id,
       ply: item.ply,
-      correct: outcome === 'solved' && movesPlayed === 1,
+      // "Right at once" means without help: a hint asked before the first
+      // move makes it a solve, not a first-try success.
+      correct: outcome === 'solved' && movesPlayed === 1 && !hint,
       tries: movesPlayed,
       solved: outcome === 'solved',
       hint_used: hint,
+    }
+    puzzleStates.set(key, {
+      status: outcome,
+      tries: movesPlayed,
+      hintUsed: hint,
+      lastCheck: check ?? lastCheck,
+      feedback: result,
+      record: attempt ? { attempt, error: null } : record,
     })
+    if (!attempt) return
+    recorded.current = true
+    sendRecord(attempt)
   }
 
   const submit = async (move: Move) => {
@@ -958,7 +1356,6 @@ function Puzzle({
     setPending({ fen: move.after, from: move.from, to: move.to })
     setSelected(null)
     setCheckError(null)
-    setTypedError(null)
     let res: PracticeCheck
     try {
       res = await checkPracticeMove(item.game_id, item.ply, move.lan)
@@ -975,23 +1372,33 @@ function Puzzle({
       end('solved', n, hintUsed, res)
       return
     }
-    if (n >= 3) {
+    if (n >= MAX_TRIES) {
       end('revealed', n, true, res)
       return
     }
     setPending(null)
     setStatus('solving')
-    if (n === 1) {
-      say('bad', `${res.move_san}: not the move — try again.`, `${res.move_san} is not the move. Try again.`)
-    } else {
-      setHintUsed(true)
-      say('bad', `${res.move_san}: not the move. Hint: move your ${item.best.piece}.`,
-        `${res.move_san} is not the move. Hint: move your ${item.best.piece}.`)
-    }
+    // The hint comes by itself before the last try (or was asked for).
+    const hint = hintUsed || n === MAX_TRIES - 1
+    if (hint) setHintUsed(true)
+    const left = MAX_TRIES - n
+    say(
+      'bad',
+      hint ? `${res.move_san}: not the move. ${hintText}` : `${res.move_san}: not the move — try again.`,
+      `${res.move_san} is not the move. ${hint ? hintText : 'Try again.'} ${left} ${left === 1 ? 'try' : 'tries'} left.`,
+    )
+  }
+
+  // The same hint as after the second wrong move, asked for earlier.
+  const showHint = () => {
+    if (!playable || hintUsed) return
+    setHintUsed(true)
+    const wrong = lastCheck && !lastCheck.correct ? lastCheck.move_san : null
+    say(wrong ? 'bad' : 'info', wrong ? `${wrong}: not the move. ${hintText}` : hintText, hintText)
   }
 
   const tryMove = (fromSq: string, toSq: string): boolean => {
-    if (status !== 'solving') return false
+    if (!playable) return false
     const move = makeMove(item.fen, fromSq, toSq)
     if (!move) return false
     void submit(move)
@@ -1004,28 +1411,73 @@ function Puzzle({
   }
 
   const onSquareClick = ({ square, piece }: SquareHandlerArgs) => {
-    if (status !== 'solving') return
+    if (!playable) return
     if (selected && selected !== square) {
       if (tryMove(selected, square)) return
     }
     setSelected(piece && square !== selected ? square : null)
   }
 
-  const onTypedSubmit = (e: FormEvent<HTMLFormElement>) => {
+  // Shortcuts: H the hint, S the solution, N skip (Next once it is over or
+  // while looking back), P the previous position. They press the button,
+  // so a disabled button stays disabled. Not while typing in a field, not
+  // for a held key (that would run on into the next puzzle) and not while
+  // a piece is picked up with the keyboard.
+  const onShortcut = useEffectEvent((e: KeyboardEvent) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.defaultPrevented) return
+    const el = e.target instanceof HTMLElement ? e.target : null
+    if (el && (
+      el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable
+    )) return
+    if (el?.closest('[aria-roledescription="draggable"][aria-pressed="true"]')) return
+    const k = e.key.toLowerCase()
+    const button = k === 'h' ? hintRef.current
+      : k === 's' ? solutionRef.current
+        : k === 'n' ? (done || readOnly ? nextRef.current : skipRef.current)
+          : k === 'p' ? prevRef.current
+            : null
+    if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return
     e.preventDefault()
-    if (status !== 'solving') return
-    if (!typed.trim()) {
-      setTypedError('Type a move first, for example Nf3 or g1f3.')
-      return
-    }
-    const move = parseTypedMove(item.fen, typed)
-    if (!move) {
-      setTypedError(`"${typed.trim()}" is not a legal move here.`)
-      return
-    }
-    setTyped('')
-    void submit(move)
-  }
+    button.click()
+  })
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => onShortcut(e)
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [])
+
+  // After Previous or Next the new puzzle takes the keyboard focus on the
+  // same kind of button (the other one when that is disabled or absent).
+  const focusOnMount = useEffectEvent(() => {
+    if (!focusNav) return
+    const usable = (b: HTMLButtonElement | null) => (b && !b.disabled ? b : null)
+    const target = focusNav === 'next'
+      ? usable(nextRef.current) ?? usable(prevRef.current)
+      : usable(prevRef.current) ?? usable(nextRef.current)
+    target?.focus()
+  })
+  useEffect(() => {
+    focusOnMount()
+  }, [])
+
+  const previousButton = (quiet: boolean) => onPrevious !== undefined && (
+    <button
+      ref={prevRef}
+      type="button"
+      onClick={onPrevious ?? undefined}
+      disabled={!onPrevious || status === 'checking' || skipBusy}
+      aria-keyshortcuts="P"
+      className={quiet
+        ? `px-2 py-1.5 rounded text-sm underline-offset-2 hover:underline disabled:opacity-50 disabled:hover:no-underline ${FOCUS}`
+        : BUTTON}
+      style={quiet ? { color: 'var(--text-secondary)' } : BUTTON_STYLE}
+      title={onPrevious
+        ? 'Look back at the previous position; it is only shown, nothing is saved (shortcut: P)'
+        : 'This is the first position'}
+    >
+      ← Previous
+    </button>
+  )
 
   // What the board shows.
   const atStart = done && lineIndex === 0
@@ -1054,7 +1506,7 @@ function Puzzle({
   if (!done && hintUsed) {
     addStyle(item.best.from_square, { background: 'color-mix(in srgb, var(--warning) 50%, transparent)' })
   }
-  if (status === 'solving' && selected) {
+  if (playable && selected) {
     addStyle(selected, { background: SELECTED_TINT })
     try {
       const c = new Chess(item.fen)
@@ -1096,9 +1548,32 @@ function Puzzle({
 
   // Why only the stored best move counts: the queue's note before the first
   // move, then the note of the last wrong answer (also once that ended it).
-  const engineLine = !done && tries === 0
-    ? (!engineCheck && engineNote ? engineNote : null)
-    : (lastCheck && !lastCheck.correct ? lastCheck.engine_note : null)
+  const engineLine = readOnly && !done
+    ? null
+    : !done && tries === 0
+      ? (!engineCheck && engineNote ? engineNote : null)
+      : (lastCheck && !lastCheck.correct ? lastCheck.engine_note : null)
+  const engineLineEl = engineLine
+    ? <p className="text-xs" style={{ color: 'var(--text-muted)' }}>{engineLine}</p>
+    : null
+
+  const tag = STATUS_TAG[statusKind ?? item.status] ?? STATUS_TAG.new
+  const tagNote = [
+    tag.note,
+    item.attempts > 0 ? `practised ${item.attempts} time${item.attempts === 1 ? '' : 's'}` : null,
+  ].filter(Boolean).join(' · ')
+  const currentTry = Math.min(tries + 1, MAX_TRIES)
+  const currentButton = onCurrent && (
+    <button
+      type="button"
+      onClick={onCurrent}
+      className={`px-2 py-1.5 rounded text-sm underline-offset-2 hover:underline ${FOCUS}`}
+      style={{ color: 'var(--text-secondary)' }}
+      title="Back to the position you are on"
+    >
+      Back to current
+    </button>
+  )
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-[minmax(0,520px)_minmax(0,1fr)] gap-4 items-start">
@@ -1107,7 +1582,7 @@ function Puzzle({
           <Chessboard options={{
             position: boardFen,
             boardOrientation: item.user_color,
-            allowDragging: status === 'solving',
+            allowDragging: playable,
             onPieceDrop,
             onSquareClick,
             squareStyles,
@@ -1185,131 +1660,206 @@ function Puzzle({
       </div>
 
       <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
-        <div>
-          <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-            {sideToMove} to move
-          </p>
+        {/* Who is to move, why the position is here, and the game it is from
+            (nothing that gives the answer away: motif and eval come after). */}
+        <div className="space-y-1">
+          <div className="flex items-center gap-x-2 gap-y-1 flex-wrap">
+            <p className="flex items-center gap-2 font-semibold" style={{ color: 'var(--text-primary)' }}>
+              <span
+                aria-hidden
+                className="inline-block w-3.5 h-3.5 rounded-full shrink-0"
+                style={{ background: `var(--side-${item.user_color})`, boxShadow: 'inset 0 0 0 1.5px var(--text-muted)' }}
+              />
+              {sideToMove} to move
+            </p>
+            <span
+              className="text-xs px-2 py-0.5 rounded-full border"
+              style={{ ...CARD_STYLE, color: 'var(--text-secondary)' }}
+            >
+              {tag.label}
+            </span>
+            {tagNote && (
+              <span className="text-xs" style={{ color: 'var(--text-muted)' }}>{tagNote}</span>
+            )}
+          </div>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            {statusLabel ?? STATUS_LABEL[item.status] ?? item.status}
-            {item.attempts > 0 && ` · practised ${item.attempts} time${item.attempts === 1 ? '' : 's'}`}
+            Your game vs <span style={{ color: 'var(--text-secondary)' }}>{item.opponent}</span>
+            {item.opponent_rating != null ? ` (${item.opponent_rating})` : ''}
+            {' · '}{timeClassLabel(item.time_class)}
+            {' · '}{formatDate(item.played_at)}
+            {' · '}{item.opening_name ?? 'Unknown opening'}{item.eco ? ` (${item.eco})` : ''}
+            {item.phase ? ` · ${PHASE_LABEL[item.phase] ?? item.phase}` : ''}
           </p>
         </div>
 
-        {!done && (
-          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-            {item.last_move
-              ? <>Your opponent played <span className="font-mono">{moveText(item.ply - 1, item.last_move.san)}</span>. </>
-              : null}
-            In the game you went wrong here. Find the best move.
-          </p>
-        )}
-
-        {engineLine && (
-          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>{engineLine}</p>
-        )}
-
-        {feedback && (
-          <p className="text-sm font-semibold" style={{ color: TONE_COLOR[feedback.tone] }}>
-            {feedback.text}
-          </p>
-        )}
-
-        {!done && (
+        {!done && readOnly && (
           <>
-            {status === 'checking' && (
-              <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Checking your move…</p>
+            {item.last_move && (
+              <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+                Your opponent played{' '}
+                <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  {moveText(item.ply - 1, item.last_move.san)}
+                </span>.
+              </p>
             )}
-            {checkError != null && (
-              <div className="-mx-3 -mb-3">
-                <QueryError compact message="Couldn't check that move. Try it again." error={checkError} />
-              </div>
+            {feedback && (
+              <p className="text-sm font-semibold" style={{ color: TONE_COLOR[feedback.tone] }}>
+                {feedback.text}
+              </p>
             )}
-            <form onSubmit={onTypedSubmit} noValidate>
-              <label htmlFor="practice-move" className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-                Your move (SAN or UCI)
-              </label>
-              <div className="flex gap-2">
-                <input
-                  id="practice-move"
-                  value={typed}
-                  onChange={(e) => { setTyped(e.target.value); setTypedError(null) }}
-                  // Read-only, not disabled, while a move is checked: a
-                  // disabled field would drop the keyboard focus.
-                  readOnly={status !== 'solving'}
-                  aria-busy={status === 'checking' ? true : undefined}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="e.g. Nf3 or g1f3"
-                  aria-invalid={typedError ? true : undefined}
-                  aria-describedby={typedError ? 'practice-move-error' : undefined}
-                  className={`flex-1 min-w-0 px-3 py-1.5 text-sm rounded-md border font-mono ${FOCUS}`}
-                  style={{ background: 'var(--bg-primary)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                />
-                <button type="submit" disabled={status !== 'solving'} className={BUTTON} style={BUTTON_STYLE}>
-                  Play
-                </button>
-              </div>
-              {typedError && (
-                <p id="practice-move-error" className="text-xs mt-1" style={{ color: 'var(--text-danger)' }}>
-                  {typedError}
+            <div className="flex items-center gap-2 flex-wrap">
+              {previousButton(false)}
+              <button ref={nextRef} type="button" onClick={onNext} aria-keyshortcuts="N"
+                title={`${nextLabel} (shortcut: N)`} className={PRIMARY} style={PRIMARY_STYLE}>
+                {nextLabel}
+              </button>
+              {currentButton}
+            </div>
+          </>
+        )}
+
+        {!done && !readOnly && (
+          <>
+            <div>
+              {item.last_move && (
+                <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+                  Your opponent played{' '}
+                  <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    {moveText(item.ply - 1, item.last_move.san)}
+                  </span>.
                 </p>
               )}
-            </form>
-            <div className="flex gap-2 flex-wrap">
+              <p className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Find the best move.
+              </p>
+            </div>
+
+            {/* The tries and what the last one got, in a space of fixed
+                height so the buttons stay put. Not a live region: results
+                are spoken through the page's one live region (announce). */}
+            <div>
+              <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                <span aria-hidden className="flex gap-1">
+                  {Array.from({ length: MAX_TRIES }, (_, i) => (
+                    <span key={i} className="inline-block w-2.5 h-2.5 rounded-full" style={tryDotStyle(i, tries)} />
+                  ))}
+                </span>
+                <span>Try {currentTry} of {MAX_TRIES}{currentTry === MAX_TRIES ? ' (last)' : ''}</span>
+              </div>
+              <div className="mt-1.5 min-h-[2.5rem]">
+                {status === 'checking' ? (
+                  <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Checking your move…</p>
+                ) : feedback ? (
+                  <p className="text-sm font-semibold" style={{ color: TONE_COLOR[feedback.tone] }}>
+                    {feedback.text}
+                  </p>
+                ) : tries === 0 ? (
+                  <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    Drag a piece, or click it and then its target square.
+                  </p>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
               <button
+                ref={hintRef}
+                type="button"
+                onClick={showHint}
+                disabled={!playable || skipBusy}
+                // Not disabled once shown, so the keyboard focus stays on it.
+                aria-disabled={hintUsed ? true : undefined}
+                aria-keyshortcuts="H"
+                className={`${BUTTON} aria-disabled:cursor-default aria-disabled:hover:border-[var(--border)]`}
+                style={hintUsed ? { ...BUTTON_STYLE, color: 'var(--text-muted)' } : BUTTON_STYLE}
+                title={hintUsed
+                  ? 'The hint is on the board: the piece to move is highlighted'
+                  : 'Highlights the piece that has to move; the attempt is saved as one with a hint (shortcut: H)'}
+              >
+                {hintUsed ? 'Hint shown' : 'Hint'}
+              </button>
+              <button
+                ref={solutionRef}
                 type="button"
                 onClick={() => end('revealed', tries, hintUsed, null)}
-                disabled={status !== 'solving' || skipBusy}
+                disabled={!playable || skipBusy}
+                aria-keyshortcuts="S"
                 className={BUTTON}
                 style={BUTTON_STYLE}
-                title="Gives up on this position: it counts as not solved"
+                title="Gives up on this position: it counts as not solved (shortcut: S)"
               >
                 Show solution
               </button>
+              <span className="ml-auto" />
+              {previousButton(true)}
               <button
+                ref={skipRef}
                 type="button"
                 onClick={() => onSkip(tries, hintUsed)}
-                disabled={status !== 'solving' || skipBusy}
-                className={BUTTON}
-                style={BUTTON_STYLE}
-                title={skipTitle}
+                disabled={!playable || skipBusy}
+                aria-keyshortcuts="N"
+                className={`px-2 py-1.5 rounded text-sm underline-offset-2 hover:underline disabled:opacity-50 disabled:hover:no-underline ${FOCUS}`}
+                style={{ color: 'var(--text-secondary)' }}
+                title={`${skipTitle} (shortcut: N)`}
               >
                 {skipBusy ? 'Skipping…' : skipLabel}
               </button>
             </div>
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              Drag a piece, or click it and then its target square. Three tries;
-              after the second you get a hint.
-            </p>
+
+            {checkError != null && (
+              <div className="-mx-3">
+                <QueryError compact message="Couldn't check that move. Try it again." error={checkError} />
+              </div>
+            )}
+            {engineLineEl}
           </>
         )}
 
         {done && (
-          <AfterPuzzle
-            item={item}
-            line={line}
-            lineIndex={lineIndex}
-            onJump={setLineIndex}
-            check={status === 'solved' ? lastCheck : null}
-            from={from}
-          />
-        )}
-
-        {done && record?.error != null && (
-          <div className="-mx-3">
-            <QueryError
-              compact
-              message="Couldn't save this attempt."
-              error={record.error}
-              onRetry={() => sendRecord(record.attempt)}
+          <>
+            {engineLineEl}
+            {feedback && (
+              <p className="text-sm font-semibold" style={{ color: TONE_COLOR[feedback.tone] }}>
+                {feedback.text}
+              </p>
+            )}
+            <AfterPuzzle
+              item={item}
+              line={line}
+              lineIndex={lineIndex}
+              onJump={setLineIndex}
+              check={status === 'solved' ? lastCheck : null}
+              from={from}
             />
-          </div>
-        )}
-
-        {done && (
-          <button type="button" onClick={onNext} autoFocus className={PRIMARY} style={PRIMARY_STYLE}>
-            {nextLabel}
-          </button>
+            {!readOnly && record?.error != null && (
+              <div className="-mx-3">
+                <QueryError
+                  compact
+                  message="Couldn't save this attempt."
+                  error={record.error}
+                  onRetry={() => sendRecord(record.attempt)}
+                />
+              </div>
+            )}
+            <div className="flex items-center gap-2 flex-wrap">
+              {previousButton(false)}
+              <button
+                ref={nextRef}
+                type="button"
+                onClick={onNext}
+                // Only when the puzzle has just ended here, not when it
+                // comes back finished (that keeps the focus as it was).
+                autoFocus={!startedDone}
+                aria-keyshortcuts="N"
+                title={`${nextLabel} (shortcut: N)`}
+                className={PRIMARY}
+                style={PRIMARY_STYLE}
+              >
+                {nextLabel}
+              </button>
+              {currentButton}
+            </div>
+          </>
         )}
       </div>
     </div>
@@ -1345,7 +1895,8 @@ function RingSwatch({ color }: { color: string }) {
 }
 
 // What the puzzle was about, shown only once it is over: the engine's line,
-// what you played in the game, the motifs and where it happened.
+// what you played in the game and the motifs. (The game it is from is in
+// the line under "White to move", from the start.)
 function AfterPuzzle({
   item,
   line,
@@ -1441,14 +1992,6 @@ function AfterPuzzle({
           ))}
         </div>
       )}
-
-      <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-        {item.opening_name ?? 'Unknown opening'}{item.eco ? ` (${item.eco})` : ''}
-        {' · '}vs {item.opponent}{item.opponent_rating != null ? ` (${item.opponent_rating})` : ''}
-        {' · '}{formatDate(item.played_at)}
-        {' · '}{item.time_class}
-        {item.phase ? ` · ${PHASE_LABEL[item.phase] ?? item.phase}` : ''}
-      </p>
 
       <Link
         to={gameHref(item.game_id, beforeMove(item.ply))}

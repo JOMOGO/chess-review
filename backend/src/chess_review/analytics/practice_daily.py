@@ -47,7 +47,17 @@ tried most positions does, whatever the result.
 
 **Streak** (``day_streak``): the number of consecutive local days, ending
 today or yesterday, on which the set counted, and the longest such run.
-Today not done yet does not break it; one missed day does.
+Today not done yet does not break it; one missed day does. A day on which
+no set could be composed (nothing due and no new positions) neither counts
+nor breaks it: it is skipped. The app knows such a day only when it looked
+that day (``note_no_set``, from the daily endpoints; the last look of the
+day stands, and a set started that day overrides it); a day on which the
+app never looked counts as missed, like any day without a set.
+
+**The last seven days** (``week_marks``), for the streak block: per local
+day ``done`` (the set counted), ``missed``, ``no_set``, ``open`` (today, not
+counted yet) or ``before`` (before the first day with a set or a no-set
+mark, so a new user doesn't see a row of misses).
 """
 
 from __future__ import annotations
@@ -73,7 +83,7 @@ from chess_review.analytics.practice import (
     practice_progress,
     scheduled_candidates,
 )
-from chess_review.models import PracticeAttempt, PracticeDailyItem
+from chess_review.models import PracticeAttempt, PracticeDailyItem, PracticeDailyNoSet
 
 DAILY_SIZE = 10
 MAX_PER_GAME = 2
@@ -94,33 +104,81 @@ def local_day(now: datetime | None = None, tz: tzinfo | None = None) -> date:
 
 
 @dataclass(frozen=True)
+class BrokenRun:
+    """A run of counted days that a missed day ended."""
+
+    last_day: date      # its last counted day
+    missed_day: date    # the day that broke it
+    length: int
+
+
+@dataclass(frozen=True)
 class Streak:
     current: int
     longest: int
     today_done: bool
+    # The most recent run that a missed day ended (None: none yet).
+    last_broken: BrokenRun | None = None
 
 
-def day_streak(completed: Iterable[date], today: date) -> Streak:
+def day_streak(
+    completed: Iterable[date], today: date, no_set: Iterable[date] = (),
+) -> Streak:
     """Days in a row on which the daily set counted (see the module
-    docstring). Calendar-day arithmetic only, so a 23- or 25-hour day at a
+    docstring); ``no_set`` are days without a set to do, which bridge a run.
+    Calendar-day arithmetic only, so a 23- or 25-hour day at a
     daylight-saving change is one day like any other. Days after ``today``
     (a clock set back) are ignored."""
-    days = sorted({d for d in completed if d <= today})
     one = timedelta(days=1)
+    done = {d for d in completed if d <= today}
+    skip = {d for d in no_set if d <= today} - done
     longest = run = 0
-    prev: date | None = None
-    for d in days:
-        run = run + 1 if prev is not None and d - prev == one else 1
-        longest = max(longest, run)
-        prev = d
-    done = set(days)
-    today_done = today in done
-    anchor = today if today_done else today - one
-    current = 0
-    while anchor in done:
-        current += 1
-        anchor -= one
-    return Streak(current=current, longest=longest, today_done=today_done)
+    last_day: date | None = None
+    broken: BrokenRun | None = None
+    if done:
+        d = min(done)
+        while d <= today:
+            if d in done:
+                run += 1
+                last_day = d
+                longest = max(longest, run)
+            elif d in skip or d == today:
+                pass    # no set that day, or today still open: the run stands
+            else:
+                if run and last_day is not None:
+                    broken = BrokenRun(last_day=last_day, missed_day=d, length=run)
+                run = 0
+            d += one
+    return Streak(current=run, longest=longest, today_done=today in done, last_broken=broken)
+
+
+def week_marks(
+    completed: Iterable[date],
+    no_set: Iterable[date],
+    today: date,
+    first_day: date | None,
+    days: int = 7,
+) -> list[tuple[date, str]]:
+    """The last ``days`` local days, oldest first, each with its state (see
+    the module docstring). ``first_day``: the first day with a set or a
+    no-set mark (None: none yet)."""
+    done = set(completed)
+    skip = set(no_set) - done
+    out: list[tuple[date, str]] = []
+    for back in range(days - 1, -1, -1):
+        d = today - timedelta(days=back)
+        if d in done:
+            state = "done"
+        elif d in skip:
+            state = "no_set"
+        elif d == today:
+            state = "open"
+        elif first_day is None or d < first_day:
+            state = "before"
+        else:
+            state = "missed"
+        out.append((d, state))
+    return out
 
 
 def min_tried(size: int) -> int:
@@ -330,7 +388,10 @@ async def _set_rows(
     )).scalars().all())
 
 
-async def player_streak(session: AsyncSession, player_id: uuid.UUID, today: date) -> Streak:
+async def player_streak(
+    session: AsyncSession, player_id: uuid.UUID, today: date,
+) -> tuple[Streak, list[tuple[date, str]]]:
+    """The streak as of ``today`` and the marks of the last seven days."""
     rows = (await session.execute(
         select(PracticeDailyItem.day, PracticeDailyItem.outcome, PracticeDailyItem.tries)
         .where(PracticeDailyItem.player_id == player_id)
@@ -339,7 +400,44 @@ async def player_streak(session: AsyncSession, player_id: uuid.UUID, today: date
     for day, outcome, tries in rows:
         by_day.setdefault(day, []).append((outcome, tries))
     completed = [date.fromisoformat(d) for d, r in by_day.items() if set_completed(r)]
-    return day_streak(completed, today)
+    marked = (await session.execute(
+        select(PracticeDailyNoSet.day).where(PracticeDailyNoSet.player_id == player_id)
+    )).scalars().all()
+    # A set started that day decides the day, whatever was noted before.
+    no_set = [date.fromisoformat(d) for d in marked if d not in by_day]
+    seen = [date.fromisoformat(d) for d in by_day] + no_set
+    first_day = min(seen) if seen else None
+    return (
+        day_streak(completed, today, no_set),
+        week_marks(completed, no_set, today, first_day),
+    )
+
+
+async def note_no_set(
+    session: AsyncSession, player_id: uuid.UUID, day: date, empty: bool,
+    *, now: datetime | None = None,
+) -> bool:
+    """Note whether no set can be composed on ``day`` (``empty``), as of this
+    look: marks the day, or removes the mark when positions came up later
+    that day. Returns whether anything changed. Called by the daily
+    endpoints for today while no set has been started."""
+    key = day.isoformat()
+    row = await session.get(PracticeDailyNoSet, (player_id, key))
+    if empty and row is None:
+        session.add(PracticeDailyNoSet(
+            player_id=player_id, day=key, created_at=now or datetime.now(timezone.utc),
+        ))
+    elif not empty and row is not None:
+        await session.delete(row)
+    else:
+        return False
+    try:
+        await session.commit()
+    except IntegrityError:
+        # Noted at the same moment by another request (the dashboard card
+        # and the page look together): theirs stands.
+        await session.rollback()
+    return True
 
 
 def _row_view(row: PracticeDailyItem) -> dict[str, Any]:
@@ -368,7 +466,8 @@ async def daily_view(
     or stores anything."""
     now = now or datetime.now(timezone.utc)
     rows = await _set_rows(session, player_id, day)
-    streak = await player_streak(session, player_id, today)
+    streak, week = await player_streak(session, player_id, today)
+    broken = streak.last_broken
     out: dict[str, Any] = {
         "day": day.isoformat(),
         "size": DAILY_SIZE,
@@ -380,6 +479,12 @@ async def daily_view(
         "focus": None,
         "streak": {
             "current": streak.current, "longest": streak.longest, "today_done": streak.today_done,
+            "week": [{"day": d.isoformat(), "state": state} for d, state in week],
+            "last_broken": None if broken is None else {
+                "last_day": broken.last_day.isoformat(),
+                "missed_day": broken.missed_day.isoformat(),
+                "length": broken.length,
+            },
         },
     }
     if rows:

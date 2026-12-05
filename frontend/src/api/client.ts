@@ -841,6 +841,22 @@ export interface PracticeDailyFocus {
   positions?: number;
 }
 
+/** A local day in the streak's last seven: the set counted (done), it
+ * didn't (missed), there was no set to do (no_set), today not counted yet
+ * (open), or before the first set (before). */
+export type PracticeDayState = 'done' | 'missed' | 'no_set' | 'open' | 'before';
+
+export interface PracticeStreak {
+  /** Days in a row the set counted, up to today or yesterday. */
+  current: number;
+  longest: number;
+  today_done: boolean;
+  /** The last seven local days, oldest first (today last). */
+  week: { day: string; state: PracticeDayState }[];
+  /** The most recent run a missed day ended. */
+  last_broken: { last_day: string; missed_day: string; length: number } | null;
+}
+
 export interface PracticeDaily {
   /** The local day (YYYY-MM-DD) of the PC. */
   day: string;
@@ -862,7 +878,7 @@ export interface PracticeDaily {
   min_tried: number;
   /** The day counts for the streak. */
   completed: boolean;
-  streak: { current: number; longest: number; today_done: boolean };
+  streak: PracticeStreak;
   engine_check: boolean;
   engine_note: string | null;
 }

@@ -363,6 +363,26 @@ class PracticeDailyItem(Base):
     )
 
 
+class PracticeDailyNoSet(Base):
+    """A local day on which no daily set could be composed (nothing due, no
+    new positions), as the app found when it last looked that day. Such a
+    day neither counts for the streak nor breaks it. Only for a day without
+    a set: once a set exists, its rows decide the day. Written by the daily
+    endpoints (see ``analytics/practice_daily.py``); created by migration 17
+    on existing databases.
+    """
+
+    __tablename__ = "practice_daily_no_set"
+
+    player_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("players.id"), primary_key=True
+    )
+    day: Mapped[str] = mapped_column(Text, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+
 class ImportJob(Base):
     __tablename__ = "import_jobs"
 

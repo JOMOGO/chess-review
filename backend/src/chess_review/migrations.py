@@ -1113,6 +1113,33 @@ async def _step16_add_practice_daily_items_table(conn: AsyncConnection) -> str:
     return "table already present" if existed else "table created"
 
 
+# --- step 17 -------------------------------------------------------------------
+
+# Same definition ``Base.metadata.create_all`` gives ``PracticeDailyNoSet``.
+_STEP17_TABLE = """
+CREATE TABLE IF NOT EXISTS practice_daily_no_set (
+    player_id CHAR(32) NOT NULL,
+    day TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (player_id, day),
+    FOREIGN KEY(player_id) REFERENCES players (id)
+)
+"""
+
+
+async def _step17_add_practice_daily_no_set_table(conn: AsyncConnection) -> str:
+    """Create ``practice_daily_no_set`` (days on which no daily set could be
+    composed; they don't break the streak). Like steps 14 and 16: the
+    lifespan's ``create_all`` normally created it already, and the step is
+    a no-op then."""
+    existed = bool((await conn.execute(text("PRAGMA table_info(practice_daily_no_set)"))).all())
+    await conn.execute(text(_STEP17_TABLE))
+    logger.info(
+        "Migration 17: practice_daily_no_set %s", "already present" if existed else "created",
+    )
+    return "table already present" if existed else "table created"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1130,6 +1157,7 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (14, "add-practice-attempts-table", _step14_add_practice_attempts_table),
     (15, "unique-games-per-player", _step15_unique_games_per_player),
     (16, "add-practice-daily-items-table", _step16_add_practice_daily_items_table),
+    (17, "add-practice-daily-no-set-table", _step17_add_practice_daily_no_set_table),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

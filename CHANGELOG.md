@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-05
+
+### Added
+- Practice: a **Hint** button (the piece to move lights up, as after the second wrong move, and the hint names it with its square), keyboard shortcuts **H** (hint), **S** (show solution), **N** (skip, or Next once a puzzle is over) and **P** (previous position), shown in the button tooltips.
+- Practice: **look back** at earlier positions of the session with "← Previous" (P), then Next or "Back to current". An earlier position is only shown, as it ended (board with the arrows, legend, engine line, what you played; a skipped one without the solution); nothing is saved again, and the position you were on keeps its tries and hint. Today's 10 shows earlier positions from the stored outcome (your exact answer only since the app started); free practice keeps the positions of the visit across batches. The day's summary has "Look back at the positions".
+- Practice: coming back from a game ("Open the game", then Back or the window's back) shows the same puzzle or summary as you left it, until you press Next (the place is in the page address, `?puzzle=`; the puzzle states are kept in memory, not across an app restart).
+- **Streak block** on the Practice page (Today's 10) and the dashboard card: the days in a row large, the best run, the last seven days (done, not done, no set that day, still to do; ticks, dashes and rings with the state in words per day) and one sentence on where today stands (what is still needed, that today counts, that a streak ended yesterday, or that there is no set today and when the next position comes up), with the rules behind an info button. The summary of the day's set shows it with "That makes N days in a row". `GET /api/players/{id}/practice/daily` gives `streak.week` and `streak.last_broken`.
+
+### Changed
+- Practice: the box beside the board while solving is rearranged: the side to move with a white or black dot, a tag (New, Again, Review) with how often you practised it, the game it is from (opponent and rating, tempo, date, opening, phase; no longer repeated after the puzzle), your opponent's last move and "Find the best move.", the tries as three dots with "Try 2 of 3", the feedback in a space of fixed height, and the buttons Hint, Show solution and a quieter Skip.
+- A day on which no daily set could be composed (nothing due and no new positions) no longer breaks the streak: it is skipped. The app notes such a day when it looks at today's set (migration 17, table `practice_daily_no_set`); a day on which the app was not opened still counts as missed.
+
+### Removed
+- Practice: the field for typing a move (SAN or UCI); play by dragging or clicking a piece.
+- A hint asked before the first move no longer counts as "right at once"; above the board a motif is no longer named as the day's focus while you are solving (it gave the puzzle away).
+
 ## [2.2.2] - 2026-12-05
 
 ### Added

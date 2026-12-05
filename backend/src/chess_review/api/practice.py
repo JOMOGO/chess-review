@@ -141,11 +141,16 @@ async def get_practice_daily(
 ) -> dict[str, Any]:
     """Today's set (local day of the PC) with its outcomes and the streak;
     when it has not been started, how many positions it would hold. Never
-    composes a set (see ``analytics/practice_daily.py``)."""
+    composes a set (see ``analytics/practice_daily.py``). Notes whether
+    today has no set to do, so such a day doesn't break the streak."""
     today = practice_daily.local_day()
-    return _with_engine(
-        await practice_daily.daily_view(session, player_id, today, today=today), request,
-    )
+    view = await practice_daily.daily_view(session, player_id, today, today=today)
+    if not view["started"] and await practice_daily.note_no_set(
+        session, player_id, today, view["available"] == 0,
+    ):
+        # The mark changes today's place in the streak and the week.
+        view = await practice_daily.daily_view(session, player_id, today, today=today)
+    return _with_engine(view, request)
 
 
 @router.post("/players/{player_id}/practice/daily", dependencies=[Depends(require_player)])
@@ -155,9 +160,11 @@ async def start_practice_daily(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Compose and store today's set if it does not exist yet, then answer
-    as the GET does. Calling it again returns the same set."""
+    as the GET does. Calling it again returns the same set. When nothing
+    can be composed, today is noted as a day without a set."""
     today = practice_daily.local_day()
-    await practice_daily.start_daily(session, player_id, today)
+    started = await practice_daily.start_daily(session, player_id, today)
+    await practice_daily.note_no_set(session, player_id, today, not started)
     return _with_engine(
         await practice_daily.daily_view(session, player_id, today, today=today), request,
     )

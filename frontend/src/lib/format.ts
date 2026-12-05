@@ -164,9 +164,3 @@ export function formatDueIn(iso: string, now: number): string {
   return `${rel} (${abs})`
 }
 
-/** The practice streak in words: "3 days in a row (best 7)". */
-export function streakText(streak: { current: number; longest: number }): string {
-  if (streak.longest === 0) return 'No streak yet'
-  const days = `${streak.current} day${streak.current === 1 ? '' : 's'} in a row`
-  return streak.longest > streak.current ? `${days} (best ${streak.longest})` : days
-}

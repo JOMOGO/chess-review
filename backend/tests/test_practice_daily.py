@@ -36,6 +36,7 @@ from chess_review.models import (
     PositionEval,
     PracticeAttempt,
     PracticeDailyItem,
+    PracticeDailyNoSet,
 )
 
 from conftest import make_game, make_player
@@ -140,6 +141,67 @@ def test_streak_across_daylight_saving_changes() -> None:
     days = [local_day(_utc(2026, 10, 24, 21, 50), AMS), local_day(_utc(2026, 10, 25, 23, 10), AMS)]
     assert days == [_d(24, 10), _d(26, 10)]
     assert day_streak(days, _d(26, 10)).current == 1
+
+
+def test_a_day_without_a_set_neither_counts_nor_breaks_the_streak() -> None:
+    # Done the 1st and 2nd, no set on the 3rd, done the 4th: three in a row.
+    s = day_streak([_d(1), _d(2), _d(4)], _d(4), no_set=[_d(3)])
+    assert (s.current, s.longest, s.last_broken) == (3, 3, None)
+    # Today without a set: yesterday's run stands, today isn't done.
+    s = day_streak([_d(1), _d(2)], _d(3), no_set=[_d(3)])
+    assert (s.current, s.today_done) == (2, False)
+    # Two no-set days in a row bridge as well; tomorrow still open.
+    assert day_streak([_d(1), _d(4)], _d(5), no_set=[_d(2), _d(3)]).current == 2
+    # A no-set day next to a missed day: the missed day still breaks it.
+    s = day_streak([_d(1), _d(4)], _d(4), no_set=[_d(2)])
+    assert (s.current, s.longest) == (1, 1)
+    assert s.last_broken == practice_daily.BrokenRun(last_day=_d(1), missed_day=_d(3), length=1)
+    # A day that counted wins over a no-set mark.
+    assert day_streak([_d(1), _d(2)], _d(2), no_set=[_d(2)]).current == 2
+    # No-set days alone are no streak.
+    assert day_streak([], _d(4), no_set=[_d(2), _d(3)]) == practice_daily.Streak(0, 0, False)
+
+
+def test_the_run_a_missed_day_ended() -> None:
+    # 1-5 done, the 6th missed (the streak ended yesterday), today the 7th open.
+    days = [_d(d) for d in range(1, 6)]
+    s = day_streak(days, _d(7))
+    assert (s.current, s.longest) == (0, 5)
+    assert s.last_broken == practice_daily.BrokenRun(last_day=_d(5), missed_day=_d(6), length=5)
+    # Today not done yet is no break.
+    assert day_streak(days, _d(6)).last_broken is None
+    # A later run: the most recent broken one is reported.
+    s = day_streak(days + [_d(8), _d(9)], _d(11))
+    assert s.last_broken == practice_daily.BrokenRun(last_day=_d(9), missed_day=_d(10), length=2)
+    assert (s.current, s.longest) == (0, 5)
+
+
+def test_week_marks() -> None:
+    week = practice_daily.week_marks
+    # Gaps, a day without a set, today open; days before the first set are
+    # "before", not missed.
+    marks = week([_d(4), _d(5), _d(8)], [_d(6)], _d(9), first_day=_d(4))
+    assert marks == [
+        (_d(3), "before"), (_d(4), "done"), (_d(5), "done"), (_d(6), "no_set"),
+        (_d(7), "missed"), (_d(8), "done"), (_d(9), "open"),
+    ]
+    # Today done; today without a set.
+    assert week([_d(9)], [], _d(9), first_day=_d(9))[-1] == (_d(9), "done")
+    assert week([], [_d(9)], _d(9), first_day=_d(9))[-1] == (_d(9), "no_set")
+    # An empty history: nothing missed, today open.
+    assert week([], [], _d(9), first_day=None) == [
+        *((_d(d), "before") for d in range(3, 9)), (_d(9), "open"),
+    ]
+    # Midnight: just before and after it the week ends on another day.
+    before = local_day(_utc(2026, 3, 1, 22, 59), AMS)
+    after = local_day(_utc(2026, 3, 1, 23, 1), AMS)
+    assert week([before], [], before, first_day=before)[-1] == (_d(1), "done")
+    assert week([before], [], after, first_day=before)[-2:] == [(_d(1), "done"), (_d(2), "open")]
+    # Across the spring daylight-saving change (the 29th has 23 hours):
+    # seven calendar days, none doubled or missing.
+    marks = week([_d(28), _d(29), _d(30)], [], _d(31), first_day=_d(28))
+    assert [d for d, _ in marks] == [_d(d) for d in range(25, 32)]
+    assert [s for _, s in marks] == ["before"] * 3 + ["done"] * 3 + ["open"]
 
 
 def test_when_a_day_counts() -> None:
@@ -511,13 +573,18 @@ async def test_outcomes_and_the_attempts_they_store(player: Player) -> None:
     assert [i["outcome"] for i in view["items"]] == ["correct", "solved", "skipped", None]
     assert (view["done"], view["tried"], view["first_try"], view["completed"]) == (3, 2, 1, False)
     assert [tuple(a) for a in attempts] == [(True, True, 1, False), (False, True, 2, True)]
-    assert view["streak"] == {"current": 0, "longest": 0, "today_done": False}
+    streak = {k: view["streak"][k] for k in ("current", "longest", "today_done", "last_broken")}
+    assert streak == {"current": 0, "longest": 0, "today_done": False, "last_broken": None}
+    # Started today, not counted yet: open (the days before it: before the first set).
+    assert [m["state"] for m in view["streak"]["week"]] == ["before"] * 6 + ["open"]
 
     async with async_session() as s:
         await record_outcome(s, player.id, ids[3], outcome="revealed", tries=1, hint_used=True, now=NOW)
         view = await daily_view(s, player.id, TODAY, today=TODAY, now=NOW)
     assert view["completed"] is True
-    assert view["streak"] == {"current": 1, "longest": 1, "today_done": True}
+    streak = {k: view["streak"][k] for k in ("current", "longest", "today_done")}
+    assert streak == {"current": 1, "longest": 1, "today_done": True}
+    assert view["streak"]["week"][-1] == {"day": "2026-03-01", "state": "done"}
 
 
 async def test_a_game_reset_for_reanalysis_does_not_break_the_set(player: Player) -> None:
@@ -613,13 +680,65 @@ async def test_two_starts_at_once_make_one_set(
     assert all(json.loads(r.item)["fen"] for r in rows)
 
 
+# --- days without a set ----------------------------------------------------------
+
+async def test_a_day_without_a_set_is_noted_and_does_not_break_the_streak(
+    player: Player, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    day = {"today": TODAY}
+    monkeypatch.setattr(practice_daily, "local_day", lambda *a, **k: day["today"])
+    app = _app(None)
+    base = f"/api/players/{player.id}/practice/daily"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        # No positions at all: today is noted as a day without a set.
+        body = (await c.get(base)).json()
+        assert (body["started"], body["available"]) == (False, 0)
+        assert body["streak"]["week"][-1] == {"day": "2026-03-01", "state": "no_set"}
+        assert (await c.post(base)).json()["started"] is False
+        async with async_session() as s:
+            assert [r.day for r in (await s.execute(select(PracticeDailyNoSet))).scalars()] == ["2026-03-01"]
+
+        # The next day positions came up: the set is done, the 1st stays a
+        # day without a set (no break) and the 2nd counts.
+        day["today"] = TODAY + timedelta(days=1)
+        async with async_session() as s:
+            await _errors_game(s, player, 1, [3])
+            await s.commit()
+        started = (await c.post(base)).json()
+        for item in started["items"]:
+            body = (await c.put(f"{base}/items/{item['id']}", json={"outcome": "solved", "tries": 2})).json()
+        assert body["completed"] is True and body["streak"]["current"] == 1
+        assert [m["state"] for m in body["streak"]["week"][-2:]] == ["no_set", "done"]
+
+    # Later the same day positions come up after an empty look: the mark goes.
+    async with async_session() as s:
+        third = TODAY + timedelta(days=2)
+        assert await practice_daily.note_no_set(s, player.id, third, True) is True
+        assert await practice_daily.note_no_set(s, player.id, third, True) is False
+        assert await practice_daily.note_no_set(s, player.id, third, False) is True
+        days = [r.day for r in (await s.execute(select(PracticeDailyNoSet))).scalars()]
+    assert days == ["2026-03-01"]
+
+
+async def test_a_started_set_overrides_a_no_set_mark(player: Player) -> None:
+    async with async_session() as s:
+        await _errors_game(s, player, 2, [3])
+        await s.commit()
+        # Noted empty in the morning; later a set was started and left undone.
+        await practice_daily.note_no_set(s, player.id, TODAY, True)
+        assert await start_daily(s, player.id, TODAY, now=NOW)
+        tomorrow = TODAY + timedelta(days=1)
+        view = await daily_view(s, player.id, tomorrow, today=tomorrow, now=NOW)
+    assert [m["state"] for m in view["streak"]["week"][-2:]] == ["missed", "open"]
+
+
 # --- migration 16 ------------------------------------------------------------------
 
 async def test_step16_creates_the_daily_table_on_an_older_database(app_db: None) -> None:
     async with app_engine.begin() as conn:
         await conn.execute(text("DROP TABLE practice_daily_items"))
         await conn.execute(text("PRAGMA user_version = 15"))
-    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION == 16
+    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION
     async with app_engine.connect() as conn:
         cols = {r[1] for r in (await conn.execute(text("PRAGMA table_info(practice_daily_items)"))).all()}
         indexes = set((await conn.execute(text(
@@ -650,5 +769,34 @@ async def test_step16_is_a_noop_on_a_fresh_database(tmp_path: Path) -> None:
                 assert await migrations._step16_add_practice_daily_items_table(conn) == "table created"
         finally:
             await empty.dispose()
+    finally:
+        await eng.dispose()
+
+
+# --- migration 17 ------------------------------------------------------------------
+
+async def test_step17_creates_the_no_set_table_on_an_older_database(app_db: None) -> None:
+    async with app_engine.begin() as conn:
+        await conn.execute(text("DROP TABLE practice_daily_no_set"))
+        await conn.execute(text("PRAGMA user_version = 16"))
+    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION == 17
+    async with app_engine.connect() as conn:
+        cols = {r[1] for r in (await conn.execute(text("PRAGMA table_info(practice_daily_no_set)"))).all()}
+    assert cols == {"player_id", "day", "created_at"}
+    # The ORM writes to the table the step made.
+    async with async_session() as s:
+        p = await make_player(s)
+        await s.commit()
+        assert await practice_daily.note_no_set(s, p.id, TODAY, True)
+        assert [r.day for r in (await s.execute(select(PracticeDailyNoSet))).scalars()] == ["2026-03-01"]
+
+
+async def test_step17_is_a_noop_on_a_fresh_database(tmp_path: Path) -> None:
+    eng = create_async_engine("sqlite+aiosqlite:///" + (tmp_path / "fresh.db").as_posix())
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with eng.begin() as conn:
+            assert await migrations._step17_add_practice_daily_no_set_table(conn) == "table already present"
     finally:
         await eng.dispose()

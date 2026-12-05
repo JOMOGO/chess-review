@@ -15,9 +15,9 @@ import { useTimeClass } from '../lib/useTimeClass'
 import GameRow from '../components/GameRow'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
+import StreakBlock from '../components/StreakBlock'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { providerName, toProvider } from '../lib/provider'
-import { formatDueIn, streakText } from '../lib/format'
 
 export default function PlayerDashboard() {
   const { id } = useParams<{ id: string }>()
@@ -492,26 +492,23 @@ function PracticeCard({ playerId }: { playerId: string }) {
 
   let status: ReactNode = null
   let action: ReactNode = null
+  // The streak block says where today stands (positions to go, nothing due
+  // and when the next comes up); the status line only adds what it doesn't.
   if (d) {
-    const streak = d.streak.longest > 0
-      ? <>Streak: <b style={{ color: 'var(--text-primary)' }}>{streakText(d.streak)}</b>{d.streak.current > 0 && !d.streak.today_done ? " · do today's set to keep it" : ''}</>
-      : "No streak yet: finish today's set to start one."
     if (d.started && allDone) {
-      status = <>Today&apos;s set is done: {d.first_try} of {n} right at once. {streak}</>
+      status = <>Today&apos;s set is done: {d.first_try} of {n} right at once.</>
       action = <Link to={todayHref} className={CARD_BUTTON} style={CARD_BUTTON_STYLE}>See today&apos;s result</Link>
     } else if (d.started) {
-      status = <>{d.done} of {n} done today. {streak}</>
+      status = <>{d.done} of {n} done today.</>
       action = <Link to={todayHref} className={CARD_PRIMARY} style={CARD_PRIMARY_STYLE}>Continue today&apos;s {n === 10 ? '10' : n}</Link>
     } else if (n > 0) {
-      status = <>{n === 10 ? 'Ten positions' : `${n} position${n === 1 ? '' : 's'}`} ready for today. {streak}</>
+      status = <>{n === 10 ? 'Ten positions' : `${n} position${n === 1 ? '' : 's'}`} ready for today.</>
       action = (
         <button type="button" onClick={() => start.mutate()} disabled={start.isPending}
           className={CARD_PRIMARY} style={CARD_PRIMARY_STYLE}>
           {start.isPending ? 'Picking positions…' : `Start today's ${n === 10 ? '10' : n}`}
         </button>
       )
-    } else if ((d.total ?? 0) > 0) {
-      status = <>Nothing due today{d.next_due_at ? `; the next position comes up ${formatDueIn(d.next_due_at, daily.dataUpdatedAt)}` : ''}. {streak}</>
     }
   }
 
@@ -539,6 +536,12 @@ function PracticeCard({ playerId }: { playerId: string }) {
           </Link>
         </div>
       </div>
+      {/* Not before there is anything to practise. */}
+      {d && (d.started || (d.total ?? 0) > 0) && (
+        <div className="mt-3 pt-3 border-t" style={{ borderColor: 'var(--border)' }}>
+          <StreakBlock daily={d} fetchedAt={daily.dataUpdatedAt} variant="compact" />
+        </div>
+      )}
       {daily.isError && (
         <div className="-mx-3 -mb-3 mt-2">
           <QueryError compact message="Couldn't load today's practice set." error={daily.error} onRetry={() => daily.refetch()} />

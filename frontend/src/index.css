@@ -71,6 +71,10 @@
   --board-arrow-alt2: #818cf8;
   --board-arrow-played: #ef4444;
   --board-answer-ring: #38bdf8;
+  /* The side to move on the Practice page: a white or black dot, the same
+     in both themes, ringed with --text-muted so it shows on either card. */
+  --side-white: #ffffff;
+  --side-black: #000000;
 
   /* Tactical motifs (Tactical Patterns). */
   --motif-back_rank_mate: #f87171;
