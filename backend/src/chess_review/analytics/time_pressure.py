@@ -7,6 +7,7 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review.analytics.common import capped_cpl_sql
+from chess_review.analytics.stats import ClusteredMean
 from chess_review.models import Game, GameMove
 
 BUCKETS = [
@@ -25,7 +26,13 @@ async def get_time_pressure(
     since: datetime | None = None,
     until: datetime | None = None,
 ) -> list[dict]:
-    """Compute CPL per time-remaining bucket for user moves."""
+    """Compute CPL per time-remaining bucket for user moves.
+
+    Besides the mean, each bucket carries ``games`` (how many games its moves
+    come from) and ``cpl_sd`` / ``cpl_se``: the per-move standard deviation
+    and the standard error of the mean with games as clusters (moves of one
+    game are not independent; see ``analytics/stats.py``).
+    """
     results = []
 
     clamped_cpl = capped_cpl_sql()
@@ -48,10 +55,14 @@ async def get_time_pressure(
         if until is not None:
             filters.append(Game.played_at < until)
 
+        # Per-game aggregates; the bucket's mean and its game-clustered
+        # standard error are put together in Python.
         stmt = (
             select(
+                GameMove.game_id,
                 func.count().label("n"),
-                func.avg(clamped_cpl).label("avg_cpl"),
+                func.sum(clamped_cpl).label("cpl_sum"),
+                func.sum(clamped_cpl * clamped_cpl).label("cpl_sq"),
                 func.sum(
                     case(
                         # Misses count as blunders for time-pressure stats.
@@ -62,18 +73,26 @@ async def get_time_pressure(
             )
             .join(Game, GameMove.game_id == Game.id)
             .where(and_(*filters))
+            .group_by(GameMove.game_id)
         )
 
-        row = (await session.execute(stmt)).one()
-        n = row.n or 0
+        acc = ClusteredMean()
+        blunders = 0
+        for row in (await session.execute(stmt)).all():
+            acc.add(int(row.n), float(row.cpl_sum or 0), float(row.cpl_sq or 0))
+            blunders += int(row.blunders or 0)
+        n = acc.n
         if n == 0:
             continue
 
         results.append({
             "bucket": label,
             "sample_size": n,
-            "avg_cpl": round(float(row.avg_cpl or 0), 1),
-            "blunder_rate": round((row.blunders or 0) / n, 4),
+            "games": acc.games,
+            "avg_cpl": round(acc.mean, 1),
+            "cpl_sd": round(acc.sd, 1),
+            "cpl_se": round(acc.se, 2),
+            "blunder_rate": round(blunders / n, 4),
         })
 
     return results

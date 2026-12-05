@@ -213,17 +213,20 @@ async def test_time_of_day_buckets_are_three_hours_wide(mem_session: AsyncSessio
     day = datetime(2026, 3, 1, tzinfo=timezone.utc)
     for i in range(10):
         d = day + timedelta(days=i)
+        # CPL varies a little from game to game, as it does in real games.
+        jitter = (i % 3 - 1) * 10
         # 03:xx and 05:xx belong to the same 03:00-06:00 bucket.
-        await _add_scored_game(mem_session, player.id, pos.id, d.replace(hour=3, minute=10), 100)
-        await _add_scored_game(mem_session, player.id, pos.id, d.replace(hour=5, minute=50), 100)
+        await _add_scored_game(mem_session, player.id, pos.id, d.replace(hour=3, minute=10), 100 + jitter)
+        await _add_scored_game(mem_session, player.id, pos.id, d.replace(hour=5, minute=50), 100 - jitter)
         # 13:xx belongs to 12:00-15:00.
-        await _add_scored_game(mem_session, player.id, pos.id, d.replace(hour=13, minute=30), 20)
+        await _add_scored_game(mem_session, player.id, pos.id, d.replace(hour=13, minute=30), 20 + jitter // 2)
     await mem_session.flush()
 
-    out = await rec._detect_time_of_day(mem_session, player.id, since=None)
+    # UTC passed explicitly; the default is this machine's local time zone.
+    out = await rec._detect_time_of_day(mem_session, player.id, since=None, tz=timezone.utc)
     assert len(out) == 1
     ev = out[0]["evidence"]
-    assert ev["worst_bucket_utc_start_hour"] == 3
+    assert ev["worst_bucket_local_start_hour"] == 3
     assert ev["worst_bucket_games"] == 20
-    assert ev["best_bucket_utc_start_hour"] == 12
-    assert ev["best_bucket_label"] == "12:00-15:00 UTC"
+    assert ev["worst_bucket_label"] == "03:00-06:00"
+    assert ev["other_hours_games"] == 10

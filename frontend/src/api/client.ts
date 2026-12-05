@@ -330,7 +330,13 @@ export interface PhaseExample {
 export interface TimePressureBucket {
   bucket: string;
   sample_size: number;
+  /** Games the bucket's moves come from. */
+  games: number;
   avg_cpl: number;
+  /** Per-move standard deviation of CPL. */
+  cpl_sd: number;
+  /** Standard error of avg_cpl, with games as clusters. */
+  cpl_se: number;
   blunder_rate: number;
 }
 
@@ -443,12 +449,16 @@ export interface Recommendation {
   evidence: Record<string, unknown>;
   actions: RecommendationAction[];
   trend?: RecommendationTrend;
+  /** A description without a reference to compare with (severity 0, no trend). */
+  descriptive?: boolean;
 }
 
 export interface RecommendationsBaseline {
   games: number;
   accuracy: number;
   avg_cpl: number;
+  /** Per-move standard deviation of CPL. */
+  cpl_sd: number;
   blunder_rate: number;
   user_moves: number;
 }

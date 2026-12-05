@@ -21,7 +21,7 @@ const KIND_LABELS: Record<Recommendation['kind'], string> = {
   missed_wins: 'Conversion',
   endgame_pattern: 'Endgame type',
   anti_repertoire: 'Unprepared',
-  tactic_blindspot: 'Tactic blindspot',
+  tactic_blindspot: 'Missed tactics',
   blunder_pattern: 'Blunder kind',
   time_of_day: 'Time of day',
   tilt: 'Tilt',
@@ -53,16 +53,6 @@ const TREND_COLOR: Record<'improving' | 'worsening' | 'stable', string> = {
   improving: '#10b981',
   worsening: '#ef4444',
   stable: 'var(--text-muted)',
-}
-
-function formatBucketLocal(utcStartHour: number, bucketHours: number): string {
-  // Build a sample Date for today at that UTC hour, then format the local hour.
-  const start = new Date()
-  start.setUTCHours(utcStartHour, 0, 0, 0)
-  const end = new Date(start.getTime() + bucketHours * 3600 * 1000)
-  const localStart = start.getHours().toString().padStart(2, '0')
-  const localEnd = end.getHours().toString().padStart(2, '0')
-  return `${localStart}:00-${localEnd}:00`
 }
 
 export default function Recommendations() {
@@ -186,7 +176,7 @@ export default function Recommendations() {
                       </span>
                     </div>
                     <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
-                      {localiseSummary(r)}
+                      {r.summary}
                     </p>
                   </div>
                   <div className="flex flex-col items-end gap-1 self-center">
@@ -231,32 +221,6 @@ function TrendChip({ trend }: { trend: NonNullable<Recommendation['trend']> }) {
   )
 }
 
-/** Rewrite UTC labels in a time_of_day summary to the user's local TZ. */
-function localiseSummary(r: Recommendation): string {
-  if (r.kind !== 'time_of_day') return r.summary
-  const e = r.evidence as {
-    worst_bucket_utc_start_hour?: number
-    best_bucket_utc_start_hour?: number
-    bucket_hours?: number
-    worst_bucket_cpl?: number
-    best_bucket_cpl?: number
-    ratio?: number
-  }
-  if (
-    e.worst_bucket_utc_start_hour == null
-    || e.best_bucket_utc_start_hour == null
-    || e.bucket_hours == null
-  )
-    return r.summary
-  const worst = formatBucketLocal(e.worst_bucket_utc_start_hour, e.bucket_hours)
-  const best = formatBucketLocal(e.best_bucket_utc_start_hour, e.bucket_hours)
-  return (
-    `CPL at ${worst} local is ${e.worst_bucket_cpl}`
-    + ` vs ${e.best_bucket_cpl} at ${best} local`
-    + ` (${e.ratio}× worse).`
-  )
-}
-
 type CatalogueEntry = {
   kind: Recommendation['kind']
   title: string
@@ -271,11 +235,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'opening_leak',
     title: 'Opening leak',
     what:
-      'An opening (split by color) where you score badly OR play far less accurately than your overall baseline.',
+      'An opening (split by color) where you score clearly worse, or play clearly less accurately, than you do overall.',
     when_triggered:
-      'You have at least 5 games in the opening AND (average CPL in it ≥ 1.4× your baseline CPL OR win rate < 40%).',
+      'At least 5 games in the opening, and either your score in it (a draw counts as half) is at least 10 points below your overall score, or your CPL in it is at least 1.4× your overall CPL (CPL only judged from 10 games) — in both cases demonstrably: even the most favourable plausible value is still worse than your overall level. Because many openings are checked at once, the bar is raised so that at most about 1 in 20 flagged openings is a fluke.',
     evidence:
-      'Opening name, ECO code, color, total games, W/D/L, win rate, opening CPL, your baseline CPL.',
+      'Opening name, ECO code, color, games, W/D/L, your score in it with its plausible range, your overall score, opening CPL and your overall CPL, and which of the two triggered it.',
     actions:
       'Review your games in that opening (link to the Openings page filtered to it); open Lichess Opening Explorer for the line.',
   },
@@ -283,11 +247,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'phase_weakness',
     title: 'Phase weakness',
     what:
-      'A game phase (opening, middlegame, endgame) where your accuracy collapses vs your overall play.',
+      'A game phase (opening, middlegame, endgame) where your accuracy is clearly worse than in your other phases.',
     when_triggered:
-      'Average CPL in that phase ≥ 1.25× your baseline CPL.',
+      'Average CPL in that phase is at least 1.25× your CPL in the other phases, both sides have at least 10 games, and the gap is too large to be chance (with the bar raised for checking three phases).',
     evidence:
-      'Phase, total user moves in it, average CPL, blunder/mistake/inaccuracy rate, baseline CPL.',
+      'Phase, your moves and games in it, its CPL, your CPL in the other phases, the ratio, how many standard errors the gap is, blunder/mistake/inaccuracy rate.',
     actions:
       'Open the Phase Performance page; jump to Lichess puzzles tagged with that phase theme (opening / middlegame / endgame).',
   },
@@ -295,11 +259,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'phase_vs_peer',
     title: 'Phase vs peer',
     what:
-      'A phase where the opponents you actually face play meaningfully better than you do — catches relative weaknesses that phase_weakness misses (your CPL looks fine for you, but lags the player pool you face).',
+      'A phase where the opponents you actually face play clearly better than you do in the same games — catches relative weaknesses that phase_weakness misses (your CPL looks fine for you, but lags the player pool you face).',
     when_triggered:
-      'Opponent sample ≥ 50 moves in that phase AND (your CPL − opponent CPL) ≥ 5 cp.',
+      'At least 50 opponent moves and 10 games in that phase, your CPL is at least 1.15× your opponents\', and the gap is too large to be chance (with the bar raised for checking three phases).',
     evidence:
-      'Phase, your CPL, opponent CPL, the CP delta, user move count, opponent move count.',
+      'Phase, your CPL, opponent CPL, the difference and how many standard errors it is, move and game counts.',
     actions:
       'Open Phase Performance (which now shows the You/Opp/Δ breakdown); solve Lichess puzzles tagged with that phase theme.',
   },
@@ -309,9 +273,9 @@ const CATALOGUE: CatalogueEntry[] = [
     what:
       'Your accuracy drops sharply once your clock falls below a certain threshold in a given time class.',
     when_triggered:
-      'For the time class (bullet/blitz/rapid/classical), the worst clock-bucket CPL ≥ 1.5× your best-bucket CPL.',
+      'Per time class, only clock buckets with at least 30 moves from 10 games take part. A bucket is flagged when its CPL is at least 1.5× the CPL in the calmest of those buckets and the difference is too large to be chance (with the bar raised for the number of buckets checked).',
     evidence:
-      'Time class, worst bucket (label, sample size, CPL, blunder rate), best bucket, CPL ratio.',
+      'Time class, the flagged bucket and the calm reference bucket (moves, games, CPL, blunder rate), the ratio and how many standard errors the gap is.',
     actions:
       'Open Time Pressure page; try a slower time control; practise on a clock (puzzle rush link).',
   },
@@ -319,11 +283,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'rating_wall',
     title: 'Rating wall',
     what:
-      'An opponent rating bucket where you consistently lose — either because you blunder against stronger play, or because you get out-prepared.',
+      'An opponent rating bucket where you score demonstrably below what your rating and theirs predict — either because you blunder against that strength, or because you get out-prepared. Losing more often to stronger players is expected and is not a wall.',
     when_triggered:
-      '≥ 5 games against the bucket AND win rate < 30%.',
+      'At least 10 rated games against the bucket, and your score (a draw counts as half) is at least 5 points below the score the ratings predict, with even the most favourable plausible value still below it. The bar is raised for the number of buckets checked.',
     evidence:
-      'Bucket label, games, W/D/L, win rate, CPL in bucket, baseline CPL, and a mode: "blunder-driven" (your CPL is high) or "out-prepared / positional" (your CPL is fine, so something else is losing).',
+      'Bucket, games, W/D/L, your score with its plausible range, the predicted score, average ratings, CPL in the bucket vs your baseline, and a mode: "blunder-driven" (your CPL is high) or "out-prepared / positional" (your CPL is fine, so something else is losing).',
     actions:
       'Blunder-driven: tactics puzzles + review losses. Out-prepared: study opening repertoire + review losses.',
   },
@@ -331,11 +295,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'color_asymmetry',
     title: 'Color asymmetry',
     what:
-      'A large gap between how you score with white versus black — almost always means one repertoire is weaker than the other.',
+      'A clear gap between how you score with white versus black — almost always means one repertoire is weaker than the other. A small edge for white is normal.',
     when_triggered:
-      '≥ 5 games as each color AND score-rate gap ≥ 15 percentage points (where score = wins + 0.5·draws).',
+      'At least 10 games with each color, a score gap of at least 10 points (score = wins + half the draws), and a gap too large to be chance.',
     evidence:
-      'Weaker color, full breakdown for each color (games, W/D/L, score rate, win rate, CPL), gap in points.',
+      'Weaker color, full breakdown for each color (games, W/D/L, score rate, win rate, CPL), the gap and how many standard errors it is.',
     actions:
       'Strengthen the weaker repertoire (Lichess studies link); filter the Games list to the weaker color to find patterns.',
   },
@@ -345,9 +309,9 @@ const CATALOGUE: CatalogueEntry[] = [
     what:
       'Games where your evaluation reached a winning advantage but you didn\'t convert. Strong signal that the win-conversion stage is leaking points.',
     when_triggered:
-      'You held ≥ +2.0 eval for at least 4 consecutive plies in at least 5 games AND converted < 60% of those games to wins. Games without a result are left out.',
+      'You held ≥ +2.0 eval for at least 4 consecutive plies in at least 5 games, and you won demonstrably less than 60% of those games (even the most favourable plausible conversion rate is below 60%). Games without a result are left out.',
     evidence:
-      'How many games reached a winning eval, how many you converted, drew, lost, conversion rate, sample game IDs.',
+      'How many games reached a winning eval, how many you converted, drew, lost, the conversion rate with its plausible range, sample game IDs.',
     actions:
       'Drill endgame puzzles; open the Phase Performance page to inspect endgame CPL specifically.',
   },
@@ -355,11 +319,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'endgame_pattern',
     title: 'Endgame type weakness',
     what:
-      'A specific endgame bucket (rook + pawns vs rook, K + P vs K, etc.) you convert poorly — much more actionable than "your endgame is bad" because it points at a concrete technique to study.',
+      'A specific endgame (rook + pawns vs rook, K + P vs K, etc.) where you score clearly worse from a winning position than in your won endgames overall — much more actionable than "your endgame is bad" because it points at a concrete technique to study.',
     when_triggered:
-      'You reached the bucket with a winning eval in ≥ 3 games AND converted < 60% of those.',
+      'You reached that endgame with a winning eval in at least 5 games, and your score from there (a draw counts as half) is at least 10 points below your score across all won endgames, demonstrably so. The bar is raised for the number of endgame types checked.',
     evidence:
-      'Bucket name, games reached, games converted, conversion rate, games where you "lost the win", average eval at entry.',
+      'Endgame, games reached, wins and draws, your score there with its plausible range, your score across all won endgames, games where you didn\'t win, average eval at entry.',
     actions:
       'Open the Endgames page (drill into the bucket); solve Lichess endgame puzzles.',
   },
@@ -367,23 +331,23 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'anti_repertoire',
     title: 'Unprepared line',
     what:
-      'An opening you face only a few times but score badly in. Means you have a gap in your repertoire that opponents are stumbling into.',
+      'An opening you have met only 3 or 4 times but score very badly in. With so few games only an extreme result is evidence, so this rarely shows up — a couple of losses in a rare line is not yet a repertoire hole.',
     when_triggered:
-      '3 or 4 games in the line (below the opening-leak threshold) AND (win rate < 40% OR CPL ≥ 1.3× baseline). Skipped if the line is already flagged as a full opening leak.',
+      '3 or 4 games in the line (below the opening-leak minimum), and your score in it is at least 10 points below your overall score with even the most favourable plausible value still below it. The bar is raised for the number of lines checked. Skipped if the line is already flagged as a full opening leak.',
     evidence:
-      'Opening name, ECO, color, games, W/D/L, win rate, opening CPL, baseline CPL.',
+      'Opening name, ECO, color, games, W/D/L, your score with its plausible range, your overall score, opening CPL.',
     actions:
       'Open the Lichess Opening Browser for the line; review the few games you have.',
   },
   {
     kind: 'tactic_blindspot',
-    title: 'Tactic blindspot',
+    title: 'Most-missed tactic',
     what:
-      'A specific tactical motif (fork, pin, skewer, …) you miss disproportionately often — compared to how common that motif is in chess generally, not just by raw count. Surfaces "you\'re especially bad at forks" rather than "you missed lots of forks" (which would be true for everyone).',
+      'Which tactical motif (fork, pin, skewer, …) shows up most among the tactics you missed. This describes your own misses; it is not a comparison: there is no reliable figure for how often players at your level miss each motif, so it does not claim you miss it more than others. It is ranked only on how many of your games it touches.',
     when_triggered:
-      '≥ 10 misses of the motif overall AND the motif\'s share of your missed tactics is ≥ 1.5× its baseline share in chess.',
+      'The most common motif among your missed-tactic moves appears in at least 10 of them. A move is counted once even when it carries several motifs.',
     evidence:
-      'Motif, your miss count, share of your misses, the baseline share, the lift ratio, average cp_loss per miss, games affected.',
+      'Motif, number of missed-tactic moves with it, games affected, its share of all your missed-tactic moves, average cp loss, and the count for every motif.',
     actions:
       'Solve Lichess puzzles tagged with the motif (when there\'s a matching theme); open the Tactical Patterns page.',
   },
@@ -391,11 +355,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'blunder_pattern',
     title: 'Blunder pattern (hung pieces)',
     what:
-      'Tells you what *kind* of blunder you make. If most of your blunders just put a piece on a square attacked more than defended, you need basic-safety training, not deep tactics.',
+      'Tells you what *kind* of blunder you make. If most of your blunders simply leave a piece the opponent can win, you need basic-safety training, not deep tactics.',
     when_triggered:
-      '≥ 20 user blunders analysed AND ≥ 40% of them are simple hung-piece blunders (heuristic on the resulting position).',
+      'At least 20 of your blunders analysed, and demonstrably more than 40% of them left a piece en prise: after your move the opponent can capture a piece of yours and come out at least about the exchange ahead (an undefended piece, or a defended one attacked by something cheaper), counting what your move itself captured.',
     evidence:
-      'Total blunders examined, hung-piece count, percentage, 3 sample game IDs.',
+      'Blunders examined, hung-piece count, percentage with its plausible range, games affected, 3 sample game IDs.',
     actions:
       'Solve Lichess "hanging piece" puzzles; build the habit of asking what each move attacks/defends before playing it.',
   },
@@ -403,11 +367,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'time_of_day',
     title: 'Time-of-day weakness',
     what:
-      'You play meaningfully worse during certain hours. Often correlates with fatigue or late-night sessions.',
+      'You play clearly worse during certain hours. Often correlates with fatigue or late-night sessions.',
     when_triggered:
-      'A 3-hour UTC bucket with ≥ 10 games where average CPL is ≥ 1.3× the best bucket\'s average CPL. The page converts those hours into your local timezone.',
+      'A 3-hour block in your local time (summer time taken into account per game) with at least 10 games, where your CPL is at least 1.3× your CPL at other hours and the gap is too large to be chance (with the bar raised for the number of blocks checked). Daily games are left out.',
     evidence:
-      'Worst and best buckets (label, sample size, CPL), ratio between them.',
+      'The block, its games and CPL, your CPL at other hours, the ratio and how many standard errors the gap is.',
     actions:
       'Save serious chess for your strong hours; play casually outside them.',
   },
@@ -415,11 +379,11 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'tilt',
     title: 'Tilt (post-loss drop)',
     what:
-      'Within a single session, the game you play right after a loss is meaningfully less accurate than the game after a win. Suggests emotional control, not chess skill, is the bottleneck.',
+      'Within a single session, the game you play right after a loss is clearly less accurate than the game after a win or a draw. Suggests emotional control, not chess skill, is the bottleneck.',
     when_triggered:
-      '≥ 10 in-session post-loss games AND ≥ 10 in-session post-win games AND post-loss accuracy is ≥ 5 points lower. Sessions are defined as games < 60 minutes apart.',
+      'At least 10 games right after a loss and 10 right after a win or draw, all within a session (games less than 60 minutes apart), post-loss accuracy at least 3 points lower, and a gap too large to be chance. Games after a game without a result, and daily games, are left out.',
     evidence:
-      'Average accuracy after a loss vs after a win, sample sizes, the gap.',
+      'Average accuracy after a loss vs after a win or draw, sample sizes, the gap and how many standard errors it is.',
     actions:
       'Hard rule: stop playing after 2 consecutive losses; open Accuracy Trend to see the dip in context.',
   },
@@ -444,13 +408,20 @@ function Catalogue() {
       </summary>
       <div className="p-4 border-t" style={{ borderColor: 'var(--border)' }}>
         <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
-          Every recommendation is one of five kinds. Each one has a fixed
-          trigger condition (relative to your own baseline, not a global
-          number), shows the evidence behind it, and proposes one or more
-          concrete training actions. Priority is{' '}
+          Every recommendation is one of the kinds below. Most compare a
+          group of your games or moves with a reference from your own play
+          (your overall score, your other phases, your calm clock, what the
+          ratings predict, your opponents in the same games) and only show up
+          when the gap is both large enough to matter and too large to be
+          chance. Two use a fixed reference instead (missed wins: 60%
+          converted; hung pieces: 40% of blunders), and the most-missed
+          tactic is a description without any comparison. Each shows the
+          evidence behind it and proposes one or more concrete training
+          actions. Priority is{' '}
           <strong>0.65·severity + 0.35·volume</strong>:
-          <em> severity</em> measures how much worse than your baseline this is;{' '}
-          <em>volume</em> measures how often the situation comes up.
+          <em> severity</em> measures how big the gap is, on one scale for
+          every kind (0 for the description);{' '}
+          <em>volume</em> is the share of your games or moves it concerns.
         </p>
         <div className="space-y-3">
           {CATALOGUE.map((c) => (
