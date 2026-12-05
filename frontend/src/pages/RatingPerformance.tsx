@@ -9,7 +9,9 @@ import {
   type RatingBucket, type RatingPoint, type TimeClassFilter, type TimeRange,
 } from '../api/client'
 import SegmentedControl from '../components/SegmentedControl'
-import { formatDate } from '../lib/format'
+import { formatDate, timeClassLabel } from '../lib/format'
+import { providerName } from '../lib/provider'
+import { usePlayerProvider } from '../lib/usePlayerData'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import { rangeToPlayedFrom } from '../lib/timeRange'
@@ -177,16 +179,8 @@ export default function RatingPerformance() {
   )
 }
 
-const TEMPO_LABEL: Record<string, string> = {
-  bullet: 'Bullet',
-  blitz: 'Blitz',
-  rapid: 'Rapid',
-  daily: 'Daily',
-}
-const tempoLabel = (tc: string) => TEMPO_LABEL[tc] ?? tc
-
-// Your rating after each game, one tempo at a time: chess.com keeps a
-// separate rating per tempo, so the lines are never mixed or averaged.
+// Your rating after each game, one tempo at a time: chess.com and Lichess
+// keep a separate rating per tempo, so the lines are never mixed or averaged.
 function RatingOverTime({
   playerId,
   range,
@@ -209,12 +203,13 @@ function RatingOverTime({
     queryKey: ['ratingHistory', playerId, range, timeClass],
     queryFn: () => getRatingHistory(playerId, range, timeClass),
   })
+  const provider = usePlayerProvider(playerId)
 
   const heading = (
     <h2 className="text-lg font-semibold mb-1 inline-flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
       Rating over time
       <InfoTip label="About the rating line">
-        Your chess.com rating after each game, analysed or not. Every tempo
+        Your {provider ? `${providerName(provider)} ` : ''}rating after each game, analysed or not. Every tempo
         has its own rating pool, so each tempo is shown on its own and never
         averaged with the others. The change is your rating after the last
         game in the range minus the rating after the first.
@@ -264,7 +259,7 @@ function RatingOverTime({
             onChange={setRatingTempo}
             options={data.time_classes.map((t) => ({
               value: t.time_class,
-              label: `${tempoLabel(t.time_class)} (${t.games})`,
+              label: `${timeClassLabel(t.time_class)} (${t.games})`,
             }))}
           />
         </div>
@@ -277,7 +272,7 @@ function RatingOverTime({
       ) : (
         <>
           <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
-            {tempoLabel(shown)}: {series.points.length.toLocaleString()} rated game
+            {timeClassLabel(shown)}: {series.points.length.toLocaleString()} rated game
             {series.points.length === 1 ? '' : 's'} in this range.
           </p>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
@@ -328,7 +323,7 @@ function RatingOverTime({
                     border: '1px solid var(--tooltip-border)',
                     color: 'var(--text-primary)',
                   }}
-                  formatter={(v) => [String(v), `${tempoLabel(shown)} rating`]}
+                  formatter={(v) => [String(v), `${timeClassLabel(shown)} rating`]}
                 />
                 <Line
                   type="monotone"

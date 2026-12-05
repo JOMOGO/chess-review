@@ -16,6 +16,7 @@ import GameRow from '../components/GameRow'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import { CPL_EXPLANATION } from '../lib/explanations'
+import { providerName, toProvider } from '../lib/provider'
 
 export default function PlayerDashboard() {
   const { id } = useParams<{ id: string }>()
@@ -38,7 +39,9 @@ export default function PlayerDashboard() {
   const playerGone = isApiError(playerQuery.error, 404)
 
   useEffect(() => {
-    if (player) setStoredPlayer({ id: player.id, username: player.username })
+    if (player) {
+      setStoredPlayer({ id: player.id, username: player.username, provider: toProvider(player.provider) })
+    }
   }, [player])
 
   // The stored player no longer exists: forget it and show the import page
@@ -47,7 +50,10 @@ export default function PlayerDashboard() {
     const saved = getStoredPlayer()
     if (!playerGone || !saved || saved.id !== id) return
     clearStoredPlayer()
-    navigate('/', { replace: true, state: { playerGone: true, username: saved.username } })
+    navigate('/', {
+      replace: true,
+      state: { playerGone: true, username: saved.username, provider: saved.provider },
+    })
   }, [playerGone, id, navigate])
 
   const gamesQuery = useQuery({
@@ -71,9 +77,10 @@ export default function PlayerDashboard() {
     enabled: !!id,
   })
 
-  // "Force import" is a full import: it walks every chess.com archive month
-  // (the automatic import on open only reads the months since the last
-  // import) and pulls in any game that isn't already in the local DB.
+  // "Force import" is a full import: it walks every archive month at the
+  // player's source (the automatic import on open only reads the months
+  // since the last import) and pulls in any game that isn't already in the
+  // local DB.
   // Existing games are left alone (see taskqueue/tasks.py::_import_games).
   const forceImportMutation = useMutation({
     mutationFn: async () => {
@@ -119,19 +126,20 @@ export default function PlayerDashboard() {
   const totalGames = player.total_games_imported
   const analyzedGames = coverage.analyzedGames
   const lastImport = lastImportQuery.data
+  const source = providerName(player.provider)
 
   // One or two sentences on why the cards are empty, and what to do.
   let emptyNote: ReactNode = null
   if (totalGames === 0) {
     if (importRunning) {
-      emptyNote = 'Importing your games from chess.com. The numbers below fill in as games are downloaded and analyzed; the panel at the top right shows the progress.'
+      emptyNote = `Importing your games from ${source}. The numbers below fill in as games are downloaded and analyzed; the panel at the top right shows the progress.`
     } else if (lastImport?.status === 'failed') {
       emptyNote = (
         <>
           The last import failed: {lastImport.error || 'unknown error.'} Use
           Force import to try again, or{' '}
           <Link to="/import" className="text-indigo-400 hover:text-indigo-300">switch player</Link>{' '}
-          if the username is wrong.
+          if the username or the source is wrong.
         </>
       )
     } else if (lastImport?.status === 'cancelled') {
@@ -140,9 +148,9 @@ export default function PlayerDashboard() {
       // Finished, but with a warning (e.g. months that could not be downloaded).
       emptyNote = <>The last import found no games: {lastImport.error} Use Force import to try again.</>
     } else if (lastImport?.status === 'done') {
-      emptyNote = 'chess.com has no finished games for this account yet. Once you have played some, use Force import to fetch them.'
+      emptyNote = `${source} has no finished games for this account yet. Once you have played some, use Force import to fetch them.`
     } else {
-      emptyNote = 'No games imported yet. Use Force import to download your games from chess.com.'
+      emptyNote = `No games imported yet. Use Force import to download your games from ${source}.`
     }
   } else if (analyzedGames === 0) {
     emptyNote = importRunning
@@ -168,15 +176,18 @@ export default function PlayerDashboard() {
   return (
     <div>
       <div className="flex items-center justify-between mb-6 flex-wrap gap-2">
-        <div>
+        <div className="flex items-baseline gap-3 flex-wrap">
           <h1 className="text-3xl font-bold" style={{ color: 'var(--text-primary)' }}>
             {player.username}
           </h1>
+          <span className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+            <span className="sr-only">Games from </span>{source}
+          </span>
         </div>
         <button
           onClick={() => forceImportMutation.mutate()}
           disabled={forceImportMutation.isPending || anyImportRunning}
-          title="Check your whole chess.com history and download any games that aren't already in your local database. Existing games are left untouched."
+          title={`Check your whole ${source} history and download any games that aren't already in your local database. Existing games are left untouched.`}
           className="px-4 py-2 border rounded-lg text-sm
                      hover:border-indigo-500 disabled:opacity-40 transition-colors"
           style={{

@@ -382,7 +382,7 @@ const CATALOGUE: Record<RecommendationKind, CatalogueEntry> = {
   time_pressure: {
     title: 'Time-pressure cliff',
     what:
-      'Your accuracy drops sharply once your clock runs low in a given time class (bullet, blitz or rapid; daily games have no running clock).',
+      'Your accuracy drops sharply once your clock runs low in a given time class (bullet, blitz, rapid or classical; daily games have no running clock).',
     when_triggered:
       'Moves are bucketed by the share of the starting time left (more than half, 25-50%, 10-25%, 5-10%, under 5%), so the buckets mean the same in every time control. Per time class, only buckets with at least 30 moves from 10 games take part. A bucket is flagged when its CPL is at least 1.5× the CPL in the calmest of those buckets and the difference is too large to be chance (with the bar raised for the number of buckets checked).',
     evidence:
@@ -492,7 +492,7 @@ const CATALOGUE: Record<RecommendationKind, CatalogueEntry> = {
   time_losses: {
     title: 'Losing on time',
     what:
-      'Of the games that were decided on time, you lose clearly more than your opponents do. It compares your losses on time with your opponents\' losses on time in the same games (bullet, blitz and rapid games that were analysed; daily games have no running clock), so it is about your clock handling, not about how often games end on time in your tempo.',
+      'Of the games that were decided on time, you lose clearly more than your opponents do. It compares your losses on time with your opponents\' losses on time in the same games (bullet, blitz, rapid and classical games that were analysed; daily games have no running clock), so it is about your clock handling, not about how often games end on time in your tempo.',
     when_triggered:
       'At least 10 games decided on time (6 for a possible pattern), you lost at least 60% of them, and a sign test against an even split (50%) shows the share is too large to be chance: even the most favourable plausible share is still above 50%.',
     evidence:

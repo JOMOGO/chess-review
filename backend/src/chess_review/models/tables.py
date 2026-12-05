@@ -109,7 +109,13 @@ class Game(Base):
     )
 
     __table_args__ = (
-        Index("ix_games_provider_id", "provider", "provider_game_id", unique=True),
+        # One row per game *per player*: a game between two followed players
+        # belongs to both. Replaced the global (provider, provider_game_id)
+        # index in migration 15.
+        Index(
+            "ux_games_player_provider_id", "player_id", "provider", "provider_game_id",
+            unique=True,
+        ),
         # Every analytics query and the game list filter on the player and
         # usually a played_at range; the insights cache reads its fingerprint
         # (analytics/cache.py) from the second one alone. Added by migration

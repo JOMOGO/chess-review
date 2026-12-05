@@ -12,6 +12,7 @@ from sqlalchemy.orm import defer, selectinload
 from chess_review.analytics.common import best_stored_evals, user_accuracy_sql, user_avg_cpl_sql
 from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
+from chess_review.ingestion.source import game_url
 from chess_review.ingestion.termination import UNKNOWN as UNKNOWN_TERMINATION
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
 from chess_review.schemas import GameUpdate
@@ -64,7 +65,7 @@ async def list_games(
         description="Case-insensitive substring match against opening_name.",
     ),
     eco: str | None = None,
-    # Ratings are on chess.com's scale; anything outside it is a typo.
+    # Ratings (chess.com's and Lichess's scales); anything outside is a typo.
     opp_rating_min: int | None = Query(None, ge=0, le=4000),
     opp_rating_max: int | None = Query(None, ge=0, le=4000),
     user_rating_min: int | None = Query(None, ge=0, le=4000),
@@ -266,6 +267,9 @@ async def list_games(
                 "user_result": g.user_result,
                 "time_control": g.time_control,
                 "time_class": g.time_class,
+                "provider": g.provider,
+                # The game's page at its source (chess.com or Lichess).
+                "source_url": game_url(g.provider, g.provider_game_id, g.time_class, g.user_color),
                 "termination": g.termination or UNKNOWN_TERMINATION,
                 "eco": g.eco,
                 "opening_name": g.opening_name,
@@ -354,6 +358,10 @@ async def get_game(
         "user_result": game.user_result,
         "time_control": game.time_control,
         "time_class": game.time_class,
+        "provider": game.provider,
+        "source_url": game_url(
+            game.provider, game.provider_game_id, game.time_class, game.user_color,
+        ),
         "termination": game.termination or UNKNOWN_TERMINATION,
         "eco": game.eco,
         "opening_name": game.opening_name,

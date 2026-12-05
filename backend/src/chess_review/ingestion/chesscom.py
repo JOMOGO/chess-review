@@ -4,12 +4,17 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import httpx
 
 from chess_review.config import settings
+from chess_review.ingestion import pgn_parser
+from chess_review.ingestion import source
+from chess_review.ingestion.source import GameBatch
 
 logger = logging.getLogger(__name__)
 
@@ -22,11 +27,11 @@ _MAX_RETRY_AFTER_S = 30.0
 Month = tuple[int, int]  # (year, month)
 
 
-class ChessComError(Exception):
+class ChessComError(source.SourceError):
     """A chess.com request failed; ``str(exc)`` is readable for the user."""
 
 
-class PlayerNotFoundError(ChessComError):
+class PlayerNotFoundError(ChessComError, source.PlayerNotFoundError):
     """chess.com has no (open) account with this username."""
 
 
@@ -88,6 +93,11 @@ def _is_retryable_status(status: int) -> bool:
 
 
 class ChessComClient:
+    """chess.com as a game source (``ingestion.source.GameSource``): monthly
+    archives, newest month first."""
+
+    provider = source.CHESSCOM
+
     # Waits before each retry of a failed request (timeout, connection
     # error, 429, 5xx, unreadable body). Four attempts in total.
     retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
@@ -270,6 +280,26 @@ class ChessComClient:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+
+    async def iter_batches(
+        self, username: str, since: datetime | None = None,
+    ) -> AsyncGenerator[GameBatch, None]:
+        """``iter_months`` from the month of ``since`` on (the source
+        interface): one batch per archive month, labelled ``YYYY/MM``."""
+        month = None if since is None else (since.year, since.month)
+        async with aclosing(self.iter_months(username, month)) as months:
+            async for m in months:
+                yield GameBatch(label=m.label, games=m.games)
+
+    def game_id(self, raw: dict[str, Any]) -> str:
+        return pgn_parser.chesscom_game_id(raw)
+
+    def game_time(self, raw: dict[str, Any]) -> datetime | None:
+        return pgn_parser.chesscom_game_time(raw)
+
+    def parse_game(self, raw: dict[str, Any], username: str) -> dict[str, Any]:
+        # Looked up on the module at call time, so a test can wrap it.
+        return pgn_parser.parse_chesscom_game(raw, username)
 
     async def get_games(self, username: str, since: Month | None = None) -> FetchResult:
         """All games of ``iter_months`` in one list (newest month first),

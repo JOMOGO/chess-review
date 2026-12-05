@@ -91,14 +91,15 @@ function rangeQs(range: TimeRange | undefined): string {
   return range && range !== 'all' ? `range=${range}` : '';
 }
 
-// Tempo (chess.com time class) filter shared by every insights call. chess.com
-// has exactly these four; 'all' (or leaving it out) means every tempo.
-export type TimeClass = 'bullet' | 'blitz' | 'rapid' | 'daily';
+// Tempo (time class) filter shared by every insights call. 'classical' only
+// comes from Lichess (chess.com has none); 'all' (or leaving it out) means
+// every tempo.
+export type TimeClass = 'bullet' | 'blitz' | 'rapid' | 'classical' | 'daily';
 export type TimeClassFilter = TimeClass | 'all';
 // Tempos played on a running clock (time pressure needs one of these).
 export type ClockedTimeClass = Exclude<TimeClass, 'daily'>;
-export const TIME_CLASSES: TimeClass[] = ['bullet', 'blitz', 'rapid', 'daily'];
-export const CLOCKED_TIME_CLASSES: ClockedTimeClass[] = ['bullet', 'blitz', 'rapid'];
+export const TIME_CLASSES: TimeClass[] = ['bullet', 'blitz', 'rapid', 'classical', 'daily'];
+export const CLOCKED_TIME_CLASSES: ClockedTimeClass[] = ['bullet', 'blitz', 'rapid', 'classical'];
 
 function timeClassQs(timeClass: TimeClassFilter | undefined): string {
   return timeClass && timeClass !== 'all' ? `time_class=${timeClass}` : '';
@@ -110,17 +111,19 @@ function buildQs(...parts: (string | undefined)[]): string {
 }
 
 // Players
-export type Provider = 'chesscom';
+// Where a player's games come from (see lib/provider.ts for display names).
+export type Provider = 'chesscom' | 'lichess';
 
-// chess.com usernames: letters, digits, '_' and '-'. Same rule as the
+// Usernames on either source: letters, digits, '_' and '-'. Same rule as the
 // backend (schemas/api.py::USERNAME_RE); whether the account exists is
-// checked against chess.com by the backend.
+// checked against the chosen source by the backend.
 export const USERNAME_PATTERN = /^[A-Za-z0-9_-]{1,50}$/;
 
-// Creates the player once chess.com confirms the username exists (or
-// returns the stored one). Rejects with ApiError 422 for an unknown name
-// and 502 when chess.com can't be reached; `allowUnverified` creates the
-// player anyway in that last case.
+// Creates the player once the source (chess.com or Lichess) confirms the
+// username exists, or returns the stored one (same source and name, any
+// case). Rejects with ApiError 422 for an unknown or closed account and 502
+// when the source can't be reached; `allowUnverified` creates the player
+// anyway in that last case. The same name on both sources is two players.
 export function createPlayer(
   username: string,
   opts?: { provider?: Provider; allowUnverified?: boolean },
@@ -139,9 +142,15 @@ export function getPlayer(id: string) {
   return request<Player>(`/players/${id}`);
 }
 
+// Every player in the local database, most recently imported first
+// (never-imported players last).
+export function listPlayers() {
+  return request<PlayerSummary[]>('/players');
+}
+
 // Starts an import, or returns the job that is already running for this
-// player (`started: false`). `full` re-reads every chess.com month instead
-// of only the months since the previous import.
+// player (`started: false`). `full` re-reads every archive month at the
+// player's source instead of only the months since the previous import.
 export function startImport(playerId: string, opts?: { full?: boolean }) {
   const query = opts?.full ? '?full=true' : '';
   return request<{ job_id: string; started: boolean }>(`/players/${playerId}/import${query}`, {
@@ -507,12 +516,25 @@ export function installUpdate() {
 // Types
 export interface Player {
   id: string;
+  /** A Provider ('chesscom' or 'lichess'). */
   provider: string;
   username: string;
   display_name: string | null;
   created_at: string;
   last_imported_at: string | null;
   total_games_imported: number;
+}
+
+/** One row of `listPlayers`. */
+export interface PlayerSummary {
+  id: string;
+  /** A Provider ('chesscom' or 'lichess'). */
+  provider: string;
+  username: string;
+  last_imported_at: string | null;
+  /** Games stored for the player, and how many of them are analysed. */
+  game_count: number;
+  analyzed_count: number;
 }
 
 /** Final statuses are 'done', 'failed' and 'cancelled' (stopped by the user). */
@@ -604,6 +626,10 @@ export interface GameListItem {
   avg_cpl: number | null;
   is_bookmarked: boolean;
   has_notes: boolean;
+  /** Where the game comes from (a Provider) and its page there; null when
+   * no link can be built. */
+  provider: string;
+  source_url: string | null;
 }
 
 export interface GameMove {
@@ -649,6 +675,10 @@ export interface GameDetail {
   /** Your own note on the game (null when there is none) and its bookmark. */
   notes: string | null;
   is_bookmarked: boolean;
+  /** Where the game comes from (a Provider) and its page there; null when
+   * no link can be built. */
+  provider: string;
+  source_url: string | null;
   moves: GameMove[];
 }
 

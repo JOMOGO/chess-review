@@ -18,6 +18,8 @@ import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { gameHref, useFromHere } from '../lib/gameLinks'
+import { usePlayerProvider } from '../lib/usePlayerData'
+import { providerName } from '../lib/provider'
 
 const MAX_LABEL_CHARS = 30
 const CHART_TOP_N = 12
@@ -214,6 +216,7 @@ export default function OpeningStats({
     if (groupMode === 'eco') return buildEcoGroups(sorted)
     return buildNameGroups(sorted)
   }, [sorted, groupMode])
+  const provider = usePlayerProvider(playerId)
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
@@ -259,7 +262,7 @@ export default function OpeningStats({
         <AnalysisEmpty playerId={playerId}>
           {minGames > 1
             ? `No openings with at least ${minGames} analyzed games in this range and tempo. Try lowering the threshold.`
-            : "No openings to show in this range and tempo: either no analyzed games there, or chess.com didn't tag the openings."}
+            : `No openings to show in this range and tempo: either no analyzed games there, or ${provider ? providerName(provider) : 'the source'} didn't tag the openings.`}
         </AnalysisEmpty>
       ) : (
       <>

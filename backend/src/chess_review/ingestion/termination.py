@@ -16,6 +16,9 @@ chess.com gives the reason twice:
 The importer prefers the JSON (:func:`termination_from_chesscom`) and falls
 back to the header (:func:`termination_from_header`); migration 10 fills
 games imported before this existed from the header in their stored PGN.
+Lichess games take their reason from the export's ``status``
+(:func:`termination_from_lichess`); Lichess's own ``Termination`` header
+("Normal", "Time forfeit") is too coarse to use.
 Anything not recognised is :data:`UNKNOWN`, never a guess.
 """
 
@@ -23,6 +26,8 @@ from __future__ import annotations
 
 import re
 from typing import Any
+
+import chess
 
 CHECKMATE = "checkmate"
 RESIGNATION = "resignation"
@@ -115,6 +120,53 @@ def termination_from_pgn(pgn: str | None) -> str:
         return UNKNOWN
     match = _TERMINATION_HEADER.search(pgn)
     return termination_from_header(match.group(1) if match else None)
+
+
+def termination_from_lichess(
+    status: str | None, winner: str | None, final_board: chess.Board | None = None,
+) -> str:
+    """Normalised reason for a Lichess game from its ``status`` (and
+    ``winner``) in the export JSON.
+
+    * ``mate`` checkmate, ``resign`` resignation, ``stalemate`` stalemate;
+    * ``outoftime``: the flag fell; without a winner the other side could
+      not mate (Lichess then draws), which is ``timeout_vs_insufficient``;
+    * ``timeout``: the opponent left the game and the remaining side claimed
+      the win, which is ``abandoned`` here;
+    * ``insufficientMaterialClaim``: a draw claimed for insufficient
+      material;
+    * ``draw`` covers a draw by agreement, by repetition, by the 50-move
+      rule and by insufficient material alike; the final position tells
+      them apart (``final_board``): insufficient material, a threefold
+      repetition, the 50-move rule, and otherwise an agreement;
+    * anything else (``cheat``, ``unknownFinish``, ``variantEnd``, or a
+      status Lichess adds later) is :data:`UNKNOWN`. Aborted and unstarted
+      games are not imported at all.
+    """
+    code = (status or "").strip()
+    if code == "mate":
+        return CHECKMATE
+    if code == "resign":
+        return RESIGNATION
+    if code == "stalemate":
+        return STALEMATE
+    if code == "outoftime":
+        return TIMEOUT if winner in ("white", "black") else TIMEOUT_VS_INSUFFICIENT
+    if code == "timeout":
+        return ABANDONED if winner in ("white", "black") else UNKNOWN
+    if code == "insufficientMaterialClaim":
+        return INSUFFICIENT_MATERIAL
+    if code == "draw":
+        if final_board is None:
+            return UNKNOWN
+        if final_board.is_insufficient_material():
+            return INSUFFICIENT_MATERIAL
+        if final_board.is_repetition(3):
+            return REPETITION
+        if final_board.halfmove_clock >= 100:
+            return FIFTY_MOVE
+        return AGREEMENT
+    return UNKNOWN
 
 
 def game_termination(raw: dict[str, Any], header_text: str | None) -> str:

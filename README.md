@@ -1,8 +1,8 @@
 # Chess Review
 
-A single-user **Windows desktop app** that imports your entire chess.com game
-history, analyzes every position with **Stockfish 18**, and surfaces patterns
-across all your games — not just one-off blunders.
+A single-user **Windows desktop app** that imports your entire chess.com or
+Lichess game history, analyzes every position with **Stockfish 18**, and
+surfaces patterns across all your games — not just one-off blunders.
 
 ## What it shows you
 
@@ -15,7 +15,8 @@ across all your games — not just one-off blunders.
 
 ## How it works
 
-- Imports chess.com archives newest-first, parses PGNs with `python-chess`, and **deduplicates positions** across games via a normalized FEN key (halfmove/fullmove stripped).
+- Imports chess.com monthly archives or the Lichess game export newest-first, parses PGNs with `python-chess`, and **deduplicates positions** across games via a normalized FEN key (halfmove/fullmove stripped).
+- **Only standard chess from the normal starting position** is imported: other variants (Chess960, crazyhouse, bughouse, three-check, King of the Hill, ...), games from a set-up position, aborted or never-started games and games whose PGN can't be read are skipped and counted; the progress panel says how many and why.
 - **Two-pass Stockfish analysis**: an inventory pass at depth 14 over every position, then a deep pass at depth 25 on the positions on either side of any move whose eval swings by more than 100 cp, plus a few likely missed tactics per game. Both depths can be changed on the Settings page.
 - **Engine pinned per game** so the transposition table stays hot across overlapping positions in the same game. The live analysis board uses one extra, separate engine (all cores when idle, the cores the pool leaves free during an import), so it never takes a pool engine.
 - **Cache layered before the engine**: in-DB `PositionEval` rows → Lichess tablebase (≤7 pieces) → Lichess cloud eval (opening only; switched off for the rest of a job after repeated timeouts or rate limits, so a throttled cloud never stalls the engines) → local Stockfish.
@@ -33,7 +34,9 @@ Only one copy of the app runs at a time: starting it again brings the open windo
 
 ## Using it
 
-- Import a chess.com username; the progress panel (top right) shows the download and the analysis. New games are fetched each time the app opens; when that check finds nothing new, the panel closes by itself.
+- Choose chess.com or Lichess and enter a username; the progress panel (top right) shows the download and the analysis. New games are fetched each time the app opens; when that check finds nothing new, the panel closes by itself.
+- **Lichess**: games are read from the public export (no account or token needed), one month at a time and one request at a time, as Lichess asks of anonymous clients (about 20 games a second, so a large history takes a while; a rate limit makes the app wait a minute). Lichess's speeds map onto the app's tempos: UltraBullet and Bullet are *bullet*, Blitz *blitz*, Rapid *rapid*, Classical *classical* (a tempo only Lichess has) and Correspondence *daily*. Ratings are stored as after the game, like chess.com's. Lichess's own computer evaluations are not used: the app analyzes every game itself.
+- The app shows one player at a time. **Switch player** (navigation bar) lists the players already in the database, with their source, number of games and last import, so you can switch between a chess.com and a Lichess account without typing the name again or starting an import. A game between two players you follow is stored for both.
 - The panel's **Cancel** stops an import or analysis. Finished games stay analyzed; the rest is analyzed the next time the app starts.
 - **Game review**: step through the game with the arrow keys, Home/End, and **N**/**P** for your next/previous error (inaccuracy or worse). Drag a piece (or click it, then its target square) to explore a variation; **Return to game** or any move in the move list goes back. The live engine panel shows Stockfish's top three lines for whatever is on the board (it runs on fewer threads while an import is busy) and can be switched off; the game analysis card shows the stored best move, its main line and what was played. **Copy PGN** copies the game.
 - **Settings** (navigation bar): analysis depths, number of Stockfish workers, Lichess cloud on/off, "Check for new games now", the version and the data paths. The page says when each change takes effect: depths for games analyzed from then on, the cloud switch from the next analysis run, the worker count after a restart. A deeper setting does not re-analyze games that are already analyzed.

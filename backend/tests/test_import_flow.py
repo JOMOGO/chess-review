@@ -230,11 +230,11 @@ async def test_import_skips_stored_games_and_queues_only_unanalyzed(
     parsed_ids: list[str] = []
     real_parse = pgn_parser.parse_chesscom_game
 
-    def counting_parse(raw: dict[str, Any], username: str) -> dict[str, Any] | None:
+    def counting_parse(raw: dict[str, Any], username: str) -> dict[str, Any]:
         parsed_ids.append(pgn_parser.chesscom_game_id(raw))
         return real_parse(raw, username)
 
-    monkeypatch.setattr(tasks, "parse_chesscom_game", counting_parse)
+    monkeypatch.setattr(pgn_parser, "parse_chesscom_game", counting_parse)
 
     stats = tasks._Stats()
     queue: asyncio.Queue[str] = asyncio.Queue()

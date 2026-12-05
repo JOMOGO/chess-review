@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this actually is
 
-A single-user **Windows desktop application** that imports a chess.com player's full game history, analyzes every position with Stockfish 18, and surfaces cross-game weaknesses (opening leaks, phase performance, time pressure, accuracy trend, opening win rates, rating performance).
+A single-user **Windows desktop application** that imports a chess.com or Lichess player's full game history, analyzes every position with Stockfish 18, and surfaces cross-game weaknesses (opening leaks, phase performance, time pressure, accuracy trend, opening win rates, rating performance).
 
 The original brief for this project described a Docker/Postgres/Redis/ARQ web service; the real code is a PyInstaller-packaged native app. Trust the code over any older spec docs when they conflict:
 
@@ -36,7 +36,7 @@ PyInstaller-aware. App data **always** lives in `%LOCALAPPDATA%/ChessReview/` (D
 
 ### Analysis pipeline (the core of the product)
 `taskqueue/tasks.py::import_and_analyze` runs import and analysis **concurrently** via `asyncio.gather`:
-- `_import_games` downloads chess.com archives newest-first, parses each game with `ingestion/pgn_parser.py`, deduplicates positions via `util/fen.py::fen_key` (the single most important function — strips halfmove/fullmove from FEN), commits per game, and pushes game IDs onto an internal queue.
+- `_import_games` fetches games through the player's source (`ingestion/source.py`; `chesscom.py` and `lichess.py`, chosen by `tasks.source_for(Player.provider)`) newest month first, parses each game with `ingestion/pgn_parser.py`, deduplicates positions via `util/fen.py::fen_key` (the single most important function — strips halfmove/fullmove from FEN), commits per game, and pushes game IDs onto an internal queue.
 - `_analyze_from_queue` consumes that queue with up to `sf_pool.pool_size` games in flight at once. **Each game pins one Stockfish engine for its entire lifetime** (`sf_pool.acquire`/`release`) so the transposition table stays warm across the game's overlapping positions.
 
 Per-position analysis priority in `engine/analysis_orchestrator.py`:
@@ -61,7 +61,13 @@ Tablebase scores (`engine/lichess_tablebase.py`, `engine/scores.py`): distance t
 - Insights answers are cached in-process (`analytics/cache.py`) until the player's game count, analyzed count or latest `analyzed_at` changes.
 - In `recommendations.py`, detectors run shared queries through `_PeriodQueries`, once per period per request.
 - Columns that sit after `pgn` in a `games` row are expensive to read; list queries defer the PGN.
-- Every insights endpoint takes an optional `time_class` (bullet, blitz, rapid, daily; chess.com has no "classical"); an unknown value is a 422. Time pressure takes only the clocked tempos and buckets the clock relative to the starting time (`util/time_control.py`).
+- `best_stored_evals` in `analytics/common.py` is the one place that picks the stored eval of a position (deepest row, newest on a tie).
+- Per game the app stores how it ended (`games.termination`, from `ingestion/termination.py`) and per move the time spent (`game_moves.time_spent_ms`, from `util/time_control.move_times`). `analysis/winning.py` also defines a single lost or won eval (`is_clearly_lost`, `eval_outlook`). Insight modules: `endings.py`, `move_times.py`, `rating_history.py`, `punishment.py`.
+- Practice (`analytics/practice.py`, `api/practice.py`): the user's own mistakes as puzzles with spaced repetition; a move is right when it is the stored best move or the interactive engine rates it best or good. Attempts are tied to game, ply and `fen_key`, which survive a re-analysis.
+- `games.notes` and `games.is_bookmarked` are written only by `PATCH /api/games/{id}` and must survive re-analysis and resets.
+- Annotated PGN (`analysis/annotated_pgn.py`, `api/export.py`) is saved by the backend into the user's Downloads folder, never to a path from the request; tests replace `api/export.py::downloads_dir`.
+- `db.optimize_database` (`PRAGMA optimize`) runs after migrations and after every job.
+- Every insights endpoint takes an optional `time_class` (bullet, blitz, rapid, classical, daily; classical only comes from Lichess); an unknown value is a 422. Time pressure takes only the clocked tempos and buckets the clock relative to the starting time (`util/time_control.py`).
 - Detectors in `analytics/recommendations.py` only report a pattern that passes a significance test (`analytics/stats.py`; 0.05 one-sided, Benjamini-Hochberg per family) and a minimum effect size and sample; the policy is in the comment at the top of that file. The API returns two layers: `recommendations` (confirmed) and `tentative` (large enough but not yet significant, shown as "Possible patterns"). Severity is an effect size, volume the share of the period, so scores are comparable across detectors.
 
 ### Stockfish pool
@@ -76,6 +82,8 @@ An engine interrupted by a cancel only returns to the pool after it has answered
 ### Jobs: import, analysis, cancel
 - One import or reanalysis job per player (per-player lock in `taskqueue/tasks.py`; the `ImportJob` row is the source of truth; `start_import` returns the running job with `started: false`).
 - An import only fetches archive months since `Player.last_imported_at` (`full=true` re-reads everything), retries network errors per month and reports months it had to skip.
+- Only standard chess from the normal starting position is imported; variants, set-up positions, aborted and unreadable games are skipped and reported per reason, never fatal. Games are unique per player (`player_id`, `provider`, `provider_game_id`), so a game between two followed players belongs to both.
+- Lichess: one request at a time, a minute's wait after a 429, a `User-Agent` with the app name and no contact details. `classical` exists as a tempo only for Lichess games.
 - `POST /api/players/{id}/import/cancel` cancels the job: the game in flight stays unanalyzed, finished work stays, the job ends as `cancelled`.
 - Progress counters are written every few seconds, including the deep pass (`deep_analyzed_positions` / `deep_total_positions`).
 
@@ -94,6 +102,7 @@ Conventions:
 - App-wide range and tempo: `components/RangeTempoFilters.tsx`.
 - Colours come from CSS variables in `index.css` via `lib/palette.ts`, not inline hex; both themes must keep 4.5:1 for text.
 - Never put an `InfoTip` inside a button or link.
+- The source of a player or game goes through `lib/provider.ts` and `usePlayerProvider`; the link to the game at its source through `components/SourceLink.tsx`. Texts name the source, not "chess.com".
 - The `evidence` of a recommendation is typed per kind in `client.ts` and pinned by `backend/tests/test_recommendation_evidence.py`; change both together.
 
 ### Configuration

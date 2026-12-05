@@ -29,13 +29,18 @@ Unreleased (round 5). A note and a star per game (`games.notes`, `games.is_bookm
 ### Annotation export ✓
 Unreleased (round 5). A game as PGN with `[%eval]` and `[%clk]` comments, NAGs for errors (`$6` inaccuracy, `$2` mistake, `$4` blunder and miss), the best line at each error as a variation and your note; copied to the clipboard or saved in the Downloads folder. Every bookmarked game can be saved as one file.
 
+### Lichess import ✓
+Players can come from chess.com or Lichess (`Player.provider`). The importer works against a small source interface (`ingestion/source.py`: check a username, fetch games since a moment in batches, convert one raw game); `ingestion/chesscom.py` and `ingestion/lichess.py` implement it. Only standard chess from the normal starting position is imported, and games are unique per player. "Classical" is a tempo of its own.
+
 ### Backend test suite ✓
 `backend/tests/` covers the analytics, the recommendation detectors and their evidence, the migrations, the import and analysis pipeline (without network or Stockfish) and the API errors; CI runs it on every push.
 
 ## v1.2 candidates
 
-### Lichess Import
-Support importing games from Lichess via their ndjson API. Unify ingestion under a `Provider` enum so chess.com and Lichess archives are first-class peers in the pipeline. Today everything in `ingestion/` assumes chess.com.
+### Lichess import refinements
+- Use a personal Lichess API token when the user gives one (30 games/s instead of 20; 60 for your own games).
+- Skip runs of empty months on a full import of an old account (today every month since the account was created is one request).
+- Bring the PGN `Termination` header reading (migration 10) in line with Lichess's texts if games ever arrive without the export's `status`.
 
 ## Beyond v1
 

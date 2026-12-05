@@ -5,18 +5,20 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import ColumnElement, case, select
+from sqlalchemy import ColumnElement, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review.db import get_session
-from chess_review.ingestion.chesscom import ChessComClient, ChessComError, PlayerNotFoundError
-from chess_review.models import ImportJob, Player
+from chess_review.ingestion.source import PlayerNotFoundError, SourceError, provider_name
+from chess_review.models import Game, ImportJob, Player
 from chess_review.schemas import (
     CancelImportResponse,
     CreatePlayerRequest,
     ImportStatusResponse,
     PlayerOut,
+    PlayerSummary,
 )
+from chess_review.taskqueue import tasks
 from chess_review.taskqueue.tasks import (
     ACTIVE_JOB_STATUSES,
     import_player_games,
@@ -33,18 +35,19 @@ async def create_player(
     body: CreatePlayerRequest,
     session: AsyncSession = Depends(get_session),
 ) -> Player:
-    """Return the player with this username, creating it if needed.
+    """Return the player with this username at this source (chess.com or
+    Lichess), creating it if needed.
 
-    A new player is only created once chess.com has confirmed the name
-    exists (the same archive-list request the import starts with), so a
-    typo leaves nothing behind:
+    A new player is only created once the source has confirmed the name
+    exists (the same request the import starts with), so a typo leaves
+    nothing behind:
 
-    * unknown or closed chess.com account: 422 with a readable ``detail``;
-    * chess.com unreachable: 502 with a readable ``detail``, unless
+    * unknown or closed account: 422 with a readable ``detail``;
+    * source unreachable: 502 with a readable ``detail``, unless
       ``allow_unverified`` is set (the user chose to continue anyway).
 
     A player that is already in the database is returned without asking
-    chess.com.
+    the source. The same name at the two sources is two players.
     """
     lower = body.username.lower()
     stmt = select(Player).where(
@@ -55,15 +58,18 @@ async def create_player(
     if player:
         return player
 
-    client = ChessComClient()
+    client = tasks.source_for(body.provider)
     try:
         await client.check_player(body.username)
     except PlayerNotFoundError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    except ChessComError as e:
+    except SourceError as e:
         if not body.allow_unverified:
             raise HTTPException(status_code=502, detail=str(e)) from e
-        logger.warning("Creating player %s without a chess.com check: %s", body.username, e)
+        logger.warning(
+            "Creating player %s without a %s check: %s",
+            body.username, provider_name(body.provider), e,
+        )
     finally:
         await client.close()
 
@@ -76,6 +82,42 @@ async def create_player(
     await session.commit()
     await session.refresh(player)
     return player
+
+
+@router.get("", response_model=list[PlayerSummary])
+async def list_players(
+    session: AsyncSession = Depends(get_session),
+) -> list[PlayerSummary]:
+    """Every player in the database with its source, number of stored and
+    analysed games and last import, most recently imported first (players
+    never imported last). For switching between accounts without typing
+    the name again or starting an import."""
+    counts = (
+        select(
+            Game.player_id.label("pid"),
+            func.count().label("games"),
+            func.count(Game.analyzed_at).label("analyzed"),
+        )
+        .group_by(Game.player_id)
+        .subquery()
+    )
+    rows = (await session.execute(
+        select(Player, counts.c.games, counts.c.analyzed)
+        .outerjoin(counts, counts.c.pid == Player.id)
+        .order_by(
+            Player.last_imported_at.is_(None),
+            Player.last_imported_at.desc(),
+            Player.username_lower,
+        )
+    )).all()
+    return [
+        PlayerSummary(
+            id=p.id, provider=p.provider, username=p.username,
+            last_imported_at=p.last_imported_at,
+            game_count=int(games or 0), analyzed_count=int(analyzed or 0),
+        )
+        for p, games, analyzed in rows
+    ]
 
 
 @router.get("/{player_id}", response_model=PlayerOut)
@@ -112,8 +154,8 @@ async def start_import(
     Only one import/reanalysis job per player runs at a time: if one is
     pending or running, its id is returned with ``started: false`` and
     nothing new is started (so ``full`` is ignored then). ``full=true``
-    re-reads every chess.com archive month instead of only those since the
-    previous import.
+    re-reads the player's whole history at the source instead of only what
+    is new since the previous import.
     """
     stmt = select(Player).where(Player.id == player_id)
     result = await session.execute(stmt)

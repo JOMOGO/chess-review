@@ -1,13 +1,15 @@
-"""Parsing of chess.com ``TimeControl`` strings.
+"""Parsing of stored ``time_control`` strings.
 
-chess.com writes the PGN ``TimeControl`` header as:
+They are in chess.com's notation (the PGN ``TimeControl`` header there;
+the Lichess importer writes the same notation from the game's clock):
 
 * ``"600"``       -- 600 seconds per player, no increment;
 * ``"180+2"``     -- 180 seconds plus a 2-second increment per move;
 * ``"1/86400"``   -- daily (correspondence): one move per 86400 seconds.
   There is no starting time to compare a clock with.
 
-The importer stores ``"?"`` when the header is missing.
+The importer stores ``"?"`` when the header is missing (and ``"-"`` for a
+Lichess game without any clock).
 """
 
 from collections.abc import Sequence
@@ -40,16 +42,29 @@ def parse_time_control(raw: str | None) -> TimeControl | None:
     return TimeControl(base_seconds=base, increment_seconds=int(inc_text) if sep else 0)
 
 
-def move_times(clocks: Sequence[int | None], time_control: str | None) -> list[int | None]:
+def move_times(
+    clocks: Sequence[int | None],
+    time_control: str | None,
+    *,
+    clock_starts_after_first_move: bool = False,
+) -> list[int | None]:
     """Time spent on each move, in milliseconds, from the clock readings.
 
     ``clocks[i]`` is the mover's clock (ms) right after ply ``i + 1``, as
-    chess.com writes it in ``%clk``: the increment of that move is already
-    added. White moves on even indexes, black on odd ones. The time spent on
-    a move is the mover's previous reading plus the increment minus this
-    reading; the previous reading of a side's first move is the starting
-    time (chess.com shows the full starting time plus the increment after a
-    first move played at once, so this gives 0 or the few seconds it took).
+    chess.com and Lichess write it in ``%clk``: the increment of that move
+    is already added. White moves on even indexes, black on odd ones. The
+    time spent on a move is the mover's previous reading plus the increment
+    minus this reading; the previous reading of a side's first move is the
+    starting time (chess.com shows the full starting time plus the
+    increment after a first move played at once, so this gives 0 or the few
+    seconds it took).
+
+    ``clock_starts_after_first_move`` is the Lichess convention (assumed,
+    the API documentation does not describe it): the clocks only start
+    running after each side's first move and no increment is added for it,
+    so the first reading of each side is the starting time. Such a first
+    move counts as 0 ms spent (whatever is below the starting time counts as
+    spent; a reading above starting time plus increment is ``None``).
 
     ``None`` for a move when its own reading or the side's previous reading
     is missing, and for every move when the time control has no running
@@ -64,6 +79,12 @@ def move_times(clocks: Sequence[int | None], time_control: str | None) -> list[i
     inc_ms = tc.increment_seconds * 1000
     out: list[int | None] = []
     for i, clock in enumerate(clocks):
+        if i < 2 and clock_starts_after_first_move:
+            if clock is None or clock > start_ms + inc_ms:
+                out.append(None)
+            else:
+                out.append(max(0, start_ms - clock))
+            continue
         previous = clocks[i - 2] if i >= 2 else start_ms
         if clock is None or previous is None:
             out.append(None)

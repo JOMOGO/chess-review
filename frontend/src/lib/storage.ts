@@ -1,12 +1,17 @@
+import type { Provider } from '../api/client'
+
 const PLAYER_KEY = 'chess_review_player'
 const IMPORT_KEY = 'chess_review_import'
 const IMPORT_EVENT = 'chess-review-import-changed'
 const TOAST_VISIBLE_KEY = 'chess_review_toast_visible'
 const PLAYER_EVENT = 'chess-review-player-changed'
 
-interface StoredPlayer {
+export interface StoredPlayer {
   id: string
   username: string
+  // 'chesscom' or 'lichess'. Players stored before Lichess import existed
+  // have none: treat a missing provider as chess.com (lib/provider.ts::toProvider).
+  provider?: Provider
 }
 
 export interface StoredImport {
@@ -30,7 +35,11 @@ export function getStoredPlayer(): StoredPlayer | null {
 
 export function setStoredPlayer(player: StoredPlayer): void {
   const current = getStoredPlayer()
-  if (current?.id === player.id && current.username === player.username) return
+  if (
+    current?.id === player.id
+    && current.username === player.username
+    && current.provider === player.provider
+  ) return
   localStorage.setItem(PLAYER_KEY, JSON.stringify(player))
   window.dispatchEvent(new Event(PLAYER_EVENT))
 }

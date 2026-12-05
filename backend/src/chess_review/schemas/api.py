@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, StrictBool, StrictInt, field_validator
+from pydantic import BaseModel, StrictBool, StrictInt, ValidationInfo, field_validator
 
 
 class HealthResponse(BaseModel):
@@ -31,31 +31,36 @@ class EngineRetryResponse(BaseModel):
     engine_error: str | None = None
 
 
-# Shape only: the name becomes part of a chess.com URL, so whitespace,
-# slashes and the like are refused. Deliberately lenient otherwise; whether
-# the account exists is chess.com's call (checked before the player is
-# created).
+# Shape only: the name becomes part of a URL at the source, so whitespace,
+# slashes and the like are refused. Deliberately lenient otherwise (chess.com
+# and Lichess names both fit); whether the account exists is the source's
+# call (checked before the player is created).
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,50}$")
+
+_SOURCE_NAMES = {"chesscom": "chess.com", "lichess": "Lichess"}
 
 
 class CreatePlayerRequest(BaseModel):
-    # Only chess.com is supported; anything else is a 422.
-    provider: Literal["chesscom"] = "chesscom"
+    # Where the games come from; anything else is a 422.
+    provider: Literal["chesscom", "lichess"] = "chesscom"
     username: str
-    # Create the player even though chess.com could not be reached to check
-    # the name (the user chose to continue). An unknown name is still refused
-    # whenever chess.com does answer.
+    # Create the player even though the source could not be reached to
+    # check the name (the user chose to continue). An unknown name is still
+    # refused whenever the source does answer.
     allow_unverified: bool = False
 
     @field_validator("username")
     @classmethod
-    def _username_shape(cls, value: str) -> str:
+    def _username_shape(cls, value: str, info: ValidationInfo) -> str:
+        # ``provider`` is declared first, so it is validated already (absent
+        # from ``info.data`` when it was refused).
+        source = _SOURCE_NAMES.get(str(info.data.get("provider", "chesscom")), "chess.com")
         value = value.strip()
         if not value:
-            raise ValueError("Enter a chess.com username.")
+            raise ValueError(f"Enter a {source} username.")
         if not USERNAME_RE.fullmatch(value):
             raise ValueError(
-                "A chess.com username has only letters, digits, '_' and '-' "
+                f"A {source} username has only letters, digits, '_' and '-' "
                 "(no spaces), and at most 50 characters."
             )
         return value
@@ -71,6 +76,19 @@ class PlayerOut(BaseModel):
     total_games_imported: int
 
     model_config = {"from_attributes": True}
+
+
+class PlayerSummary(BaseModel):
+    """``GET /api/players``: a player in the database, for switching
+    between accounts on the import page."""
+
+    id: uuid.UUID
+    provider: str
+    username: str
+    last_imported_at: datetime | None
+    # Games stored for the player (counted, not the stored total).
+    game_count: int
+    analyzed_count: int
 
 
 class ImportStatusResponse(BaseModel):

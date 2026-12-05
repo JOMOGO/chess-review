@@ -8,6 +8,7 @@ import {
 import QueryError from '../components/QueryError'
 import { setStoredImport } from '../lib/storage'
 import { useStoredPlayer } from '../lib/usePlayerData'
+import { providerName } from '../lib/provider'
 
 const DEPTH_MIN = 8
 const DEPTH_MAX = 30
@@ -398,7 +399,7 @@ function CheckForGames() {
       {player ? (
         <>
           <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
-            Chess Review checks chess.com for new games of <strong>{player.username}</strong> each
+            Chess Review checks {providerName(player.provider)} for new games of <strong>{player.username}</strong> each
             time it starts. Check again now:
           </p>
           <div className="flex items-center gap-3 flex-wrap">

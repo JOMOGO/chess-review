@@ -1,9 +1,10 @@
 """The player's own rating over time, one series per tempo.
 
-chess.com keeps a separate rating per tempo (bullet, blitz, rapid and daily
-are separate pools), so the series are never mixed or averaged. The rating
-of a game is the player's rating stored with it, which chess.com writes
-*after* the game; the first point of a range is therefore the rating after
+chess.com and Lichess keep a separate rating per tempo (bullet, blitz,
+rapid, classical and daily are separate pools), so the series are never
+mixed or averaged. The rating of a game is the player's rating stored with
+it, the rating *after* the game (chess.com writes that one; for Lichess the
+importer adds the game's rating change to the rating before it); the first point of a range is therefore the rating after
 the first game in it, and the change over the range is last minus first.
 Every game with a rating counts, analysed or not (the rating needs no
 analysis).

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { useAnalysisCoverage } from '../lib/usePlayerData'
+import { useAnalysisCoverage, usePlayerProvider } from '../lib/usePlayerData'
+import { providerName } from '../lib/provider'
 
 /**
  * What an analysis page shows when its (successful) query came back empty.
@@ -17,6 +18,7 @@ export default function AnalysisEmpty({
 }) {
   const { totalGames, analyzedGames, importRunning, isLoading, isError } =
     useAnalysisCoverage(playerId)
+  const provider = usePlayerProvider(playerId)
 
   if (isLoading) return null
   // Can't tell why: fall back to the page's own message.
@@ -27,7 +29,8 @@ export default function AnalysisEmpty({
   if (totalGames === 0) {
     return importRunning ? (
       <Muted>
-        Your games are still being downloaded from chess.com. This page fills
+        Your games are still being downloaded
+        {provider ? ` from ${providerName(provider)}` : ''}. This page fills
         in once they have been analyzed.
       </Muted>
     ) : (

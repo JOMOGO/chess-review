@@ -18,7 +18,7 @@ import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
-import { formatClock, formatSpent } from '../lib/format'
+import { formatClock, formatSpent, timeClassLabel } from '../lib/format'
 
 export default function TimePressure() {
   const { id } = useParams<{ id: string }>()
@@ -86,7 +86,7 @@ export default function TimePressure() {
           }}
         >
           {CLOCKED_TIME_CLASSES.map((tc) => (
-            <option key={tc} value={tc}>{tc}</option>
+            <option key={tc} value={tc}>{timeClassLabel(tc)}</option>
           ))}
         </select>
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>

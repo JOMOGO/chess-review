@@ -17,12 +17,14 @@ export default function SegmentedControl<T extends string | number>({
   onChange,
   label,
   size = 'sm',
+  disabled = false,
 }: {
   options: SegmentOption<T>[]
   value: T
   onChange: (value: T) => void
   label: string
   size?: 'sm' | 'md'
+  disabled?: boolean
 }) {
   const group = size === 'md'
     ? 'inline-flex rounded-lg border overflow-hidden'
@@ -37,8 +39,9 @@ export default function SegmentedControl<T extends string | number>({
             key={String(o.value)}
             type="button"
             aria-pressed={active}
+            disabled={disabled}
             onClick={() => onChange(o.value)}
-            className={`${button} ${active ? 'font-semibold' : ''}`}
+            className={`${button} ${active ? 'font-semibold' : ''} disabled:opacity-50 disabled:cursor-not-allowed`}
             style={{
               background: active ? 'var(--accent-bg)' : 'transparent',
               color: active ? 'var(--on-accent)' : 'var(--text-secondary)',

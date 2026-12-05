@@ -1435,6 +1435,7 @@ _SLOWER_CONTROL = {
     "bullet": "Try a slower time control (blitz)",
     "blitz": "Try a slower time control (rapid)",
     "rapid": "Try a longer rapid control (for example 30 minutes)",
+    "classical": "Try a longer classical control, or one with a larger increment",
 }
 
 

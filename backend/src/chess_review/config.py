@@ -58,6 +58,9 @@ class Settings(BaseSettings):
 
     # chess.com
     chesscom_user_agent: str = f"chess-review/{__version__}"
+    # Lichess asks every client to name itself in the User-Agent (an
+    # application name is enough; no contact details are sent).
+    lichess_user_agent: str = f"chess-review/{__version__} (desktop game review app)"
 
     # Server
     host: str = "127.0.0.1"

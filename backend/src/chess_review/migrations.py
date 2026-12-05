@@ -1035,6 +1035,41 @@ async def _step14_add_practice_attempts_table(conn: AsyncConnection) -> str:
     return "table already present" if existed else "table created"
 
 
+# --- step 15 -------------------------------------------------------------------
+
+# Literal DDL (never user input), matching the ``Index`` in ``Game``.
+_STEP15_DROP = "DROP INDEX IF EXISTS ix_games_provider_id"
+_STEP15_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_games_player_provider_id "
+    "ON games (player_id, provider, provider_game_id)"
+)
+
+
+async def _step15_unique_games_per_player(conn: AsyncConnection) -> str:
+    """Make a game unique per player instead of globally.
+
+    The old unique index on ``(provider, provider_game_id)`` let a game
+    between two followed players belong only to whoever was imported first;
+    the other player's import counted it as "already stored". The new index
+    is on ``(player_id, provider, provider_game_id)``, which every existing
+    database already satisfies (it is weaker), so no row changes. Games the
+    second player missed come in with that player's next full import.
+    """
+    present = bool((await conn.execute(text("PRAGMA table_info(games)"))).all())
+    if not present:
+        return "no games table"
+    had_old = bool((await conn.execute(text(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'ix_games_provider_id'"
+    ))).first())
+    await conn.execute(text(_STEP15_INDEX))
+    await conn.execute(text(_STEP15_DROP))
+    logger.info(
+        "Migration 15: games unique per player (old global index %s)",
+        "dropped" if had_old else "was not there",
+    )
+    return "per-player unique index ensured" + (", global index dropped" if had_old else "")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1050,6 +1085,7 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (12, "redetect-motifs", _step12_redetect_motifs),
     (13, "add-game-notes-and-bookmarks", _step13_add_game_notes_and_bookmarks),
     (14, "add-practice-attempts-table", _step14_add_practice_attempts_table),
+    (15, "unique-games-per-player", _step15_unique_games_per_player),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

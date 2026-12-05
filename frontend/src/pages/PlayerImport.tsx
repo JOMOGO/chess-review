@@ -1,41 +1,65 @@
 import { useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { useMutation } from '@tanstack/react-query'
-import { createPlayer, isApiError, startImport, USERNAME_PATTERN } from '../api/client'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  createPlayer, isApiError, listPlayers, startImport, USERNAME_PATTERN,
+  type PlayerSummary, type Provider,
+} from '../api/client'
 import { setStoredPlayer, setStoredImport } from '../lib/storage'
 import { useStoredPlayer } from '../lib/usePlayerData'
+import { isProvider, providerName, PROVIDERS, toProvider } from '../lib/provider'
+import { formatDate } from '../lib/format'
+import SegmentedControl from '../components/SegmentedControl'
+import QueryError from '../components/QueryError'
 
 // Set by the dashboard when the stored player turned out to be gone from
-// the database (it then clears the stored player and comes here).
+// the database (it then clears the stored player and comes here). The
+// provider is absent for players stored before Lichess import existed.
 interface ImportPageState {
   playerGone?: boolean
   username?: string
+  provider?: string
 }
+
+const SOURCE_OPTIONS = PROVIDERS.map((p) => ({ value: p, label: providerName(p) }))
 
 export default function PlayerImport() {
   const location = useLocation()
   const navState = (location.state ?? null) as ImportPageState | null
+  const navProvider = navState?.provider
+  const goneProvider = isProvider(navProvider) ? navProvider : null
   const current = useStoredPlayer()
+  const [provider, setProvider] = useState<Provider>(() => goneProvider ?? 'chesscom')
   const [username, setUsername] = useState(() => navState?.username ?? '')
-  // A problem with the name itself (shape, or unknown on chess.com).
+  // A problem with the name itself (shape, or unknown/closed at the source).
   const [fieldError, setFieldError] = useState<string | null>(null)
-  // chess.com could not be reached to check the name: the user may go on.
+  // The source could not be reached to check the name: the user may go on.
   const [unverified, setUnverified] = useState<string | null>(null)
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const source = providerName(provider)
 
-  // Nothing is stored until chess.com has confirmed the name (or the user
+  // Nothing is stored until the source has confirmed the name (or the user
   // chose to go on without that check) and the import has started, so a
   // typo leaves nothing behind.
   const importMutation = useMutation({
-    mutationFn: async ({ name, allowUnverified }: { name: string; allowUnverified: boolean }) => {
-      const player = await createPlayer(name, { allowUnverified })
+    mutationFn: async ({ name, chosen, allowUnverified }: {
+      name: string
+      chosen: Provider
+      allowUnverified: boolean
+    }) => {
+      const player = await createPlayer(name, { provider: chosen, allowUnverified })
       const { job_id } = await startImport(player.id)
-      setStoredPlayer({ id: player.id, username: player.username })
+      setStoredPlayer({ id: player.id, username: player.username, provider: toProvider(player.provider) })
       setStoredImport({ playerId: player.id, jobId: job_id })
       return player
     },
     onSuccess: (player) => {
       navigate(`/players/${player.id}`)
+    },
+    // Also after a failed start: the player may have been created already.
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['players'] })
     },
     onError: (e) => {
       if (isApiError(e, 422)) setFieldError(e.message)
@@ -43,21 +67,25 @@ export default function PlayerImport() {
     },
   })
 
-  const submit = (allowUnverified = false) => {
-    const name = username.trim()
+  const clearMessages = () => {
     setFieldError(null)
     setUnverified(null)
+  }
+
+  const submit = (allowUnverified = false) => {
+    const name = username.trim()
+    clearMessages()
     if (!name) return
     if (!USERNAME_PATTERN.test(name)) {
       setFieldError(
-        "A chess.com username has only letters, digits, '_' and '-' (no spaces).",
+        `A ${source} username has only letters, digits, '_' and '-' (no spaces).`,
       )
       return
     }
-    importMutation.mutate({ name, allowUnverified })
+    importMutation.mutate({ name, chosen: provider, allowUnverified })
   }
 
-  // Errors other than "unknown name" / "chess.com unreachable", e.g. the
+  // Errors other than "unknown name" / "source unreachable", e.g. the
   // backend itself failing.
   const otherError = importMutation.isError
     && !isApiError(importMutation.error, 422)
@@ -70,28 +98,43 @@ export default function PlayerImport() {
       <div className="text-6xl mb-4">♚</div>
       <h1 className="text-4xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>Chess Review</h1>
       <p className="mb-8" style={{ color: 'var(--text-secondary)' }}>
-        Analyze your chess.com games and find systemic weaknesses
+        Analyze your chess.com or Lichess games and find systemic weaknesses
       </p>
 
       {navState?.playerGone && (
         <p className="mb-4 text-sm max-w-md text-center" style={{ color: 'var(--text-secondary)' }}>
-          The player you used last is no longer in the local database. Enter a
-          chess.com username to import your games again.
+          The player you used last is no longer in the local database. Enter
+          {goneProvider ? ` a ${providerName(goneProvider)}` : ' the'} username
+          to import your games again.
         </p>
       )}
+
+      <div className="mb-3">
+        <SegmentedControl
+          label="Where your games are"
+          size="md"
+          options={SOURCE_OPTIONS}
+          value={provider}
+          disabled={importMutation.isPending}
+          onChange={(p) => {
+            setProvider(p)
+            clearMessages()
+            importMutation.reset()
+          }}
+        />
+      </div>
 
       <div className="flex gap-3 mb-2">
         <input
           type="text"
-          aria-label="chess.com username"
+          aria-label={`${source} username`}
           aria-invalid={fieldError ? true : undefined}
           aria-describedby={fieldError ? 'player-import-error' : undefined}
-          placeholder="chess.com username"
+          placeholder={`${source} username`}
           value={username}
           onChange={(e) => {
             setUsername(e.target.value)
-            setFieldError(null)
-            setUnverified(null)
+            clearMessages()
           }}
           onKeyDown={(e) => e.key === 'Enter' && submit()}
           className={`px-4 py-2.5 rounded-lg border focus:outline-none w-72 ${
@@ -110,7 +153,7 @@ export default function PlayerImport() {
           className="px-6 py-2.5 bg-indigo-600 text-white rounded-lg font-medium
                      hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          {importMutation.isPending ? 'Checking chess.com…' : 'Import & Analyze'}
+          {importMutation.isPending ? `Checking ${source}…` : 'Import & Analyze'}
         </button>
       </div>
 
@@ -121,8 +164,8 @@ export default function PlayerImport() {
           <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-left">
             <p className="text-amber-400">⚠ {unverified}</p>
             <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
-              The username could not be checked. You can continue anyway; if it
-              doesn&apos;t exist, the import will say so.
+              The username could not be checked on {source}. You can continue
+              anyway; if it doesn&apos;t exist, the import will say so.
             </p>
             <button
               onClick={() => submit(true)}
@@ -148,6 +191,92 @@ export default function PlayerImport() {
           ← Back to {current.username}
         </Link>
       )}
+
+      <KnownPlayers currentId={current?.id} />
     </div>
+  )
+}
+
+// The players already in the local database. Opening one makes it the
+// active player and shows its dashboard; it does not start an import
+// (Force import on the dashboard does that).
+function KnownPlayers({ currentId }: { currentId: string | undefined }) {
+  const query = useQuery({ queryKey: ['players'], queryFn: listPlayers })
+
+  if (query.isLoading) {
+    return (
+      <p className="mt-10 text-xs" style={{ color: 'var(--text-muted)' }}>Loading players…</p>
+    )
+  }
+  if (query.isError) {
+    return (
+      <div className="mt-10 w-full max-w-md">
+        <QueryError
+          compact
+          message="Could not load the players in this app."
+          error={query.error}
+          onRetry={() => query.refetch()}
+        />
+      </div>
+    )
+  }
+  const players = query.data ?? []
+  if (players.length === 0) return null
+
+  return (
+    <section className="mt-10 w-full max-w-md" aria-labelledby="known-players-heading">
+      <h2
+        id="known-players-heading"
+        className="text-xs uppercase tracking-wide mb-2"
+        style={{ color: 'var(--text-muted)' }}
+      >
+        Players in this app
+      </h2>
+      <ul className="space-y-1.5">
+        {players.map((p) => (
+          <li key={p.id}>
+            <KnownPlayerRow player={p} isCurrent={p.id === currentId} />
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}
+
+function KnownPlayerRow({ player, isCurrent }: { player: PlayerSummary; isCurrent: boolean }) {
+  const provider = toProvider(player.provider)
+  const games = `${player.game_count.toLocaleString()} game${player.game_count === 1 ? '' : 's'}`
+  const analyzed = player.game_count > 0 ? ` · ${player.analyzed_count.toLocaleString()} analyzed` : ''
+  const lastImport = player.last_imported_at
+    ? `last import ${formatDate(player.last_imported_at)}`
+    : 'not imported yet'
+  return (
+    <Link
+      to={`/players/${player.id}`}
+      onClick={() => setStoredPlayer({ id: player.id, username: player.username, provider })}
+      aria-current={isCurrent ? 'true' : undefined}
+      className="block rounded-lg border px-3 py-2 hover:border-indigo-500 transition-colors"
+      style={{
+        background: 'var(--bg-card)',
+        borderColor: isCurrent ? 'var(--focus-ring)' : 'var(--border)',
+      }}
+    >
+      <span className="flex items-baseline justify-between gap-2">
+        <span className="truncate text-sm" style={{ color: 'var(--text-primary)' }}>
+          {player.username}{' '}
+          <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+            <span className="sr-only">on </span>{providerName(provider)}
+          </span>
+        </span>
+        {isCurrent && (
+          <span className="text-xs flex-shrink-0" style={{ color: 'var(--text-secondary)' }}>
+            current
+          </span>
+        )}
+      </span>
+      <span className="block text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+        {games}{analyzed} · {lastImport}
+      </span>
+    </Link>
   )
 }

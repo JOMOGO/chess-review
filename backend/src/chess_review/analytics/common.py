@@ -29,15 +29,17 @@ CPL_CAP = 1000
 
 DECIDED_RESULTS = ("win", "draw", "loss")
 
-# The values chess.com puts in ``time_class`` (and so in ``Game.time_class``).
-# chess.com has no "classical": its slowest live games are "rapid".
-TimeClass = Literal["bullet", "blitz", "rapid", "daily"]
-TIME_CLASSES: tuple[TimeClass, ...] = ("bullet", "blitz", "rapid", "daily")
+# The values in ``Game.time_class``: chess.com's ``time_class`` names, which
+# the Lichess importer maps its speeds onto (ultraBullet -> bullet,
+# correspondence -> daily, see ``ingestion/lichess.py``). "classical" only
+# comes from Lichess: chess.com's slowest live games are "rapid".
+TimeClass = Literal["bullet", "blitz", "rapid", "classical", "daily"]
+TIME_CLASSES: tuple[TimeClass, ...] = ("bullet", "blitz", "rapid", "classical", "daily")
 # Tempos played on a running clock. Daily games have a clock per move (days),
 # so clock-based analyses (time pressure) and session/hour-based ones (tilt,
 # time of day) leave them out.
-ClockedTimeClass = Literal["bullet", "blitz", "rapid"]
-CLOCKED_TIME_CLASSES: tuple[ClockedTimeClass, ...] = ("bullet", "blitz", "rapid")
+ClockedTimeClass = Literal["bullet", "blitz", "rapid", "classical"]
+CLOCKED_TIME_CLASSES: tuple[ClockedTimeClass, ...] = ("bullet", "blitz", "rapid", "classical")
 
 
 def time_class_filter(time_class: str | None) -> list[Any]:

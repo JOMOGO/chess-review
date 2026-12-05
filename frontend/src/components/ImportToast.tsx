@@ -9,6 +9,8 @@ import {
 import type { StoredImport } from '../lib/storage'
 import { invalidatePlayerData } from '../lib/refresh'
 import { tint } from '../lib/palette'
+import { providerName } from '../lib/provider'
+import { usePlayerProvider } from '../lib/usePlayerData'
 
 // While a job runs, refresh what's on screen at a calm pace instead of on
 // every 1-second poll: game counts and lists at most every 10 s (only when
@@ -119,6 +121,11 @@ export default function ImportToast() {
 
   const status = query.data
   const health = healthQuery.data
+
+  // The source of the job's player (not necessarily the active one), named
+  // in the texts below once known.
+  const jobProvider = usePlayerProvider(stored?.playerId ?? finished?.playerId)
+  const source = jobProvider ? providerName(jobProvider) : null
 
   // Once a retry got the engine running, the backend queues analysis of the
   // games that were waiting for it. Show that job like any other.
@@ -348,18 +355,18 @@ export default function ImportToast() {
       {/* Pending */}
       {stored && !status && (
         <div className="text-white text-sm font-medium flex items-center gap-1.5">
-          ♟ Connecting to chess.com...
+          ♟ {source ? `Connecting to ${source}...` : 'Connecting...'}
         </div>
       )}
 
       {/* Active job */}
       {isActive && (
         <>
-          {/* Step 1: Download games from chess.com */}
+          {/* Step 1: Download games from the player's source */}
           <StepBlock
             icon="♟"
             title="Download games"
-            subtitle="Fetching from chess.com"
+            subtitle={source ? `Fetching from ${source}` : 'Fetching games'}
             current={status!.imported_games}
             total={status!.total_games}
             active={!!importing}
@@ -531,7 +538,7 @@ export default function ImportToast() {
               <div className="flex items-center gap-1.5 text-sm font-medium">
                 <span aria-hidden>✓</span> Up to date
               </div>
-              <p className="text-xs mt-0.5">No new games on chess.com</p>
+              <p className="text-xs mt-0.5">{source ? `No new games on ${source}` : 'No new games'}</p>
             </>
           ) : (
             <>

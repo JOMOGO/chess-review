@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections import Counter
 from contextlib import aclosing
 import time
 import uuid as uuid_mod
@@ -26,8 +27,11 @@ from chess_review.analysis.game_classification import (
 from chess_review.config import settings
 from chess_review.db import async_session, optimize_database
 from chess_review.engine.analysis_orchestrator import TERMINAL_ENGINE
+from chess_review.ingestion import pgn_parser
 from chess_review.ingestion.chesscom import ChessComClient, Month, archive_month
-from chess_review.ingestion.pgn_parser import chesscom_game_id, parse_chesscom_game
+from chess_review.ingestion.lichess import LichessClient
+from chess_review.ingestion.pgn_parser import GameSkipped
+from chess_review.ingestion.source import LICHESS, GameSource, provider_name
 from chess_review.models import (
     Game,
     GameMove,
@@ -82,11 +86,41 @@ def _incomplete_message(n: int) -> str:
     )
 
 
-def _skipped_months_message(months: Sequence[str]) -> str:
+def _skipped_months_message(months: Sequence[str], source_name: str = "chess.com") -> str:
     return (
-        f"{len(months)} month(s) could not be downloaded from chess.com "
+        f"{len(months)} month(s) could not be downloaded from {source_name} "
         f"({', '.join(months)}); they will be retried on the next import."
     )
+
+
+# How each reason a game was not imported reads in the job's note.
+_SKIP_PHRASES: dict[str, str] = {
+    pgn_parser.SKIP_VARIANT: "in another chess variant",
+    pgn_parser.SKIP_SETUP: "from a set-up starting position",
+    pgn_parser.SKIP_ABORTED: "aborted or never started",
+    pgn_parser.SKIP_UNREADABLE: "that could not be read",
+    pgn_parser.SKIP_NOT_PLAYER: "without this player on either side",
+}
+
+
+def skipped_games_message(reasons: Counter[str], variants: Counter[str]) -> str | None:
+    """The job's note about games that were not imported, e.g. "Skipped 3
+    game(s) the analysis can't use: 2 in another chess variant (Chess960);
+    1 from a set-up starting position." None when nothing was skipped."""
+    total = sum(reasons.values())
+    if not total:
+        return None
+    parts: list[str] = []
+    for reason in pgn_parser.SKIP_REASONS:
+        n = reasons.get(reason, 0)
+        if not n:
+            continue
+        text = f"{n} {_SKIP_PHRASES[reason]}"
+        if reason == pgn_parser.SKIP_VARIANT and variants:
+            names = [name for name, _ in variants.most_common(3)]
+            text += f" ({', '.join(names)}{', ...' if len(variants) > 3 else ''})"
+        parts.append(text)
+    return f"Skipped {total} game(s) the analysis can't use: {'; '.join(parts)}."
 
 
 def _job_notes(stats: "_Stats", *, include_incomplete: bool = True) -> list[str]:
@@ -94,14 +128,18 @@ def _job_notes(stats: "_Stats", *, include_incomplete: bool = True) -> list[str]
     if include_incomplete and stats.games_incomplete:
         notes.append(_incomplete_message(stats.games_incomplete))
     if stats.skipped_months:
-        notes.append(_skipped_months_message(stats.skipped_months))
+        notes.append(_skipped_months_message(stats.skipped_months, stats.source_name))
+    skipped = skipped_games_message(stats.reported_skips, stats.reported_variants)
+    if skipped:
+        notes.append(skipped)
     return notes
 
 
 # One import/reanalysis job at a time per player.
 #
 # Why this is enough to stop two jobs analyzing the same game at once: a game
-# only ever belongs to one player (unique provider id), the only code paths
+# row only ever belongs to one player (the unique index is per player: a game
+# between two followed players is stored once for each), the only code paths
 # that analyze games are ``import_and_analyze`` and ``reanalyze_player``,
 # both take this lock *before* choosing which games to analyze and hold it
 # until their analysis queue is fully drained, and everything runs on the one
@@ -123,12 +161,27 @@ def _as_utc(ts: datetime) -> datetime:
     return ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
 
 
-def import_since_month(last_imported_at: datetime | None, *, full: bool) -> Month | None:
-    """First archive month an import fetches; ``None`` means all of them."""
+def import_since(last_imported_at: datetime | None, *, full: bool) -> datetime | None:
+    """Moment from which an import asks the source for games; ``None``
+    means the whole history. chess.com reduces it to its month
+    (:func:`import_since_month`), Lichess uses it as it is."""
     if full or last_imported_at is None:
         return None
-    start = _as_utc(last_imported_at) - _ARCHIVE_OVERLAP
-    return start.year, start.month
+    return _as_utc(last_imported_at) - _ARCHIVE_OVERLAP
+
+
+def import_since_month(last_imported_at: datetime | None, *, full: bool) -> Month | None:
+    """First archive month an import fetches; ``None`` means all of them."""
+    start = import_since(last_imported_at, full=full)
+    return None if start is None else (start.year, start.month)
+
+
+def source_for(provider: str) -> GameSource:
+    """The game source of a player's ``provider`` (chess.com unless it is
+    Lichess: every player created before Lichess existed is chess.com)."""
+    if provider == LICHESS:
+        return LichessClient()
+    return ChessComClient()
 
 
 def import_watermark(now: datetime, skipped_months: Sequence[str]) -> datetime:
@@ -239,6 +292,16 @@ class _Stats:
         self.new_games = 0
         # "YYYY/MM" archive months that could not be downloaded.
         self.skipped_months: list[str] = []
+        # Shown in messages ("chess.com", "Lichess").
+        self.source_name = "chess.com"
+        # Games not imported, per reason (``pgn_parser.SKIP_REASONS``), and
+        # the variants among them. ``reported_*`` only count the games that
+        # ended after the previous import (all of them in a first or full
+        # import): the overlap re-read on every import must not report the
+        # same game again each time the app opens.
+        self.skipped_games: Counter[str] = Counter()
+        self.reported_skips: Counter[str] = Counter()
+        self.reported_variants: Counter[str] = Counter()
         self.analyzed = 0
         self.total_positions = 0
         self.estimated_total = 0
@@ -279,8 +342,10 @@ async def import_and_analyze(
     """Import games and analyze concurrently.
 
     Analysis starts as soon as the first games are committed to DB,
-    running in parallel with the remaining import. ``full`` re-reads every
-    chess.com archive month instead of only those since the last import.
+    running in parallel with the remaining import. The games come from the
+    player's source (``Player.provider``: chess.com or Lichess). ``full``
+    re-reads the whole history instead of only what is new since the last
+    import.
     """
     pid = uuid_mod.UUID(player_id)
     async with _player_lock(pid):
@@ -295,7 +360,7 @@ async def _import_and_analyze_locked(
     full: bool,
 ) -> None:
     jid = uuid_mod.UUID(job_id)
-    client = ChessComClient()
+    client: GameSource | None = None
     stats = _Stats()
     game_queue: asyncio.Queue[str] = asyncio.Queue()
 
@@ -309,8 +374,11 @@ async def _import_and_analyze_locked(
                 select(ImportJob).where(ImportJob.id == jid)
             )).scalar_one()
             username = player.username
+            provider = player.provider
             job.status = "running"
             await session.commit()
+        client = source_for(provider)
+        stats.source_name = provider_name(provider)
 
         analysis_enabled = bool(getattr(sf_pool, "available", False))
         if analysis_enabled:
@@ -390,7 +458,8 @@ async def _import_and_analyze_locked(
             logger.exception("Failed to update job status")
         raise
     finally:
-        await client.close()
+        if client is not None:
+            await client.close()
 
 
 # Keep old name as alias for the API
@@ -533,7 +602,7 @@ async def _import_games(
     pid: uuid_mod.UUID,
     jid: uuid_mod.UUID,
     username: str,
-    client: ChessComClient,
+    client: GameSource,
     stats: _Stats,
     progress: JobState,
     game_queue: asyncio.Queue[str],
@@ -543,16 +612,19 @@ async def _import_games(
 ) -> None:
     """Download and import games, pushing IDs to the analysis queue.
 
-    Only the archive months since the previous import are fetched (all of
-    them for a first or ``full`` import). They are imported one month at a
-    time, newest first, as ``ChessComClient.iter_months`` hands them out (a
-    few months are downloaded ahead), so the raw JSON of the whole history
-    is never in memory at once. ``total_games`` therefore grows month by
-    month: it counts the games found so far plus the stored games queued
+    ``client`` is the player's game source (``source_for``). Only the games
+    since the previous import are fetched (all of them for a first or
+    ``full`` import). They are imported one batch at a time, newest first,
+    as the source's ``iter_batches`` hands them out (a chess.com month, a
+    chunk of a Lichess month), so the raw JSON of the whole history is
+    never in memory at once. ``total_games`` therefore grows batch by
+    batch: it counts the games found so far plus the stored games queued
     up front.
 
-    Games that are already stored are recognised by their chess.com id
-    without parsing their PGN, and are not queued again. With
+    Games that are already stored for this player are recognised by their
+    id at the source without parsing their PGN, and are not queued again.
+    Games the analysis can't use (another variant, a set-up position, an
+    aborted or unreadable game) are skipped and counted per reason. With
     ``queue_existing`` every stored game of this player that still has no
     analysis (``analyzed_at`` NULL) is queued as well — whether or not its
     month was fetched — so an import also retries failed analyses.
@@ -566,10 +638,15 @@ async def _import_games(
             player_obj = (await session.execute(
                 select(Player).where(Player.id == pid)
             )).scalar_one()
-            since = import_since_month(player_obj.last_imported_at, full=full)
+            provider = player_obj.provider
+            previous_import = (
+                None if full or player_obj.last_imported_at is None
+                else _as_utc(player_obj.last_imported_at)
+            )
+            since = import_since(player_obj.last_imported_at, full=full)
             logger.info(
-                "Fetching games for %s (%s)", username,
-                "all months" if since is None else f"from {since[0]:04d}/{since[1]:02d}",
+                "Fetching %s games for %s (%s)", provider_name(provider), username,
+                "whole history" if since is None else f"since {since:%Y-%m-%d %H:%M} UTC",
             )
 
             unanalyzed: list[uuid_mod.UUID] = []
@@ -602,20 +679,23 @@ async def _import_games(
             fetched = 0
             seen: set[str] = set()
 
-            # aclosing: when the import stops early (cancelled), the months
+            # aclosing: when the import stops early (cancelled), the batches
             # still downloading ahead are stopped at once.
-            async with aclosing(client.iter_months(username, since)) as months:
-                async for month in months:
-                    if month.games is None:
-                        stats.skipped_months.insert(0, month.label)  # oldest first
+            async with aclosing(client.iter_batches(username, since)) as batches:
+                async for batch in batches:
+                    if batch.games is None:
+                        if batch.label not in stats.skipped_months:
+                            stats.skipped_months.insert(0, batch.label)  # oldest first
                         continue
-                    fetched += len(month.games)
-                    # Recognise stored games by id (no PGN parsing). Global
-                    # lookup: the unique index is (provider, provider_game_id).
-                    game_ids = [chesscom_game_id(raw) for raw in month.games]
-                    stored_ids = await _stored_game_ids(session, game_ids)
+                    fetched += len(batch.games)
+                    # Recognise stored games by id (no PGN parsing), for this
+                    # player: the unique index is (player_id, provider,
+                    # provider_game_id), so a game between two followed
+                    # players is stored for each of them.
+                    game_ids = [client.game_id(raw) for raw in batch.games]
+                    stored_ids = await _stored_game_ids(session, pid, provider, game_ids)
                     new_raw: list[dict[str, Any]] = []
-                    for raw, gid_str in zip(month.games, game_ids):
+                    for raw, gid_str in zip(batch.games, game_ids):
                         if gid_str in stored_ids or gid_str in seen:
                             continue
                         seen.add(gid_str)
@@ -624,10 +704,14 @@ async def _import_games(
                     progress.total_items = stats.total_games
 
                     for raw in new_raw:
-                        game_id = await _store_game(session, pid, username, raw, stats, casing)
+                        game_id = await _store_game(
+                            session, pid, username, raw, stats, casing,
+                            client=client, provider=provider,
+                            previous_import=previous_import,
+                        )
                         if game_id is None:
-                            # Not importable (no PGN, player not in it): drop it
-                            # from the total so the download step can reach 100%.
+                            # Skipped (see _store_game): drop it from the
+                            # total so the download step can reach 100%.
                             stats.total_games -= 1
                             progress.total_items = stats.total_games
                             continue
@@ -644,10 +728,18 @@ async def _import_games(
                             logger.info("Imported %d/%d games", stats.imported, stats.total_games)
                             games_since_stats = 0
 
+            skipped_total = sum(stats.skipped_games.values())
             logger.info(
-                "%d fetched games: %d new, %d already stored; %d stored game(s) still needed analysis",
-                fetched, stats.new_games, fetched - stats.new_games, len(unanalyzed),
+                "%d fetched games: %d new, %d skipped, %d already stored; "
+                "%d stored game(s) still needed analysis",
+                fetched, stats.new_games, skipped_total,
+                fetched - stats.new_games - skipped_total, len(unanalyzed),
             )
+            if skipped_total:
+                logger.info(
+                    "Skipped games for %s: %s", username,
+                    ", ".join(f"{k} {v}" for k, v in sorted(stats.skipped_games.items())),
+                )
 
             # Final update. Reaching this line means the import was not
             # aborted, so the watermark may move.
@@ -680,6 +772,25 @@ class _CasingSync:
         self.done = False
 
 
+def _record_skip(
+    stats: _Stats,
+    client: GameSource,
+    raw: dict[str, Any],
+    skipped: GameSkipped,
+    previous_import: datetime | None,
+) -> None:
+    """Count a game that was not imported. It is reported on the job only
+    when it ended after the previous import (or the time is unknown), so
+    the overlap an incremental import re-reads is not reported again."""
+    stats.skipped_games[skipped.reason] += 1
+    ended = client.game_time(raw)
+    if previous_import is None or ended is None or ended >= previous_import:
+        stats.reported_skips[skipped.reason] += 1
+        if skipped.reason == pgn_parser.SKIP_VARIANT and skipped.detail:
+            stats.reported_variants[skipped.detail] += 1
+    logger.debug("Skipped game %s: %s", client.game_id(raw), skipped)
+
+
 async def _store_game(
     session: AsyncSession,
     pid: uuid_mod.UUID,
@@ -687,16 +798,30 @@ async def _store_game(
     raw: dict[str, Any],
     stats: _Stats,
     casing: _CasingSync,
+    *,
+    client: GameSource,
+    provider: str,
+    previous_import: datetime | None = None,
 ) -> uuid_mod.UUID | None:
-    """Parse one chess.com game and add it (positions, game, moves) to the
-    session, uncommitted. Returns the new game's id, or None when the game
-    can't be imported."""
-    parsed = parse_chesscom_game(raw, username)
-    if parsed is None:
+    """Parse one raw game of the player's source and add it (positions,
+    game, moves) to the session, uncommitted. Returns the new game's id, or
+    None when the game is skipped (counted in ``stats``). A game that can't
+    be parsed never fails the import."""
+    try:
+        parsed = client.parse_game(raw, username)
+    except GameSkipped as skipped:
+        _record_skip(stats, client, raw, skipped, previous_import)
+        return None
+    except Exception as e:  # a bug or a shape nobody expected: skip, don't fail
+        logger.exception("Could not parse game %s", client.game_id(raw))
+        _record_skip(
+            stats, client, raw,
+            GameSkipped(pgn_parser.SKIP_UNREADABLE, type(e).__name__), previous_import,
+        )
         return None
 
     # The first game we successfully parse carries the player's canonical
-    # chess.com casing in its [White]/[Black] header. If the stored Player
+    # casing at the source in its [White]/[Black] header. If the stored Player
     # row was created from a lowercase typed username, sync it to the
     # canonical form for display.
     if not casing.done:
@@ -753,7 +878,7 @@ async def _store_game(
                 position_map[pos.fen_key] = pos
 
     game = Game(
-        player_id=pid, provider="chesscom",
+        player_id=pid, provider=provider,
         provider_game_id=parsed["provider_game_id"],
         pgn=parsed["pgn"],
         white_username=parsed["white_username"],
@@ -793,14 +918,18 @@ async def _store_game(
     return game.id
 
 
-async def _stored_game_ids(session: AsyncSession, game_ids: Sequence[str]) -> set[str]:
-    """The subset of chess.com ``provider_game_id``s already in the DB."""
+async def _stored_game_ids(
+    session: AsyncSession, pid: uuid_mod.UUID, provider: str, game_ids: Sequence[str],
+) -> set[str]:
+    """The subset of ``provider_game_id``s already stored for this player
+    (the same game of another followed player does not count)."""
     unique = list(dict.fromkeys(game_ids))
     found: set[str] = set()
     for i in range(0, len(unique), _CHUNK):
         rows = (await session.execute(
             select(Game.provider_game_id).where(
-                Game.provider == "chesscom",
+                Game.player_id == pid,
+                Game.provider == provider,
                 Game.provider_game_id.in_(unique[i:i + _CHUNK]),
             )
         )).scalars().all()

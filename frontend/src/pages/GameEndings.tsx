@@ -16,6 +16,8 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import ResultBadge from '../components/ResultBadge'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
+import { usePlayerProvider } from '../lib/usePlayerData'
+import { providerName } from '../lib/provider'
 import { gameHref, useFromHere, withScope } from '../lib/gameLinks'
 import {
   colorIcon, formatDate, formatUserEval, resultColor, terminationLabel,
@@ -178,6 +180,7 @@ function ListLink({ to, children }: { to: string; children: ReactNode }) {
 
 // (a) How your wins, draws and losses ended.
 function Outcomes({ data, playerId, range, timeClass }: SectionProps) {
+  const provider = usePlayerProvider(playerId)
   return (
     <section className="mb-8">
       <SectionTitle>How your games ended</SectionTitle>
@@ -232,7 +235,8 @@ function Outcomes({ data, playerId, range, timeClass }: SectionProps) {
       </div>
       {data.unknown_reason_games > 0 && (
         <p className="text-xs mt-2" style={{ color: 'var(--text-muted)' }}>
-          {plural(data.unknown_reason_games, 'game')} without a readable reason from chess.com
+          {plural(data.unknown_reason_games, 'game')} without a readable reason
+          {provider ? ` from ${providerName(provider)}` : ''}
           {data.unknown_reason_games === 1 ? ' is' : ' are'} listed as Unknown.
         </p>
       )}

@@ -158,8 +158,9 @@ async def test_insights_endpoints_validate_tempo(
     assert (await http.get(base, params={"time_class": "rapid"})).status_code == 200
     assert (await http.get(base, params={"time_class": "daily"})).status_code == 200
     assert (await http.get(base)).status_code == 200
-    # chess.com has no "classical"; an unknown tempo is an error, not "all".
-    assert (await http.get(base, params={"time_class": "classical"})).status_code == 422
+    # "classical" (Lichess) is a tempo; an unknown one is an error, not "all".
+    assert (await http.get(base, params={"time_class": "classical"})).status_code == 200
+    assert (await http.get(base, params={"time_class": "correspondence"})).status_code == 422
 
 
 async def test_time_pressure_endpoint_takes_only_clocked_tempos(
@@ -172,4 +173,5 @@ async def test_time_pressure_endpoint_takes_only_clocked_tempos(
     body = resp.json()
     assert body["games"] == 2 and body["skipped"]["total"] == 0
     assert (await http.get(base, params={"time_class": "daily"})).status_code == 422
-    assert (await http.get(base, params={"time_class": "classical"})).status_code == 422
+    assert (await http.get(base, params={"time_class": "classical"})).status_code == 200
+    assert (await http.get(base, params={"time_class": "correspondence"})).status_code == 422

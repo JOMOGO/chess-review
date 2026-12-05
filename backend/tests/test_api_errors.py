@@ -130,7 +130,7 @@ async def test_game_list_unreadable_date_is_422(
     ("phase-performance", {"since": "last tuesday"}),
     ("move-times", {"time_class": "daily"}),
     ("game-endings", {"range": "decade"}),
-    ("rating-history", {"time_class": "classical"}),
+    ("rating-history", {"time_class": "correspondence"}),
     ("punishment", {"range": "ALL"}),
 ])
 async def test_insights_reject_out_of_bounds_parameters(
@@ -358,10 +358,10 @@ async def test_malformed_username_is_refused_without_a_request(
     assert await _player_count(session) == 0
 
 
-async def test_only_chesscom_is_a_provider(
+async def test_only_known_sources_are_a_provider(
     http: httpx.AsyncClient, session: AsyncSession, chesscom: respx.MockRouter,
 ) -> None:
-    resp = await _create(http, provider="lichess", username=USER)
+    resp = await _create(http, provider="chess24", username=USER)
     assert resp.status_code == 422
     assert resp.json()["detail"][0]["loc"] == ["body", "provider"]
     assert chesscom.calls.call_count == 0

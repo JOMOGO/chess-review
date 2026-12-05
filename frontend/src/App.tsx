@@ -29,6 +29,7 @@ import {
 } from './lib/storage'
 import { useStoredPlayer } from './lib/usePlayerData'
 import { useTheme } from './lib/useTheme'
+import { providerName } from './lib/provider'
 
 // Module-level so React StrictMode's double mount can't send two requests.
 let autoImportInFlight = false
@@ -36,7 +37,8 @@ let autoImportInFlight = false
 // starting the import; try again once that job has ended.
 let autoImportAfterJob = false
 
-// Pull any new games from chess.com automatically when the app opens. The
+// Pull any new games of the active player from its source (chess.com or
+// Lichess) automatically when the app opens. The
 // backend only fetches the months since the previous import and skips games
 // already in the local DB, so this is cheap when nothing is new. If a job is
 // already running for the player (e.g. the startup re-analysis), the backend
@@ -79,7 +81,7 @@ function useAutoImportOnOpen(ready: boolean) {
             if (path === '/' || path.startsWith(`/players/${saved.id}`)) {
               navigateRef.current('/', {
                 replace: true,
-                state: { playerGone: true, username: saved.username },
+                state: { playerGone: true, username: saved.username, provider: saved.provider },
               })
             }
           }
@@ -213,8 +215,11 @@ function PlayerNav() {
   return (
     <span className="flex items-center gap-3 text-sm">
       <Link to={`/players/${saved.id}`} style={{ color: 'var(--text-secondary)' }}
-        className="hover:opacity-80">
+        className="hover:opacity-80 inline-flex items-baseline gap-1.5">
         {saved.username}
+        <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+          <span className="sr-only">on </span>{providerName(saved.provider)}
+        </span>
       </Link>
       <Link
         to={practicePath}
@@ -228,7 +233,7 @@ function PlayerNav() {
       {pathname !== '/import' && (
         <Link to="/import" style={{ color: 'var(--text-muted)' }}
           className="text-xs hover:text-indigo-400"
-          title="Import or open another chess.com player">
+          title="Import or open another player">
           Switch player
         </Link>
       )}

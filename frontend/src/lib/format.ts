@@ -4,7 +4,24 @@
  * future styling changes only need to touch one place.
  */
 
+import { TIME_CLASSES, type TimeClass } from '../api/client'
+
 export type UserResult = 'win' | 'loss' | 'draw'
+
+/** Readable name of a tempo ("Classical"); anything unknown as is. */
+const TIME_CLASS_LABELS: Record<TimeClass, string> = {
+  bullet: 'Bullet',
+  blitz: 'Blitz',
+  rapid: 'Rapid',
+  classical: 'Classical',
+  daily: 'Daily',
+}
+
+export function timeClassLabel(timeClass: string): string {
+  return (TIME_CLASSES as string[]).includes(timeClass)
+    ? TIME_CLASS_LABELS[timeClass as TimeClass]
+    : timeClass
+}
 
 /** Compact result icon used in game lists. */
 export function resultIcon(result: string): string {

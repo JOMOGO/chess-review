@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useMemo, useId } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
 import GameRow from '../components/GameRow'
+import SourceLink from '../components/SourceLink'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import {
   listGames, TERMINATIONS, type GameListParams, type Termination, type TimeRange,
@@ -14,7 +15,8 @@ const TIME_CLASSES = [
   { value: 'bullet', label: 'Bullet', icon: '⚡' },
   { value: 'blitz', label: 'Blitz', icon: '🔥' },
   { value: 'rapid', label: 'Rapid', icon: '⏱' },
-  // chess.com has no "classical" time class.
+  // Only Lichess games are classical; chess.com has no such time class.
+  { value: 'classical', label: 'Classical', icon: '⌛' },
   { value: 'daily', label: 'Daily', icon: '📅' },
 ]
 
@@ -445,6 +447,9 @@ export default function GameList() {
                 <GameRow
                   key={g.id}
                   large
+                  external={g.source_url
+                    ? <SourceLink url={g.source_url} provider={g.provider} />
+                    : undefined}
                   to={`/games/${g.id}`}
                   from={`/players/${id}/games?${searchParams.toString()}`}
                   userColor={g.user_color}

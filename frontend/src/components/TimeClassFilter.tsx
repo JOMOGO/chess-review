@@ -1,11 +1,9 @@
-import type { TimeClassFilter as TimeClassValue } from '../api/client'
+import { TIME_CLASSES, type TimeClassFilter as TimeClassValue } from '../api/client'
+import { timeClassLabel } from '../lib/format'
 
 const OPTIONS: { value: TimeClassValue; label: string }[] = [
   { value: 'all', label: 'All' },
-  { value: 'bullet', label: 'Bullet' },
-  { value: 'blitz', label: 'Blitz' },
-  { value: 'rapid', label: 'Rapid' },
-  { value: 'daily', label: 'Daily' },
+  ...TIME_CLASSES.map((tc) => ({ value: tc, label: timeClassLabel(tc) })),
 ]
 
 /** Tempo pills; same look as TimeRangeFilter. */

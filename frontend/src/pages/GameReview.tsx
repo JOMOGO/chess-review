@@ -18,6 +18,7 @@ import { beforeMove, isUserError, parsePlyTarget, resolvePly } from '../lib/game
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import ResultBadge from '../components/ResultBadge'
+import SourceLink from '../components/SourceLink'
 import ClassificationBadge from '../components/ClassificationBadge'
 import { CLASS_DESCRIPTIONS, CLASS_ICONS, CLASS_ORDER } from '../lib/classification'
 import { classChartColor, classColor } from '../lib/palette'
@@ -714,6 +715,7 @@ export default function GameReview() {
         >
           {saveMutation.isPending ? 'Saving…' : 'Save annotated PGN'}
         </button>
+        <SourceLink url={game.source_url} provider={game.provider} variant="button" />
       </div>
       {bookmarkMutation.isError && (
         <p className="text-xs mb-2" role="alert" style={{ color: 'var(--text-danger)' }}>

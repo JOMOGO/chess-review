@@ -34,11 +34,11 @@ router = APIRouter(
     dependencies=[Depends(require_player)],
 )
 
-# ``time_class`` (tempo) on every endpoint: one of chess.com's tempos
+# ``time_class`` (tempo) on every endpoint: one of the stored tempos
 # (``analytics.common.TIME_CLASSES``); left out = all tempos together. Any
 # other value is answered with 422 by FastAPI's validation instead of being
 # silently ignored. Time pressure needs a running clock, so it takes only
-# the three live tempos.
+# the live tempos (``CLOCKED_TIME_CLASSES``).
 
 
 # Range tokens supported by every analytics endpoint. ``all`` means no filter.
