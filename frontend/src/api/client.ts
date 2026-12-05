@@ -185,6 +185,7 @@ export function listGames(playerId: string, params?: GameListParams) {
   if (params?.played_from) search.set('played_from', params.played_from);
   if (params?.played_to) search.set('played_to', params.played_to);
   if (params?.analyzed != null) search.set('analyzed', String(params.analyzed));
+  if (params?.bookmarked != null) search.set('bookmarked', String(params.bookmarked));
   if (params?.sort) search.set('sort', params.sort);
   if (params?.order) search.set('order', params.order);
   const qs = search.toString();
@@ -193,6 +194,81 @@ export function listGames(playerId: string, params?: GameListParams) {
 
 export function getGame(gameId: string) {
   return request<GameDetail>(`/games/${gameId}`);
+}
+
+// Changes only the fields given: the note (null or blank removes it, at most
+// GAME_NOTES_MAX_CHARS characters; longer is a 422) and the bookmark.
+export function updateGame(gameId: string, changes: { notes?: string | null; is_bookmarked?: boolean }) {
+  return request<GameUserFields>(`/games/${gameId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(changes),
+  });
+}
+
+/** Same limit as the backend (schemas/api.py::GAME_NOTES_MAX_CHARS). */
+export const GAME_NOTES_MAX_CHARS = 10_000;
+
+// Annotated PGN (evals, clocks, NAGs, the best line at each error, your note).
+export function getAnnotatedPgn(gameId: string) {
+  return request<{ pgn: string; filename: string }>(`/games/${gameId}/annotated-pgn`);
+}
+
+// Saves the annotated PGN in the Downloads folder (the embedded window can't
+// follow a download link); returns where it went.
+export function saveAnnotatedPgn(gameId: string) {
+  return request<SavedFile>(`/games/${gameId}/annotated-pgn/save`, { method: 'POST' });
+}
+
+// Every bookmarked game of the player as one annotated PGN file in Downloads.
+// 404 when there is none.
+export function saveBookmarkedPgn(playerId: string) {
+  return request<SavedFile & { games: number }>(`/players/${playerId}/bookmarks/pgn/save`, {
+    method: 'POST',
+  });
+}
+
+// Practice (backend analytics/practice.py has the rules)
+export interface PracticeFilters {
+  range?: TimeRange;
+  timeClass?: TimeClassFilter;
+  phase?: string;
+  motif?: string;
+  /** Exact opening name. */
+  opening?: string;
+  color?: 'white' | 'black';
+}
+
+function practiceQs(f: PracticeFilters, extra?: string): string {
+  const parts = [rangeQs(f.range), timeClassQs(f.timeClass)];
+  if (f.phase) parts.push(`phase=${encodeURIComponent(f.phase)}`);
+  if (f.motif) parts.push(`motif=${encodeURIComponent(f.motif)}`);
+  if (f.opening) parts.push(`opening=${encodeURIComponent(f.opening)}`);
+  if (f.color) parts.push(`color=${f.color}`);
+  return buildQs(...parts, extra);
+}
+
+export function getPractice(playerId: string, filters: PracticeFilters, limit = 10) {
+  return request<PracticeQueue>(`/players/${playerId}/practice${practiceQs(filters, `limit=${limit}`)}`);
+}
+
+export function getPracticeProgress(playerId: string) {
+  return request<PracticeProgress>(`/players/${playerId}/practice/progress`);
+}
+
+// Is `move` (UCI) a right answer in the position before your move at `ply`?
+// Nothing is stored. 422 when the move is not legal there.
+export function checkPracticeMove(gameId: string, ply: number, move: string) {
+  return request<PracticeCheck>('/practice/check', {
+    method: 'POST',
+    body: JSON.stringify({ game_id: gameId, ply, move }),
+  });
+}
+
+export function recordPracticeAttempt(playerId: string, attempt: PracticeAttemptInput) {
+  return request<{ id: string; attempted_at: string }>(`/players/${playerId}/practice/attempts`, {
+    method: 'POST',
+    body: JSON.stringify(attempt),
+  });
 }
 
 // Live engine analysis of an arbitrary position (powers the interactive
@@ -492,6 +568,8 @@ export interface GameListParams {
   played_from?: string;
   played_to?: string;
   analyzed?: boolean;
+  /** Only bookmarked games (true) or only the others (false). */
+  bookmarked?: boolean;
   sort?: 'played_at' | 'opp_rating' | 'user_rating' | 'ply_count';
   order?: 'asc' | 'desc';
 }
@@ -524,6 +602,8 @@ export interface GameListItem {
   /** Your accuracy (%) and average CPL in the game; null until analysed. */
   accuracy: number | null;
   avg_cpl: number | null;
+  is_bookmarked: boolean;
+  has_notes: boolean;
 }
 
 export interface GameMove {
@@ -566,7 +646,115 @@ export interface GameDetail {
   /** Lichess-style accuracy per colour; null until the game is analysed. */
   accuracy: { white: number | null; black: number | null };
   pgn: string;
+  /** Your own note on the game (null when there is none) and its bookmark. */
+  notes: string | null;
+  is_bookmarked: boolean;
   moves: GameMove[];
+}
+
+export interface GameUserFields {
+  id: string;
+  notes: string | null;
+  is_bookmarked: boolean;
+}
+
+/** A file the backend wrote for you (the Downloads folder). */
+export interface SavedFile {
+  path: string;
+  filename: string;
+}
+
+export type PracticeStatus = 'new' | 'again' | 'review';
+
+export interface PracticeItem {
+  game_id: string;
+  ply: number;
+  /** The position before your move, to show on the board. */
+  fen: string;
+  fen_key: string;
+  user_color: 'white' | 'black';
+  /** The opponent's move that led to the position (null at ply 1). */
+  last_move: { uci: string; san: string } | null;
+  /** What you played in the game. */
+  played: {
+    uci: string;
+    san: string;
+    classification: string;
+    cp_loss: number;
+    eval_before_cp: number;
+    eval_after_cp: number;
+  };
+  /** The stored best move, its main line in SAN (first = best move), and the
+   * piece that has to move and its square (for the hint). */
+  best: { uci: string; san: string; line_san: string[]; piece: string; from_square: string };
+  /** Show only after the puzzle, never before. */
+  motifs: string[];
+  phase: string | null;
+  opening_name: string | null;
+  eco: string | null;
+  played_at: string;
+  time_class: string;
+  opponent: string;
+  opponent_rating: number | null;
+  status: PracticeStatus;
+  attempts: number;
+  last_attempt_at: string | null;
+  last_correct: boolean | null;
+}
+
+export interface PracticeQueue {
+  /** The next due positions, in practice order. */
+  items: PracticeItem[];
+  /** Practice positions within the filters; due now; of those never practised. */
+  total: number;
+  due: number;
+  new: number;
+  /** When the next position that is not due yet comes up. */
+  next_due_at: string | null;
+  /** Whether a move other than the stored best can be checked by the engine now. */
+  engine_check: boolean;
+  engine_note: string | null;
+}
+
+export interface PracticeCheck {
+  correct: boolean;
+  /** best: the stored best move; mate: mates at once; alternative: the engine
+   * finds it about as good; wrong. */
+  verdict: 'best' | 'mate' | 'alternative' | 'wrong';
+  judged_by: 'stored' | 'engine';
+  /** Why only the stored best move counted (engine off, job running). */
+  engine_note: string | null;
+  move_uci: string;
+  move_san: string;
+  best_uci: string | null;
+  best_san: string | null;
+  /** How much worse than the best move by the engine (cp); null when not checked. */
+  loss_cp: number | null;
+}
+
+export interface PracticeAttemptInput {
+  game_id: string;
+  ply: number;
+  /** Right with the first move. */
+  correct: boolean;
+  /** Moves played before it was solved or given up. */
+  tries: number;
+  /** Found eventually without the solution being shown. */
+  solved: boolean;
+  hint_used: boolean;
+}
+
+export interface PracticeTally {
+  attempts: number;
+  correct: number;
+  share: number | null;
+}
+
+export interface PracticeProgress extends PracticeTally {
+  positions: number;
+  solved: number;
+  by_motif: (PracticeTally & { motif: string })[];
+  by_phase: (PracticeTally & { phase: string })[];
 }
 
 export interface AnalyzeLine {

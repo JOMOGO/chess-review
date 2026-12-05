@@ -19,7 +19,7 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import { motifColor } from '../lib/palette'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
-import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
+import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLinks'
 
 const MOTIF_LABEL: Record<string, string> = {
   fork: 'Forks',
@@ -42,7 +42,7 @@ const MOTIF_DESCRIPTION: Record<string, string> = {
   removal_of_defender: 'Engine could have captured a piece whose only job was defending another piece, leaving that piece hanging. You played something else.',
   back_rank_mate: 'Engine had a short forced mate on the back rank. You played something else.',
   smothered_mate: 'Engine had a knight checkmate where the enemy king was blocked in by its own pieces. You played something else.',
-  trapped_piece: 'Engine could have captured an enemy piece that had no safe square to escape to. You played something else.',
+  trapped_piece: 'Engine could have attacked an enemy piece that had no safe square left to go to, and won it. You played something else.',
   deflection: 'Engine could have played a check that forced an enemy piece away from a key defensive duty, winning material on the follow-up. You played something else.',
   pawn_promotion: 'Engine could have pushed a pawn to promotion. You played something else.',
 }
@@ -211,9 +211,17 @@ export default function TacticalPatterns() {
 
           {selected && (
             <div>
-              <h2 className="text-lg font-semibold mb-3" style={{ color: 'var(--text-primary)' }}>
-                Recent {MOTIF_LABEL[selected] ?? selected}
-              </h2>
+              <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Recent {MOTIF_LABEL[selected] ?? selected}
+                </h2>
+                <Link
+                  to={practiceHref(id!, { motif: selected })}
+                  className="text-sm text-indigo-400 hover:text-indigo-300"
+                >
+                  Practice these →
+                </Link>
+              </div>
               {examplesQuery.isLoading ? (
                 <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
               ) : examplesQuery.isError ? (

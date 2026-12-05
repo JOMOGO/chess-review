@@ -1,8 +1,7 @@
 """Game endpoints."""
 
 import uuid
-from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 import chess
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -10,11 +9,12 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, selectinload
 
-from chess_review.analytics.common import user_accuracy_sql, user_avg_cpl_sql
+from chess_review.analytics.common import best_stored_evals, user_accuracy_sql, user_avg_cpl_sql
 from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
 from chess_review.ingestion.termination import UNKNOWN as UNKNOWN_TERMINATION
-from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position, PositionEval
+from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
+from chess_review.schemas import GameUpdate
 from chess_review.util.fen import fen_key
 
 router = APIRouter(tags=["games"])
@@ -101,6 +101,10 @@ async def list_games(
         None,
         description="If true, only return analyzed games. If false, only unanalyzed.",
     ),
+    # Annotated, so a direct call without it gets a plain None.
+    bookmarked: Annotated[bool | None, Query(
+        description="If true, only bookmarked games; if false, only the others.",
+    )] = None,
     sort: str = Query(
         "played_at",
         pattern="^(played_at|opp_rating|user_rating|ply_count)$",
@@ -149,6 +153,8 @@ async def list_games(
         filters.append(Game.analyzed_at.isnot(None))
     elif analyzed is False:
         filters.append(Game.analyzed_at.is_(None))
+    if bookmarked is not None:
+        filters.append(Game.is_bookmarked == bookmarked)
 
     if opp_rating_min is not None or opp_rating_max is not None:
         lo = opp_rating_min if opp_rating_min is not None else 0
@@ -269,6 +275,8 @@ async def list_games(
                 # The user's stored accuracy and average CPL (None until analysed).
                 "accuracy": accuracy,
                 "avg_cpl": avg_cpl,
+                "is_bookmarked": bool(g.is_bookmarked),
+                "has_notes": bool(g.notes),
             }
             for g, accuracy, avg_cpl in rows
         ],
@@ -298,31 +306,16 @@ async def get_game(
     # show the line without re-running the engine. Both come from the same
     # eval row: the deepest one (the most recent on a tie), the same choice
     # the analysis makes when it reads its cache.
-    position_ids = {m.position_before_id for m in game.moves}
-    best_row: dict[uuid.UUID, tuple[tuple[int, datetime], str, str]] = {}
-    if position_ids:
-        eval_rows = (await session.execute(
-            select(
-                PositionEval.position_id, PositionEval.depth, PositionEval.computed_at,
-                PositionEval.best_move_uci, PositionEval.pv,
-            ).where(
-                PositionEval.position_id.in_(position_ids),
-                or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
-            )
-        )).all()
-        for pid, depth, computed_at, best, pv in eval_rows:
-            rank = (depth, computed_at)
-            prev = best_row.get(pid)
-            if prev is None or rank > prev[0]:
-                best_row[pid] = (rank, best or "", pv or "")
+    stored = await best_stored_evals(session, {m.position_before_id for m in game.moves})
 
     moves_out = []
     for m in game.moves:
-        row = best_row.get(m.position_before_id)
-        best_uci = row[1] if row else None
+        row = stored.get(m.position_before_id)
+        best_uci = row.best_move_uci if row else None
         fen_before = m.position_before.fen_key if m.position_before else None
         line = (
-            _line_san(fen_before, row[2] or row[1]) if row is not None and fen_before else []
+            _line_san(fen_before, row.pv or row.best_move_uci)
+            if row is not None and fen_before else []
         )
         moves_out.append({
             "ply": m.ply,
@@ -369,7 +362,37 @@ async def get_game(
         "analyzed_at": game.analyzed_at.isoformat() if game.analyzed_at else None,
         "accuracy": accuracy,
         "pgn": game.pgn,
+        "notes": game.notes,
+        "is_bookmarked": bool(game.is_bookmarked),
         "moves": moves_out,
+    }
+
+
+@router.patch("/games/{game_id}")
+async def update_game(
+    game_id: uuid.UUID,
+    body: GameUpdate,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """Change the user's note and/or bookmark on a game (only the fields
+    sent). A blank note is stored as no note; a note longer than
+    ``GAME_NOTES_MAX_CHARS`` is a 422. Nothing else about the game changes,
+    and the insights cache is not touched: no analysis reads these fields
+    (the lists that show the star are not cached)."""
+    game = await session.get(Game, game_id, options=[defer(Game.pgn)])
+    if game is None:
+        raise HTTPException(status_code=404, detail="Game not found")
+    changes = body.model_dump(exclude_unset=True)
+    if "notes" in changes:
+        notes = changes["notes"]
+        game.notes = notes if notes is not None and notes.strip() else None
+    if changes.get("is_bookmarked") is not None:
+        game.is_bookmarked = bool(changes["is_bookmarked"])
+    await session.commit()
+    return {
+        "id": str(game.id),
+        "notes": game.notes,
+        "is_bookmarked": bool(game.is_bookmarked),
     }
 
 

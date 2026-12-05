@@ -32,14 +32,14 @@ from functools import lru_cache
 from typing import Any
 
 import chess
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from chess_review.analysis.game_classification import is_forced
 from chess_review.analysis.motifs import detect_motifs
-from chess_review.analytics.common import time_class_filter
-from chess_review.models import Game, GameMove, Position, PositionEval
+from chess_review.analytics.common import best_stored_evals, time_class_filter
+from chess_review.models import Game, GameMove, Position
 
 OPPONENT_ERRORS = ("mistake", "blunder", "miss")
 PUNISHED = ("best", "good")
@@ -47,7 +47,6 @@ PARTLY = ("inaccuracy",)
 MISSED = ("mistake", "blunder", "miss")
 PHASES = ("opening", "middlegame", "endgame")
 EXAMPLES = 12
-_CHUNK = 500
 
 
 def reply_outcome(classification: str | None) -> str | None:
@@ -71,27 +70,12 @@ def _severity(opponent_classification: str) -> str:
 async def _best_evals(
     session: AsyncSession, position_ids: set[uuid.UUID],
 ) -> dict[uuid.UUID, tuple[str, str, int | None]]:
-    """(best move, main line, mate score) per position from its deepest
-    scored eval row, the most recent on a tie (the choice the analysis and
-    the review page make)."""
-    best: dict[uuid.UUID, tuple[tuple[int, Any], tuple[str, str, int | None]]] = {}
-    ids = sorted(position_ids)
-    for i in range(0, len(ids), _CHUNK):
-        rows = (await session.execute(
-            select(
-                PositionEval.position_id, PositionEval.depth, PositionEval.computed_at,
-                PositionEval.best_move_uci, PositionEval.pv, PositionEval.eval_mate,
-            ).where(
-                PositionEval.position_id.in_(ids[i:i + _CHUNK]),
-                or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
-            )
-        )).all()
-        for pid, depth, computed_at, best_uci, pv, mate in rows:
-            rank = (depth, computed_at)
-            prev = best.get(pid)
-            if prev is None or rank > prev[0]:
-                best[pid] = (rank, (best_uci or "", pv or "", mate))
-    return {pid: v[1] for pid, v in best.items()}
+    """(best move, main line, mate score) per position from its stored eval
+    row (``best_stored_evals``: the deepest, the most recent on a tie)."""
+    return {
+        pid: (e.best_move_uci, e.pv, e.eval_mate)
+        for pid, e in (await best_stored_evals(session, position_ids)).items()
+    }
 
 
 @lru_cache(maxsize=65536)

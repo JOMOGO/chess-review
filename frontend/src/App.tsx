@@ -14,6 +14,7 @@ import Recommendations from './pages/Recommendations'
 import TacticalPatterns from './pages/TacticalPatterns'
 import EndgameConversion from './pages/EndgameConversion'
 import GameEndings from './pages/GameEndings'
+import Practice from './pages/Practice'
 import Settings from './pages/Settings'
 import NotFound from './pages/NotFound'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -150,6 +151,7 @@ function AppRoutes() {
       <Route path="/players/:id/tactics" element={<TacticalPatterns />} />
       <Route path="/players/:id/endgames" element={<EndgameConversion />} />
       <Route path="/players/:id/endings" element={<GameEndings />} />
+      <Route path="/players/:id/practice" element={<Practice />} />
       <Route path="/settings" element={<Settings />} />
       <Route path="*" element={<NotFound />} />
     </Routes>
@@ -206,11 +208,22 @@ function PlayerNav() {
   const saved = useStoredPlayer()
   const { pathname } = useLocation()
   if (!saved) return null
+  const practicePath = `/players/${saved.id}/practice`
+  const onPractice = pathname === practicePath
   return (
     <span className="flex items-center gap-3 text-sm">
       <Link to={`/players/${saved.id}`} style={{ color: 'var(--text-secondary)' }}
         className="hover:opacity-80">
         {saved.username}
+      </Link>
+      <Link
+        to={practicePath}
+        aria-current={onPractice ? 'page' : undefined}
+        className="text-xs hover:text-indigo-400"
+        style={{ color: onPractice ? 'var(--text-primary)' : 'var(--text-muted)' }}
+        title="Practise the positions where you went wrong"
+      >
+        Practice
       </Link>
       {pathname !== '/import' && (
         <Link to="/import" style={{ color: 'var(--text-muted)' }}

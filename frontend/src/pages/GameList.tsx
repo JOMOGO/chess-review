@@ -106,6 +106,8 @@ export default function GameList() {
   const [analyzed, setAnalyzed] = useState<'all' | 'yes' | 'no'>(
     (searchParams.get('analyzed') as 'all' | 'yes' | 'no') || 'all',
   )
+  // Only your bookmarked games (?bookmarked=yes, also the dashboard's "View all").
+  const [bookmarked, setBookmarked] = useState<boolean>(searchParams.get('bookmarked') === 'yes')
   const [sort, setSort] = useState<Sort>((searchParams.get('sort') as Sort) || 'played_at')
   const [order, setOrder] = useState<Order>((searchParams.get('order') as Order) || 'desc')
 
@@ -140,13 +142,14 @@ export default function GameList() {
     if (from) next.set('from', from)
     if (to) next.set('to', to)
     if (analyzed !== 'all') next.set('analyzed', analyzed)
+    if (bookmarked) next.set('bookmarked', 'yes')
     if (sort !== 'played_at') next.set('sort', sort)
     if (order !== 'desc') next.set('order', order)
     setSearchParams(next, { replace: true })
   }, [
     page, timeClasses, colors, results, opening, openingName, eco, endgame, motif,
-    position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
-    setSearchParams,
+    position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, bookmarked,
+    sort, order, setSearchParams,
   ])
 
   const apiParams: GameListParams = useMemo(() => ({
@@ -170,11 +173,13 @@ export default function GameList() {
     played_from: from ? dateToIso(from) : range ? rangeToPlayedFrom(range) : undefined,
     played_to: endOfDayIso(to),
     analyzed: analyzed === 'yes' ? true : analyzed === 'no' ? false : undefined,
+    bookmarked: bookmarked || undefined,
     sort,
     order,
   }), [
     offset, apiTimeClass, apiColor, apiResult, opening, openingName, eco, endgame,
-    motif, position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
+    motif, position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed,
+    bookmarked, sort, order,
   ])
 
   const query = useQuery({
@@ -201,7 +206,7 @@ export default function GameList() {
     timeClasses.length > 0 || colors.length > 0 || results.length > 0
     || !!opening || !!openingName || !!eco || !!endgame || !!motif || !!position || !!termination || !!range
     || !!oppMin || !!oppMax || !!meMin || !!meMax || !!from || !!to
-    || analyzed !== 'all'
+    || analyzed !== 'all' || bookmarked
   // When multi-select is active we can't trust server total — show a hint.
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -212,7 +217,7 @@ export default function GameList() {
     setOpening(''); setOppMin(''); setOppMax('')
     setOpeningName(''); setEco(''); setEndgame(''); setMotif(''); setPosition(''); setTermination(''); setRange('')
     setMeMin(''); setMeMax(''); setFrom(''); setTo('')
-    setAnalyzed('all'); setSort('played_at'); setOrder('desc')
+    setAnalyzed('all'); setBookmarked(false); setSort('played_at'); setOrder('desc')
     setPage(1)
   }
 
@@ -265,6 +270,20 @@ export default function GameList() {
             ...TERMINATIONS.map((t) => ({ value: t, label: terminationLabel(t) })),
           ]}
         />
+        <button
+          type="button"
+          onClick={() => { setBookmarked(!bookmarked); resetPage() }}
+          aria-pressed={bookmarked}
+          title="Show only the games you bookmarked (the star on the review page)"
+          className="px-3 py-1.5 text-xs rounded-lg border hover:border-indigo-500 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+          style={{
+            background: bookmarked ? 'var(--bg-hover)' : 'var(--bg-card)',
+            borderColor: bookmarked ? 'var(--focus-ring)' : 'var(--border)',
+            color: bookmarked ? 'var(--text-primary)' : 'var(--text-secondary)',
+          }}
+        >
+          <span aria-hidden style={{ color: 'var(--warning)' }}>★</span> Bookmarked
+        </button>
         <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }} aria-hidden>Sort by</span>
         <Select
           ariaLabel="Sort by"
@@ -439,17 +458,29 @@ export default function GameList() {
                       {g.black_rating ? ` (${g.black_rating})` : ''}
                     </>
                   }
-                  badge={!g.analyzed_at && (
-                    <span
-                      className="text-[10px] px-1.5 py-0.5 rounded ml-1"
-                      style={{
-                        background: 'var(--bg-hover)',
-                        color: 'var(--text-muted)',
-                      }}
-                    >
-                      not analyzed
-                    </span>
-                  )}
+                  badge={
+                    <>
+                      {g.is_bookmarked && (
+                        <span className="text-sm leading-none" style={{ color: 'var(--warning)' }}
+                          role="img" aria-label="Bookmarked" title="Bookmarked">★</span>
+                      )}
+                      {g.has_notes && (
+                        <span className="text-xs leading-none" style={{ color: 'var(--text-muted)' }}
+                          role="img" aria-label="Has a note" title="Has a note">✎</span>
+                      )}
+                      {!g.analyzed_at && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded ml-1"
+                          style={{
+                            background: 'var(--bg-hover)',
+                            color: 'var(--text-muted)',
+                          }}
+                        >
+                          not analyzed
+                        </span>
+                      )}
+                    </>
+                  }
                   meta={
                     <span className="flex items-center gap-2">
                       <span>{g.opening_name || g.eco || '?'}</span>

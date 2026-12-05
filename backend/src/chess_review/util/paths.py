@@ -77,3 +77,53 @@ def get_static_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "static"  # type: ignore[attr-defined]
     return get_base_dir() / "frontend" / "dist"
+
+
+def get_downloads_dir() -> Path:
+    """The user's Downloads folder, where exports are saved.
+
+    On Windows the shell's known folder (``FOLDERID_Downloads``), so a
+    Downloads folder the user moved is found; otherwise, or if that call
+    fails, ``~/Downloads``. Created if it does not exist. Tests replace the
+    callers' reference to this function (nothing may be written to the real
+    folder there).
+    """
+    if sys.platform == "win32":
+        found = _known_downloads_folder()
+        if found is not None:
+            found.mkdir(parents=True, exist_ok=True)
+            return found
+    d = Path.home() / "Downloads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _known_downloads_folder() -> Path | None:
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    # FOLDERID_Downloads
+    raw = uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}").bytes_le
+    guid = _Guid.from_buffer_copy(raw)
+    path_ptr = ctypes.c_wchar_p()
+    try:
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        result = shell32.SHGetKnownFolderPath(
+            ctypes.byref(guid), 0, None, ctypes.byref(path_ptr),
+        )
+        try:
+            if result != 0 or not path_ptr.value:
+                return None
+            return Path(path_ptr.value)
+        finally:
+            ole32.CoTaskMemFree(path_ptr)
+    except (OSError, AttributeError):
+        return None

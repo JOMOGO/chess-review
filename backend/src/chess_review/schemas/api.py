@@ -200,3 +200,56 @@ class AnalyzePositionResponse(BaseModel):
     lines: list[AnalyzeLine]
     # True when an import was in flight, so the engine ran on reduced threads.
     reduced: bool = False
+
+
+# The user's note on a game: plain text, at most this many characters.
+GAME_NOTES_MAX_CHARS = 10_000
+
+
+class GameUpdate(BaseModel):
+    """``PATCH /api/games/{id}``: only the fields sent change. ``notes``
+    ``null`` or blank removes the note."""
+
+    notes: str | None = None
+    is_bookmarked: StrictBool | None = None
+
+    @field_validator("notes")
+    @classmethod
+    def _notes_length(cls, value: str | None) -> str | None:
+        if value is not None and len(value) > GAME_NOTES_MAX_CHARS:
+            raise ValueError(f"A note has at most {GAME_NOTES_MAX_CHARS:,} characters.")
+        return value
+
+
+class SavedFileResponse(BaseModel):
+    """A file the app wrote for the user (the Downloads folder)."""
+
+    path: str
+    filename: str
+
+
+class PracticeCheckRequest(BaseModel):
+    """``POST /api/practice/check``: is ``move`` (UCI) a right answer in the
+    position before the user's move at ``ply`` of ``game_id``?"""
+
+    game_id: uuid.UUID
+    ply: StrictInt
+    move: str
+
+
+class PracticeAttemptRequest(BaseModel):
+    """``POST /api/players/{id}/practice/attempts``: one finished attempt."""
+
+    game_id: uuid.UUID
+    ply: StrictInt
+    correct: StrictBool
+    tries: StrictInt
+    solved: StrictBool
+    hint_used: StrictBool = False
+
+    @field_validator("tries")
+    @classmethod
+    def _tries_range(cls, value: int) -> int:
+        if not 0 <= value <= 20:
+            raise ValueError("tries must be between 0 and 20.")
+        return value

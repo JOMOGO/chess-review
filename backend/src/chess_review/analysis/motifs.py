@@ -8,6 +8,16 @@ All detectors are pure ``python-chess`` board predicates — no engine calls,
 no ML. The intent is precision over recall: a false positive ("you missed
 back-rank mates") is worse than a quiet miss, because it teaches the wrong
 lesson.
+
+Two rules every detector keeps (both were broken before round 5, and the
+stored motifs were re-detected by migration 12):
+
+* **The moving piece is not the piece behind it.** A piece that slides
+  along a line and lands on it is still the piece that moved; it does not
+  "uncover" anything, and the piece behind it stays blocked.
+* **A motif is created by the move.** An attack, pin or skewer that the
+  moving piece already had from its old square was on the board before the
+  move and does not count.
 """
 
 from __future__ import annotations
@@ -51,6 +61,9 @@ ALL_MOTIFS = (
     PAWN_PROMOTION,
 )
 
+_DIAGONALS = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+_ORTHOGONALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
 
 def detect_motifs(
     fen_before: str,
@@ -92,152 +105,171 @@ def detect_motifs(
     if _is_back_rank_mate(board, best_move, eval_mate):
         motifs.add(BACK_RANK_MATE)
 
-    if _is_trapped_piece(board, best_move):
-        motifs.add(TRAPPED_PIECE)
-
     if _is_deflection(board, best_move, pv_moves):
         motifs.add(DEFLECTION)
 
     if best_move.promotion is not None:
         motifs.add(PAWN_PROMOTION)
 
-    # Snapshot attacker state BEFORE the move so we can diff after.
     mover_color = board.turn
-    from_sq = best_move.from_square
     to_sq = best_move.to_square
-
-    # Capture/removal-of-defender check uses pre-move attacker maps.
+    castling = board.is_castling(best_move)
     captured_piece = board.piece_at(to_sq)
 
-    # Push the move and inspect the resulting board.
+    # Keep the position before the move: every "created by the move" check
+    # compares against it.
+    board_before = board.copy(stack=False)
     board.push(best_move)
 
     if _is_smothered_mate(board, best_move):
         motifs.add(SMOTHERED_MATE)
 
-    if _is_fork(board, best_move, mover_color):
+    if _is_trapped_piece(board_before, board, best_move, mover_color, pv_moves):
+        motifs.add(TRAPPED_PIECE)
+
+    if _is_fork(board_before, board, best_move, mover_color):
         motifs.add(FORK)
 
-    pin_motif = _pin_or_skewer(board, best_move, mover_color)
+    pin_motif = _pin_or_skewer(board_before, board, best_move, mover_color)
     if pin_motif:
         motifs.add(pin_motif)
 
-    if _is_discovered_attack(board, from_sq, to_sq, mover_color):
+    if not castling and _is_discovered_attack(board, best_move, mover_color):
         motifs.add(DISCOVERED_ATTACK)
 
-    # Removal-of-defender: best move captured a defender, leaving its
-    # previous protectee hanging or capturable on the next ply. Uses
-    # post-move board to find newly attackable targets.
+    # Removal-of-defender: the best move captured a defender, leaving the
+    # piece it protected attacked and unprotected.
     if captured_piece is not None:
-        if _is_removal_of_defender(board, to_sq, captured_piece, mover_color, pv_moves):
+        if _is_removal_of_defender(
+            board_before, board, to_sq, captured_piece, mover_color, pv_moves,
+        ):
             motifs.add(REMOVAL_OF_DEFENDER)
 
     return sorted(motifs)
 
 
-def _is_fork(board: chess.Board, move: chess.Move, mover_color: chess.Color) -> bool:
-    """The moved piece now attacks two or more enemy pieces, at least one of
-    which is more valuable than the moved piece (or undefended).
+def _is_fork(
+    board_before: chess.Board,
+    board_after: chess.Board,
+    move: chess.Move,
+    mover_color: chess.Color,
+) -> bool:
+    """The moved piece now attacks two or more enemy pieces, each of which
+    is the king, more valuable than the moved piece, or undefended; and at
+    least one of them is attacked by it for the first time (a piece that
+    already attacked both from its old square created no fork).
     """
-    moved_piece = board.piece_at(move.to_square)
+    moved_piece = board_after.piece_at(move.to_square)
     if moved_piece is None:
         return False
     enemy = not mover_color
-    attacks = board.attacks(move.to_square)
-    targets: list[tuple[chess.Square, chess.Piece]] = []
-    for sq in attacks:
-        p = board.piece_at(sq)
-        if p is not None and p.color == enemy:
-            targets.append((sq, p))
-    if len(targets) < 2:
-        return False
-
     moved_val = _PIECE_VALUE[moved_piece.piece_type]
-    valuable_targets = 0
-    for sq, piece in targets:
-        if piece.piece_type == chess.KING:
-            valuable_targets += 1
+    valuable: list[chess.Square] = []
+    for sq in board_after.attacks(move.to_square):
+        piece = board_after.piece_at(sq)
+        if piece is None or piece.color != enemy:
             continue
-        defenders = board.attackers(enemy, sq)
-        if _PIECE_VALUE[piece.piece_type] > moved_val or not defenders:
-            valuable_targets += 1
-    return valuable_targets >= 2
+        if (
+            piece.piece_type == chess.KING
+            or _PIECE_VALUE[piece.piece_type] > moved_val
+            or not board_after.attackers(enemy, sq)
+        ):
+            valuable.append(sq)
+    if len(valuable) < 2:
+        return False
+    attacked_before = board_before.attacks(move.from_square)
+    return any(sq not in attacked_before for sq in valuable)
 
 
-def _pin_or_skewer(
-    board: chess.Board, move: chess.Move, mover_color: chess.Color
-) -> str | None:
-    """Does the moved sliding piece create a line that ties an enemy piece to
-    a more valuable enemy piece (pin) or a less valuable one in front (skewer)?
-    """
-    moved = board.piece_at(move.to_square)
-    if moved is None or moved.piece_type not in (chess.BISHOP, chess.ROOK, chess.QUEEN):
-        return None
-    enemy = not mover_color
-
-    # Sliding directions that piece type can use.
+def _line_pairs(
+    board: chess.Board, sq: chess.Square, enemy: chess.Color,
+) -> list[tuple[chess.Square, chess.Square, str]]:
+    """The pins and skewers the slider on ``sq`` holds on ``board``: per
+    direction, the first two pieces on its line when both are ``enemy``
+    pieces of different value, as ``(front, back, PIN or SKEWER)``."""
+    piece = board.piece_at(sq)
+    if piece is None or piece.piece_type not in (chess.BISHOP, chess.ROOK, chess.QUEEN):
+        return []
     deltas: list[tuple[int, int]] = []
-    if moved.piece_type in (chess.BISHOP, chess.QUEEN):
-        deltas.extend([(1, 1), (1, -1), (-1, 1), (-1, -1)])
-    if moved.piece_type in (chess.ROOK, chess.QUEEN):
-        deltas.extend([(1, 0), (-1, 0), (0, 1), (0, -1)])
+    if piece.piece_type in (chess.BISHOP, chess.QUEEN):
+        deltas.extend(_DIAGONALS)
+    if piece.piece_type in (chess.ROOK, chess.QUEEN):
+        deltas.extend(_ORTHOGONALS)
 
-    sq = move.to_square
     file, rank = chess.square_file(sq), chess.square_rank(sq)
-
+    out: list[tuple[chess.Square, chess.Square, str]] = []
     for df, dr in deltas:
         first: chess.Piece | None = None
         first_sq: chess.Square | None = None
         f, r = file + df, rank + dr
         while 0 <= f < 8 and 0 <= r < 8:
             test_sq = chess.square(f, r)
-            piece = board.piece_at(test_sq)
-            if piece is not None:
+            found = board.piece_at(test_sq)
+            if found is not None:
+                if found.color != enemy:
+                    break  # a friendly piece blocks the line
                 if first is None:
-                    if piece.color != enemy:
-                        break  # blocked by friendly piece, no skewer/pin here
-                    first = piece
-                    first_sq = test_sq
+                    first, first_sq = found, test_sq
                 else:
-                    if piece.color != enemy:
-                        break  # second piece is friendly — not a pin/skewer
-                    # Two enemy pieces aligned with the attacker.
+                    assert first_sq is not None
                     front_val = _PIECE_VALUE[first.piece_type]
-                    back_val = _PIECE_VALUE[piece.piece_type]
-                    if piece.piece_type == chess.KING:
-                        return PIN  # absolute pin
-                    if back_val > front_val:
-                        return PIN
-                    if front_val > back_val:
-                        return SKEWER
+                    back_val = _PIECE_VALUE[found.piece_type]
+                    if found.piece_type == chess.KING or back_val > front_val:
+                        out.append((first_sq, test_sq, PIN))  # absolute or relative pin
+                    elif front_val > back_val:
+                        out.append((first_sq, test_sq, SKEWER))
                     break
             f += df
             r += dr
+    return out
+
+
+def _pin_or_skewer(
+    board_before: chess.Board,
+    board_after: chess.Board,
+    move: chess.Move,
+    mover_color: chess.Color,
+) -> str | None:
+    """Does the moved sliding piece create a line that ties an enemy piece
+    to a more valuable enemy piece behind it (pin) or a less valuable one
+    behind a more valuable one (skewer)? A line the same piece already held
+    from its old square (it slid along the pin line, say) is not new.
+    """
+    enemy = not mover_color
+    before = {(front, back) for front, back, _ in _line_pairs(board_before, move.from_square, enemy)}
+    for front, back, kind in _line_pairs(board_after, move.to_square, enemy):
+        if (front, back) not in before:
+            return kind
     return None
 
 
 def _is_discovered_attack(
-    board: chess.Board,
-    from_sq: chess.Square,
-    to_sq: chess.Square,
+    board_after: chess.Board,
+    move: chess.Move,
     mover_color: chess.Color,
 ) -> bool:
-    """Moving the piece off ``from_sq`` uncovered an attack by a *different*
-    friendly slider on an enemy piece.
+    """Moving the piece off its square uncovered an attack by a *different*
+    friendly slider on an enemy piece (not a pawn).
+
+    The moving piece itself never counts as the uncovered slider: when it
+    lands on the line behind its old square it is still the piece in front,
+    and when it lands on the line ahead it still blocks. Castling moves two
+    pieces and is not checked (the caller skips it).
     """
+    from_sq, to_sq = move.from_square, move.to_square
     enemy = not mover_color
     file_from, rank_from = chess.square_file(from_sq), chess.square_rank(from_sq)
-    deltas = [(1, 1), (1, -1), (-1, 1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)]
 
-    for df, dr in deltas:
-        # Walk back from ``from_sq`` toward our own side to find the friendly
-        # slider that was previously blocked, then walk forward to find the
-        # enemy piece it now attacks.
+    for df, dr in _DIAGONALS + _ORTHOGONALS:
+        # Walk back from ``from_sq`` to find the friendly slider that was
+        # blocked, then forward to find the enemy piece it now attacks.
         attacker_sq: chess.Square | None = None
         f, r = file_from - df, rank_from - dr
         while 0 <= f < 8 and 0 <= r < 8:
             sq = chess.square(f, r)
-            piece = board.piece_at(sq)
+            if sq == to_sq:
+                break  # the moving piece retreated onto the line: nothing uncovered
+            piece = board_after.piece_at(sq)
             if piece is not None:
                 if piece.color == mover_color and _slides_along(piece.piece_type, df, dr):
                     attacker_sq = sq
@@ -247,16 +279,12 @@ def _is_discovered_attack(
         if attacker_sq is None:
             continue
 
-        # Walk forward from ``from_sq`` (skipping ``to_sq`` if collinear) to
-        # find the new target.
         f, r = file_from + df, rank_from + dr
         while 0 <= f < 8 and 0 <= r < 8:
             sq = chess.square(f, r)
             if sq == to_sq:
-                # The moving piece landed on this ray — still blocking, so
-                # no discovery here.
-                break
-            piece = board.piece_at(sq)
+                break  # the moving piece landed further along: still blocking
+            piece = board_after.piece_at(sq)
             if piece is not None:
                 if piece.color == enemy and piece.piece_type != chess.PAWN:
                     return True
@@ -274,68 +302,55 @@ def _slides_along(piece_type: chess.PieceType, df: int, dr: int) -> bool:
 
 
 def _is_removal_of_defender(
+    board_before: chess.Board,
     board_after: chess.Board,
     captured_sq: chess.Square,
     captured_piece: chess.Piece,
     mover_color: chess.Color,
     pv_moves: list[chess.Move],
 ) -> bool:
-    """The captured piece was defending an enemy piece that's now hanging.
+    """The captured piece was defending an enemy piece that is now attacked
+    and has no defender left.
 
-    We check by replaying the PV one more half-move: if the opponent's reply
-    doesn't save the protectee and our next move can win it, it's a removal
-    pattern.
+    The protectees are the enemy pieces the *captured* piece guarded, read
+    from its own attacks on the board before the capture (not the attacks of
+    the piece that took it, which moves differently). A protectee counts
+    when, after the capture, at least one of our pieces attacks it, no enemy
+    piece defends it, and it is worth at least as much as the captured
+    defender (otherwise taking the defender was just a trade).
     """
+    if len(pv_moves) < 2:
+        return False
+    if board_after.piece_at(captured_sq) is None:
+        return False
     enemy = not mover_color
-    # The captured piece's old attack squares before capture: just the
-    # squares we can see from ``captured_sq`` using the captured piece's
-    # move pattern.
-    # python-chess doesn't expose "attacks-from-a-given-piece-at-square" for
-    # an arbitrary piece, but ``board.attacks`` reads the piece at that
-    # square — after capture there's a mover_color piece sitting there.
-    # Use ``board.attackers`` to find what defenders an enemy piece has now;
-    # if a protectee lost its only defender (which was on ``captured_sq``)
-    # and the new attacker (our piece) sits there, the protectee is
-    # vulnerable.
-    if not pv_moves or len(pv_moves) < 2:
-        return False
-
-    # The protectee candidates are enemy pieces that used to be defended
-    # only by the captured piece. We approximate "used to be defended" by
-    # checking, on the post-capture board, which enemy pieces are attacked
-    # by our piece on ``captured_sq`` and would have been undefended once
-    # the original defender was removed.
-    our_piece = board_after.piece_at(captured_sq)
-    if our_piece is None:
-        return False
-
-    for sq in board_after.attacks(captured_sq):
+    for sq in board_before.attacks(captured_sq):
         target = board_after.piece_at(sq)
-        if target is None or target.color != enemy:
+        if target is None or target.color != enemy or target.piece_type == chess.KING:
             continue
-        if target.piece_type == chess.KING:
+        if board_after.attackers(enemy, sq):
+            continue  # still defended
+        if not board_after.attackers(mover_color, sq):
             continue
-        # If the captured defender was the only one defending ``sq``, and
-        # ``sq`` now has no enemy defenders, this is a removal-of-defender.
-        defenders_now = board_after.attackers(enemy, sq)
-        attackers_now = board_after.attackers(mover_color, sq)
-        if attackers_now and not defenders_now:
-            # And the target is at least as valuable as the captured piece
-            # (otherwise capturing the defender was just a trade, not a win).
-            if _PIECE_VALUE[target.piece_type] >= _PIECE_VALUE[captured_piece.piece_type]:
-                return True
+        if _PIECE_VALUE[target.piece_type] >= _PIECE_VALUE[captured_piece.piece_type]:
+            return True
     return False
 
 
 def _is_back_rank_mate(
     board_before: chess.Board, move: chess.Move, eval_mate: int | None
 ) -> bool:
-    """Heuristic: short forced mate by a rook/queen landing on the enemy back
-    rank, with the enemy king on its back rank and pawns blocking its escape.
+    """Heuristic: short forced mate *for the side to move* by a rook/queen
+    landing on the enemy back rank, with the enemy king on its back rank
+    and pawns blocking its escape. ``eval_mate`` is from White's point of
+    view; a mate against the mover does not count.
     """
-    if eval_mate is None or abs(eval_mate) > 3:
+    if eval_mate is None:
         return False
     mover_color = board_before.turn
+    mover_mate = eval_mate if mover_color == chess.WHITE else -eval_mate
+    if mover_mate <= 0 or mover_mate > 3:
+        return False
     enemy = not mover_color
     enemy_king_sq = board_before.king(enemy)
     if enemy_king_sq is None:
@@ -364,74 +379,131 @@ def _is_back_rank_mate(
 
 
 def _is_smothered_mate(board_after: chess.Board, move: chess.Move) -> bool:
-    """Knight delivers checkmate. By definition the king is smothered —
-    blocked by its own pieces (and the knight) since the king has no legal
-    escape from a knight check.
+    """The moved knight itself gives checkmate, and every square next to the
+    mated king is taken by the king's own pieces (it is smothered).
+
+    A knight move that uncovers a mate by another piece, or a knight mate
+    where the king's flight squares are merely covered, is not smothered.
     """
     moved_piece = board_after.piece_at(move.to_square)
     if moved_piece is None or moved_piece.piece_type != chess.KNIGHT:
         return False
-    if not board_after.is_check():
+    if move.to_square not in board_after.checkers():
         return False
-    try:
-        return board_after.is_checkmate()
-    except Exception:
+    if not board_after.is_checkmate():
         return False
-
-
-def _is_trapped_piece(board_before: chess.Board, move: chess.Move) -> bool:
-    """Best move captures an enemy minor/major piece that itself had no safe
-    square to escape to. The trapped piece is at ``move.to_square`` before
-    the move.
-
-    Pawns and kings are excluded — pawn trapping isn't interesting
-    tactically and king "trapping" is mate, which has its own detectors.
-    """
-    target = board_before.piece_at(move.to_square)
-    if target is None or target.piece_type in (chess.KING, chess.PAWN):
+    mated = board_after.turn
+    king_sq = board_after.king(mated)
+    if king_sq is None:
         return False
-    target_val = _PIECE_VALUE[target.piece_type]
-    if target_val < _PIECE_VALUE[chess.KNIGHT]:
-        return False
-
-    test_board = board_before.copy(stack=False)
-    target_color = target.color
-    target_sq = move.to_square
-
-    # Pretend it's the target's turn so we can enumerate the target's own
-    # legal moves. Castling/EP edge cases don't matter for a mid-board piece
-    # being trapped; if turn-flip produces an invalid state, bail.
-    test_board.turn = target_color
-    try:
-        legal = [m for m in test_board.legal_moves if m.from_square == target_sq]
-    except Exception:
-        return False
-    if not legal:
-        return True  # piece literally cannot move
-
-    for escape in legal:
-        test_board.push(escape)
-        new_sq = escape.to_square
-        new_piece = test_board.piece_at(new_sq)
-        if new_piece is None:
-            test_board.pop()
-            continue
-        attackers = test_board.attackers(not target_color, new_sq)
-        if not attackers:
-            test_board.pop()
-            return False  # escape square is safe
-        defenders = test_board.attackers(target_color, new_sq)
-        if defenders:
-            min_attacker_val = min(
-                _PIECE_VALUE[test_board.piece_at(a).piece_type]
-                for a in attackers
-                if test_board.piece_at(a) is not None
-            )
-            if min_attacker_val >= _PIECE_VALUE[new_piece.piece_type]:
-                test_board.pop()
-                return False  # adequately defended at this square
-        test_board.pop()
+    for sq in chess.SquareSet(chess.BB_KING_ATTACKS[king_sq]):
+        neighbour = board_after.piece_at(sq)
+        if neighbour is None or neighbour.color != mated:
+            return False
     return True
+
+
+def _is_trapped_piece(
+    board_before: chess.Board,
+    board_after: chess.Board,
+    move: chess.Move,
+    mover_color: chess.Color,
+    pv_moves: list[chess.Move],
+) -> bool:
+    """The best move attacks an enemy piece (knight or more, not the king)
+    that it did not attack before, the piece has no safe square to go to,
+    and the engine's line then wins it.
+
+    The attack must be a real threat: the piece is undefended or worth at
+    least a pawn more than the attacker. Taking a piece that was already
+    attacked (the old rule) is a capture, not a trap; and a piece that
+    can't move because its king is in check is not trapped either.
+    """
+    attacker = board_after.piece_at(move.to_square)
+    if attacker is None:
+        return False
+    if board_after.is_check():
+        # A piece that can't move because its king is in check is attacked
+        # with check (a fork, usually), not trapped.
+        return False
+    enemy = not mover_color
+    attacked_before = board_before.attacks(move.from_square)
+    for target_sq in board_after.attacks(move.to_square):
+        target = board_after.piece_at(target_sq)
+        if target is None or target.color != enemy:
+            continue
+        if target.piece_type in (chess.KING, chess.PAWN):
+            continue
+        if target_sq in attacked_before:
+            continue
+        if board_after.attackers(enemy, target_sq) and not _worth_more(
+            target.piece_type, attacker.piece_type,
+        ):
+            continue  # defended and not worth more than the attacker: no threat
+        if not _has_safe_square(board_after, target_sq) and _line_wins(
+            board_after, pv_moves, target.piece_type,
+        ):
+            return True
+    return False
+
+
+def _worth_more(a: chess.PieceType, b: chess.PieceType) -> bool:
+    """``a`` is worth at least a pawn more than ``b`` (a knight and a
+    bishop count as equal)."""
+    return _PIECE_VALUE[a] - _PIECE_VALUE[b] >= _PIECE_VALUE[chess.PAWN]
+
+
+def _has_safe_square(board: chess.Board, target_sq: chess.Square) -> bool:
+    """The piece on ``target_sq`` (its side to move on ``board``) can move
+    to a square where it is not attacked, or is defended against attackers
+    that are all worth at least as much as it."""
+    piece = board.piece_at(target_sq)
+    if piece is None:
+        return True
+    for escape in [m for m in board.legal_moves if m.from_square == target_sq]:
+        board.push(escape)
+        try:
+            new_sq = escape.to_square
+            attackers = board.attackers(not piece.color, new_sq)
+            if not attackers:
+                return True
+            if board.attackers(piece.color, new_sq):
+                min_attacker = min(
+                    _PIECE_VALUE[p.piece_type]
+                    for a in attackers if (p := board.piece_at(a)) is not None
+                )
+                if min_attacker >= _PIECE_VALUE[piece.piece_type]:
+                    return True
+        finally:
+            board.pop()
+    return False
+
+
+def _line_wins(
+    board_after: chess.Board, pv_moves: list[chess.Move], piece_type: chess.PieceType,
+) -> bool:
+    """The engine's line (best move, reply, our next move) ends with our
+    capture of a piece of ``piece_type`` that wins material: the capturing
+    piece can't be taken back, or is worth at least a pawn less than what
+    it took."""
+    if len(pv_moves) < 3:
+        return False
+    test = board_after.copy(stack=False)
+    reply, ours = pv_moves[1], pv_moves[2]
+    if reply not in test.legal_moves:
+        return False
+    test.push(reply)
+    if ours not in test.legal_moves:
+        return False
+    captured = test.piece_at(ours.to_square)
+    capturer = test.piece_at(ours.from_square)
+    if captured is None or capturer is None:
+        return False
+    if captured.color == test.turn or captured.piece_type != piece_type:
+        return False
+    test.push(ours)
+    recapture = bool(test.attackers(test.turn, ours.to_square))
+    return not recapture or _worth_more(piece_type, capturer.piece_type)
 
 
 def _is_deflection(
@@ -439,9 +511,13 @@ def _is_deflection(
     move: chess.Move,
     pv_moves: list[chess.Move],
 ) -> bool:
-    """Best move is a check (or major capture-threat) that pulls an enemy
-    defender off a key square. PV pattern: [our check, forced enemy reply,
-    our capture of something the defender used to protect].
+    """Best move is a check that pulls an enemy defender off a key square.
+    PV pattern: [our check, the defender moves away, our capture of the
+    piece it used to protect].
+
+    The defender must actually leave its post: a reply that goes to the
+    target square itself (a recapture) or still guards it is not a
+    deflection, and the piece captured must be the one that was guarded.
     """
     if len(pv_moves) < 3:
         return False
@@ -457,6 +533,8 @@ def _is_deflection(
     # Did the defender that's about to move actually defend the future
     # capture target? Snapshot defenders BEFORE pushing anything.
     target_sq = our_capture.to_square
+    if enemy_reply.to_square == target_sq:
+        return False
     defenders_before = test_board.attackers(enemy_color, target_sq)
     if enemy_reply.from_square not in defenders_before:
         return False
@@ -468,21 +546,17 @@ def _is_deflection(
         return False
 
     # Walk the PV: our check, forced reply, our capture. If all three are
-    # legal in sequence, the deflection pattern holds.
-    try:
-        if move not in test_board.legal_moves:
-            return False
-        test_board.push(move)
-        if enemy_reply not in test_board.legal_moves:
-            return False
-        test_board.push(enemy_reply)
-        if our_capture not in test_board.legal_moves:
-            return False
-        # Confirm the capture actually wins something.
-        captured = test_board.piece_at(our_capture.to_square)
-        if captured is None or captured.color == test_board.turn:
-            return False
-    except Exception:
+    # legal in sequence, the defender has left and the guarded piece is
+    # still there to be taken, the deflection pattern holds.
+    if move not in test_board.legal_moves:
         return False
-
-    return True
+    test_board.push(move)
+    if enemy_reply not in test_board.legal_moves:
+        return False
+    test_board.push(enemy_reply)
+    if enemy_reply.to_square in test_board.attackers(enemy_color, target_sq):
+        return False  # the defender still guards the target from its new square
+    if our_capture not in test_board.legal_moves:
+        return False
+    captured = test_board.piece_at(target_sq)
+    return captured is not None and captured == target_piece

@@ -1,4 +1,4 @@
-import { useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   getPhasePerformance, getPhaseExamples,
@@ -11,7 +11,7 @@ import ExampleCard from '../components/ExampleCard'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
-import { beforeMove, gameHref } from '../lib/gameLinks'
+import { beforeMove, gameHref, practiceHref } from '../lib/gameLinks'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 
@@ -180,8 +180,17 @@ function PhaseColumn({
       {/* Worst moves — always-visible. Each item is a two-line compact card
           so several fit per column without horizontal overflow. */}
       <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
-        <div className="text-xs uppercase tracking-wide mb-2" style={{ color: 'var(--text-muted)' }}>
-          Worst moves
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            Worst moves
+          </span>
+          <Link
+            to={practiceHref(playerId, { phase: row.phase })}
+            className="text-xs text-indigo-400 hover:text-indigo-300"
+            title={`Practise the positions where you went wrong in the ${row.phase}`}
+          >
+            Practice these →
+          </Link>
         </div>
         {examplesQuery.isLoading ? (
           <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Loading...</p>

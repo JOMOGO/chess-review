@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect, useCallback } from 'react'
 import { useParams, useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
 import type { PieceDropHandlerArgs, SquareHandlerArgs } from 'react-chessboard'
 import { Chess } from 'chess.js'
@@ -9,7 +9,11 @@ import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
   ReferenceArea, ReferenceDot,
 } from 'recharts'
-import { analyzePosition, getGame, isApiError, type AnalyzeLine, type GameMove } from '../api/client'
+import {
+  analyzePosition, getAnnotatedPgn, getGame, isApiError, saveAnnotatedPgn, updateGame,
+  GAME_NOTES_MAX_CHARS, type AnalyzeLine, type GameDetail, type GameMove,
+} from '../api/client'
+import { copyText } from '../lib/clipboard'
 import { beforeMove, isUserError, parsePlyTarget, resolvePly } from '../lib/gameLinks'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
@@ -89,6 +93,10 @@ export default function GameReview() {
     typeof plyTarget === 'number' ? plyTarget : null,
   )
   const [copied, setCopied] = useState<'idle' | 'done' | 'failed'>('idle')
+  const [copiedAnnotated, setCopiedAnnotated] = useState<'idle' | 'done' | 'failed'>('idle')
+  // Where "Save annotated PGN" put the file (or why it failed); stays until
+  // the next save so the path can be read and selected.
+  const [saved, setSaved] = useState<{ ok: boolean; text: string } | null>(null)
   // Hover cursor on the eval chart. We track this ourselves (rounded to the
   // nearest real ply) instead of letting Recharts' Tooltip draw one, because
   // its default cursor snaps to the nearest data point — which now includes
@@ -121,6 +129,31 @@ export default function GameReview() {
     queryKey: ['game', id],
     queryFn: () => getGame(id!),
     enabled: !!id,
+  })
+
+  const queryClient = useQueryClient()
+  // The bookmark (star): shown at once, rolled back if the save fails. The
+  // game lists show the star, so they are refreshed afterwards.
+  const bookmarkMutation = useMutation({
+    mutationFn: (next: boolean) => updateGame(id!, { is_bookmarked: next }),
+    onMutate: (next: boolean) => {
+      const prev = queryClient.getQueryData<GameDetail>(['game', id])
+      if (prev) queryClient.setQueryData<GameDetail>(['game', id], { ...prev, is_bookmarked: next })
+      return { prev }
+    },
+    onError: (_e, _next, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(['game', id], ctx.prev)
+    },
+    onSuccess: (data) => {
+      const prev = queryClient.getQueryData<GameDetail>(['game', id])
+      if (prev) queryClient.setQueryData<GameDetail>(['game', id], { ...prev, is_bookmarked: data.is_bookmarked })
+      if (prev) queryClient.invalidateQueries({ queryKey: ['games', prev.player_id] })
+    },
+  })
+  const saveMutation = useMutation({
+    mutationFn: () => saveAnnotatedPgn(id!),
+    onSuccess: (file) => setSaved({ ok: true, text: `Saved to ${file.path}` }),
+    onError: (e) => setSaved({ ok: false, text: `Could not save the file: ${e instanceof Error ? e.message : 'unknown error'}` }),
   })
 
   const game = query.data
@@ -528,25 +561,22 @@ export default function GameReview() {
 
   const copyPgn = async () => {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(game.pgn)
-      } else {
-        // Older WebView without the async clipboard API.
-        const ta = document.createElement('textarea')
-        ta.value = game.pgn
-        ta.style.position = 'fixed'
-        ta.style.opacity = '0'
-        document.body.appendChild(ta)
-        ta.select()
-        const ok = document.execCommand('copy')
-        document.body.removeChild(ta)
-        if (!ok) throw new Error('copy failed')
-      }
+      await copyText(game.pgn)
       setCopied('done')
     } catch {
       setCopied('failed')
     }
     setTimeout(() => setCopied('idle'), 2000)
+  }
+  // The annotated PGN comes from the backend (evals, NAGs, best lines, note).
+  const copyAnnotated = async () => {
+    try {
+      await copyText(getAnnotatedPgn(game.id).then((r) => r.pgn))
+      setCopiedAnnotated('done')
+    } catch {
+      setCopiedAnnotated('failed')
+    }
+    setTimeout(() => setCopiedAnnotated('idle'), 2000)
   }
   const boardOrientation: 'white' | 'black' = userIsWhite ? 'white' : 'black'
   const currentMove = currentPly > 0 ? game.moves[currentPly - 1] : null
@@ -613,7 +643,7 @@ export default function GameReview() {
           list's right edge instead of stretching to the full max-w-7xl page
           width. */}
       <div
-        className="bg-[#16162a] border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex items-center gap-3 text-sm lg:max-w-[var(--top-bar-w)]"
+        className="bg-[#16162a] border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm lg:max-w-[var(--top-bar-w)]"
         style={{ '--top-bar-w': boardSize > 0 ? `${boardSize + 382}px` : 'none' } as React.CSSProperties}
       >
         {backTo ? (
@@ -644,6 +674,17 @@ export default function GameReview() {
         <ResultBadge result={game.user_result} variant="pill" className="text-sm font-medium whitespace-nowrap">
           {game.result} &middot; {resultPhrase(game.user_result)}
         </ResultBadge>
+        <button
+          type="button"
+          onClick={() => bookmarkMutation.mutate(!game.is_bookmarked)}
+          aria-pressed={game.is_bookmarked}
+          aria-label={game.is_bookmarked ? 'Remove bookmark' : 'Bookmark this game'}
+          title={game.is_bookmarked ? 'Bookmarked: click to remove' : 'Bookmark this game'}
+          className="px-1.5 py-0.5 rounded border border-gray-600 text-sm leading-none hover:border-indigo-500 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+          style={{ color: game.is_bookmarked ? 'var(--warning)' : 'var(--text-secondary)' }}
+        >
+          <span aria-hidden>{game.is_bookmarked ? '★' : '☆'}</span>
+        </button>
         {game.pgn && (
           <button
             onClick={copyPgn}
@@ -653,6 +694,43 @@ export default function GameReview() {
           >
             {copied === 'done' ? 'Copied ✓' : copied === 'failed' ? 'Copy failed' : 'Copy PGN'}
           </button>
+        )}
+        <button
+          type="button"
+          onClick={copyAnnotated}
+          className="px-2 py-0.5 rounded border border-gray-600 text-xs whitespace-nowrap hover:border-indigo-500 transition-colors"
+          style={{ color: copiedAnnotated === 'failed' ? 'var(--text-danger)' : 'var(--text-secondary)' }}
+          title="Copy the PGN with evaluations, clock times, ?! ? ?? marks, the best line at each error and your note"
+        >
+          {copiedAnnotated === 'done' ? 'Copied ✓' : copiedAnnotated === 'failed' ? 'Copy failed' : 'Copy annotated PGN'}
+        </button>
+        <button
+          type="button"
+          onClick={() => saveMutation.mutate()}
+          disabled={saveMutation.isPending}
+          className="px-2 py-0.5 rounded border border-gray-600 text-xs whitespace-nowrap hover:border-indigo-500 transition-colors disabled:opacity-50"
+          style={{ color: 'var(--text-secondary)' }}
+          title="Save the annotated PGN as a file in your Downloads folder"
+        >
+          {saveMutation.isPending ? 'Saving…' : 'Save annotated PGN'}
+        </button>
+      </div>
+      {bookmarkMutation.isError && (
+        <p className="text-xs mb-2" role="alert" style={{ color: 'var(--text-danger)' }}>
+          Could not change the bookmark: {bookmarkMutation.error.message}
+        </p>
+      )}
+      <div role="status" aria-live="polite" className="lg:max-w-[var(--top-bar-w)]"
+        style={{ '--top-bar-w': boardSize > 0 ? `${boardSize + 382}px` : 'none' } as React.CSSProperties}>
+        {saved && (
+          <p className="text-xs mb-2 flex items-center gap-2 break-all"
+            style={{ color: saved.ok ? 'var(--success)' : 'var(--text-danger)' }}>
+            <span>{saved.text}</span>
+            <button type="button" onClick={() => setSaved(null)} aria-label="Dismiss"
+              className="px-1 rounded hover:bg-gray-700/50" style={{ color: 'var(--text-muted)' }}>
+              ×
+            </button>
+          </p>
         )}
       </div>
 
@@ -958,6 +1036,8 @@ export default function GameReview() {
             </div>
           </div>
 
+          <GameNotes key={game.id} gameId={game.id} playerId={game.player_id} initial={game.notes ?? ''} />
+
           {/* Current move info — mainline only (the variation bar covers the
               explored line). */}
           {!variation && currentMove && (
@@ -1050,6 +1130,75 @@ export default function GameReview() {
           </div>
         </div>
       </div>
+    </div>
+  )
+}
+
+// Your note on the game. Saved when the field loses focus or after a short
+// pause in typing; the line under it says whether it is saved.
+const NOTE_SAVE_DELAY_MS = 1200
+
+function GameNotes({ gameId, playerId, initial }: { gameId: string; playerId: string; initial: string }) {
+  const queryClient = useQueryClient()
+  const [text, setText] = useState(initial)
+  const [savedText, setSavedText] = useState(initial)
+  const [status, setStatus] = useState<{ kind: 'idle' | 'saving' | 'saved' | 'error'; message?: string }>({ kind: 'idle' })
+  const tooLong = text.length > GAME_NOTES_MAX_CHARS
+
+  const save = useCallback(async (value: string) => {
+    if (value === savedText || value.length > GAME_NOTES_MAX_CHARS) return
+    setStatus({ kind: 'saving' })
+    try {
+      const out = await updateGame(gameId, { notes: value })
+      setSavedText(value)
+      setStatus({ kind: 'saved' })
+      const prev = queryClient.getQueryData<GameDetail>(['game', gameId])
+      if (prev) queryClient.setQueryData<GameDetail>(['game', gameId], { ...prev, notes: out.notes })
+      queryClient.invalidateQueries({ queryKey: ['games', playerId] })
+    } catch (e) {
+      setStatus({ kind: 'error', message: e instanceof Error ? e.message : 'unknown error' })
+    }
+  }, [gameId, playerId, queryClient, savedText])
+
+  // Save after a pause in typing.
+  useEffect(() => {
+    if (text === savedText) return
+    const t = setTimeout(() => { void save(text) }, NOTE_SAVE_DELAY_MS)
+    return () => clearTimeout(t)
+  }, [text, save, savedText])
+
+  let statusText = ''
+  if (tooLong) statusText = `Too long: at most ${GAME_NOTES_MAX_CHARS.toLocaleString()} characters. Not saved.`
+  else if (status.kind === 'saving') statusText = 'Saving…'
+  else if (status.kind === 'saved' && text === savedText) statusText = 'Saved ✓'
+  else if (status.kind === 'error') statusText = `Not saved: ${status.message}`
+  else if (text !== savedText) statusText = 'Unsaved changes'
+
+  return (
+    <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
+      <label htmlFor={`notes-${gameId}`} className="text-[11px] uppercase tracking-wide block mb-1"
+        style={{ color: 'var(--text-muted)' }}>
+        Your note
+      </label>
+      <textarea
+        id={`notes-${gameId}`}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => { void save(text) }}
+        rows={2}
+        aria-describedby={`notes-status-${gameId}`}
+        placeholder="What to remember from this game…"
+        className="w-full px-2 py-1 text-sm rounded border resize-y focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+        style={{ background: 'var(--bg-primary)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+      />
+      <p id={`notes-status-${gameId}`} role="status" aria-live="polite" className="text-[11px] mt-0.5 min-h-[1em]"
+        style={{
+          color: tooLong || status.kind === 'error'
+            ? 'var(--text-danger)'
+            : status.kind === 'saved' ? 'var(--success)' : 'var(--text-muted)',
+        }}>
+        {statusText}
+      </p>
     </div>
   )
 }

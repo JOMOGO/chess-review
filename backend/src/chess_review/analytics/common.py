@@ -10,13 +10,20 @@
   all tempos together.
 * Accuracy: stored per game and colour (``Game.white_accuracy`` etc.); read
   the user's value with :func:`user_accuracy_sql` instead of loading moves.
+* Stored evals: a position can have several eval rows (depths, sources);
+  every reader takes the one :func:`best_stored_evals` picks.
 """
 
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.models import Game, GameMove
+from chess_review.models import Game, GameMove, PositionEval
 
 CPL_CAP = 1000
 
@@ -73,3 +80,51 @@ def count_decided_sql() -> Any:
     """SQL aggregate: number of decided games in the group (the denominator
     for win/draw/loss rates)."""
     return func.sum(case((decided_sql(), 1), else_=0))
+
+
+@dataclass(frozen=True)
+class StoredEval:
+    """One position's eval row as the readers use it (White's point of
+    view, mate in moves; ``best_move_uci``/``pv`` may be empty)."""
+
+    eval_cp: int | None
+    eval_mate: int | None
+    best_move_uci: str
+    pv: str
+    depth: int
+    engine: str
+
+
+_EVAL_CHUNK = 500  # keeps IN (...) lists well under SQLite's parameter limit
+
+
+async def best_stored_evals(
+    session: AsyncSession, position_ids: Iterable[uuid.UUID],
+) -> dict[uuid.UUID, StoredEval]:
+    """The eval row per position: the deepest row with a score, the most
+    recent on a tie. The same choice the analysis makes when it reads its
+    cache (and the re-classify migrations make), so the best move and line
+    shown anywhere are the ones the classification used."""
+    best: dict[uuid.UUID, tuple[tuple[int, datetime], StoredEval]] = {}
+    ids = sorted(set(position_ids))
+    for i in range(0, len(ids), _EVAL_CHUNK):
+        rows = (await session.execute(
+            select(
+                PositionEval.position_id, PositionEval.depth, PositionEval.computed_at,
+                PositionEval.eval_cp, PositionEval.eval_mate,
+                PositionEval.best_move_uci, PositionEval.pv, PositionEval.engine,
+            ).where(
+                PositionEval.position_id.in_(ids[i:i + _EVAL_CHUNK]),
+                or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
+            )
+        )).all()
+        for r in rows:
+            rank = (r.depth, r.computed_at)
+            prev = best.get(r.position_id)
+            if prev is None or rank > prev[0]:
+                best[r.position_id] = (rank, StoredEval(
+                    eval_cp=r.eval_cp, eval_mate=r.eval_mate,
+                    best_move_uci=r.best_move_uci or "", pv=r.pv or "",
+                    depth=r.depth, engine=r.engine,
+                ))
+    return {pid: v[1] for pid, v in best.items()}

@@ -511,3 +511,100 @@ async def test_new_steps_are_noops_on_a_fresh_database(file_engine: AsyncEngine)
             "0 column(s) added, accuracy stored for 0 game(s)"
         )
 
+
+
+# --- steps 12-14 (motifs re-detected, notes and bookmarks, practice attempts) ----
+
+async def test_step12_replaces_stored_motifs_and_changes_nothing_else(session: AsyncSession) -> None:
+    gid = await _analyze(session, RUY_EXCHANGE)
+    before = await _snapshot(gid)
+    async with async_session() as s:
+        game = await s.get(Game, gid)
+        assert game is not None
+        game.notes, game.is_bookmarked = "keep me", True
+        user_move = (await s.execute(
+            select(GameMove.id).where(GameMove.game_id == gid, GameMove.is_user_move.is_(True))
+        )).scalars().first()
+        # A motif the old detector could have written; the current one doesn't.
+        s.add(MoveTactic(game_move_id=user_move, motif="discovered_attack"))
+        await s.commit()
+
+    summary = await _run_step(migrations._step12_redetect_motifs)
+    assert "0 move(s) changed, 0 reset" in summary
+    async with async_session() as s:
+        motifs = (await s.execute(
+            select(MoveTactic.motif).join(GameMove, GameMove.id == MoveTactic.game_move_id)
+            .where(GameMove.game_id == gid)
+        )).scalars().all()
+        game = await s.get(Game, gid)
+    assert "discovered_attack" not in motifs
+    assert await _snapshot(gid) == before
+    assert game is not None and game.analyzed_at is not None
+    assert (game.notes, game.is_bookmarked) == ("keep me", True)
+
+
+async def test_step13_adds_note_and_bookmark_columns_to_an_older_database(
+    session: AsyncSession,
+) -> None:
+    player = await make_player(session)
+    game = await make_game(session, player, ["e4"])
+    await session.commit()
+    async with app_engine.begin() as conn:
+        await conn.execute(text("DROP INDEX ix_games_player_bookmarked"))
+        await conn.execute(text("ALTER TABLE games DROP COLUMN notes"))
+        await conn.execute(text("ALTER TABLE games DROP COLUMN is_bookmarked"))
+    assert await _run_step(migrations._step13_add_game_notes_and_bookmarks) == (
+        "2 column(s) added, 1 index ensured"
+    )
+    assert "ix_games_player_bookmarked" in await _index_names()
+    async with async_session() as s:
+        stored = await s.get(Game, game.id)
+    assert stored is not None and stored.notes is None and stored.is_bookmarked is False
+    # Run again (a database created after the change): nothing to add.
+    assert (await _run_step(migrations._step13_add_game_notes_and_bookmarks)).startswith("0 column(s)")
+
+
+async def test_step14_creates_the_practice_table(session: AsyncSession) -> None:
+    async with app_engine.begin() as conn:
+        await conn.execute(text("DROP TABLE practice_attempts"))
+    assert await _run_step(migrations._step14_add_practice_attempts_table) == "table created"
+    names = await _index_names()
+    assert {"ix_practice_attempts_player_fen", "ix_practice_attempts_game_ply"} <= names
+    assert await _run_step(migrations._step14_add_practice_attempts_table) == "table already present"
+
+
+async def test_reset_keeps_note_and_bookmark(session: AsyncSession) -> None:
+    gid = await _analyze(session, RUY_EXCHANGE)
+    async with async_session() as s:
+        game = await s.get(Game, gid)
+        assert game is not None
+        game.notes, game.is_bookmarked = "a note", True
+        await s.commit()
+    async with app_engine.begin() as conn:
+        await migrations._reset_games(conn, [gid])
+    async with async_session() as s:
+        game = await s.get(Game, gid)
+    assert game is not None and game.analyzed_at is None
+    assert (game.notes, game.is_bookmarked) == ("a note", True)
+
+    # And the re-analysis that follows leaves them too.
+    async with async_session() as s:
+        job = ImportJob(player_id=game.player_id, status="running")
+        s.add(job)
+        await s.commit()
+    assert await tasks._analyze_single_game(
+        gid, job.id, None, FakeOrchestrator(), tasks._Stats(), JobState()
+    )
+    async with async_session() as s:
+        game = await s.get(Game, gid)
+    assert game is not None and game.analyzed_at is not None
+    assert (game.notes, game.is_bookmarked) == ("a note", True)
+
+
+async def test_steps_12_to_14_are_noops_on_a_fresh_database(file_engine: AsyncEngine) -> None:
+    async with file_engine.begin() as conn:
+        assert (await migrations._step12_redetect_motifs(conn)).startswith("0 game(s)")
+        assert await migrations._step13_add_game_notes_and_bookmarks(conn) == (
+            "0 column(s) added, 1 index ensured"
+        )
+        assert await migrations._step14_add_practice_attempts_table(conn) == "table already present"

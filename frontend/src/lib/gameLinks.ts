@@ -69,3 +69,22 @@ export function withScope(href: string, range: TimeRange, timeClass: TimeClassFi
   const qs = params.toString()
   return qs ? `${path}?${qs}` : path
 }
+
+/** What the Practice page filters on (its URL parameters). */
+export interface PracticeSelection {
+  motif?: string
+  phase?: string
+  /** Exact opening name, with the colour you played it with. */
+  opening?: string
+  color?: string
+}
+
+/** The Practice page with a filter: "Practice these" links. */
+export function practiceHref(playerId: string, selection: PracticeSelection = {}): string {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(selection)) {
+    if (value) params.set(key, value)
+  }
+  const qs = params.toString()
+  return `/players/${playerId}/practice${qs ? `?${qs}` : ''}`
+}

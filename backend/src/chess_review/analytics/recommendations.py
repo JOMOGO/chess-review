@@ -678,6 +678,16 @@ def _page_href(player_id: uuid.UUID, page: str, **selection: str) -> str:
     return f"/players/{player_id}/{page}{qs}"
 
 
+def _practice_action(player_id: uuid.UUID, **selection: str) -> dict[str, Any]:
+    """"Practice these": the Practice page with the item's group as its
+    filter (the positions where you went wrong in that group)."""
+    return {
+        "kind": "practice",
+        "label": "Practice these",
+        "href": _page_href(player_id, "practice", **selection),
+    }
+
+
 # Lichess Puzzle Storm is the timed puzzle mode (analogous to chess.com Puzzle Rush).
 _PUZZLE_STORM_URL = "https://lichess.org/storm"
 
@@ -1031,6 +1041,7 @@ async def _detect_opening_leaks(
                     "label": f"Review your {o['games']} games in this opening",
                     "href": _opening_games_href(player_id, o),
                 },
+                _practice_action(player_id, opening=o["opening_name"], color=o["color"]),
                 {
                     "kind": "study_line",
                     "label": "Open on Lichess Opening Browser",
@@ -1125,6 +1136,7 @@ async def _detect_anti_repertoire(
                     "label": f"Review your {o['games']} games in this line",
                     "href": _opening_games_href(player_id, o),
                 },
+                _practice_action(player_id, opening=o["opening_name"], color=o["color"]),
             ],
         }
         _route(
@@ -1278,6 +1290,7 @@ async def _detect_phase_weakness(
                     "label": "Open Phase dashboard",
                     "href": f"/players/{player_id}/phases",
                 },
+                _practice_action(player_id, phase=ph),
             ],
         }
         if confirmed:
@@ -2626,6 +2639,7 @@ async def _detect_tactic_blindspot(
             "label": f"Open Tactical Patterns (punishing errors: {label})",
             "href": _page_href(player_id, "tactics", punish=motif),
         })
+        actions.append(_practice_action(player_id, motif=motif))
         item = {
             "id": f"tactic_blindspot:found:{motif}",
             "kind": "tactic_blindspot",
@@ -2694,6 +2708,7 @@ async def _detect_tactic_blindspot(
         "label": f"Open Tactical Patterns ({label}, at the missed move)",
         "href": _page_href(player_id, "tactics", motif=top.motif),
     })
+    actions.append(_practice_action(player_id, motif=top.motif))
 
     severity = 0.0
     volume = _share(int(top.games), analysed)
@@ -2940,6 +2955,7 @@ async def _detect_phase_vs_peer(
                     "label": "Open Phase Performance (with You/Opp/Δ breakdown)",
                     "href": f"/players/{player_id}/phases",
                 },
+                _practice_action(player_id, phase=ph),
                 {
                     "kind": "puzzle_theme",
                     "label": f"Solve Lichess '{theme}' puzzles",

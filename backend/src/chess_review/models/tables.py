@@ -94,6 +94,14 @@ class Game(Base):
     # is not recognised). Set at import; added and filled from the stored
     # PGN by migration 10 on existing databases. NULL reads as "unknown".
     termination: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The user's own note on the game and a bookmark ("star"), edited on the
+    # review page (``PATCH /api/games/{id}``). Nothing else writes them: the
+    # analysis, a reset by a migration and an import leave them alone. Added
+    # by migration 13 on existing databases.
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_bookmarked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0",
+    )
 
     player: Mapped["Player"] = relationship(back_populates="games")
     moves: Mapped[list["GameMove"]] = relationship(
@@ -108,6 +116,10 @@ class Game(Base):
         # 7 on existing databases.
         Index("ix_games_player_played", "player_id", "played_at"),
         Index("ix_games_player_analyzed", "player_id", "analyzed_at"),
+        # The game list's "bookmarked" filter and the dashboard's list of
+        # starred games (the flag sits after ``pgn`` in the row). Added by
+        # migration 13 on existing databases.
+        Index("ix_games_player_bookmarked", "player_id", "is_bookmarked"),
     )
 
 
@@ -252,6 +264,49 @@ class MoveTactic(Base):
     __table_args__ = (
         Index("ix_move_tactics_move_motif", "game_move_id", "motif", unique=True),
         Index("ix_move_tactics_motif", "motif"),
+    )
+
+
+class PracticeAttempt(Base):
+    """One finished attempt at one of the user's errors on the Practice page.
+
+    An attempt names the game and the ply of the erroneous move, plus the
+    position before that move (``fen_key``). None of these change when a
+    game is re-analysed or reset by a migration: the move rows are updated
+    in place, never deleted, and a position is its FEN. So an attempt keeps
+    pointing at the position that was practised, whatever the analysis
+    later says about it; the repetition schedule
+    (``analytics/practice.py``) goes by ``fen_key``, so a position the user
+    went wrong in in several games is one puzzle. Created by migration 14
+    on existing databases.
+    """
+
+    __tablename__ = "practice_attempts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_new_uuid)
+    player_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("players.id"), nullable=False
+    )
+    game_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("games.id"), nullable=False
+    )
+    ply: Mapped[int] = mapped_column(Integer, nullable=False)
+    fen_key: Mapped[str] = mapped_column(Text, nullable=False)
+    # Solved with the first move played (no second try, hint or solution).
+    correct: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # Moves played on this position before it was solved or given up.
+    tries: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Found eventually (on a later try or after the hint), without the
+    # solution being shown.
+    solved: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    hint_used: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+    __table_args__ = (
+        Index("ix_practice_attempts_player_fen", "player_id", "fen_key", "attempted_at"),
+        Index("ix_practice_attempts_game_ply", "game_id", "ply"),
     )
 
 

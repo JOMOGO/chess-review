@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, TypeVar
 
 import chess
-from sqlalchemy import bindparam, delete, exists, insert, or_, select, text, update
+from sqlalchemy import bindparam, delete, exists, func, insert, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.orm import aliased
 
@@ -900,6 +900,141 @@ async def _step11_store_move_time_spent(conn: AsyncConnection) -> str:
     )
 
 
+# --- step 12 -------------------------------------------------------------------
+
+async def _motif_counts(conn: AsyncConnection) -> dict[str, int]:
+    rows = (await conn.execute(
+        select(MoveTactic.motif, func.count()).group_by(MoveTactic.motif)
+    )).all()
+    return {motif: int(n) for motif, n in rows}
+
+
+async def _step12_redetect_motifs(conn: AsyncConnection) -> str:
+    """Re-detect the tactical motifs of every analyzed game.
+
+    The motif detector (``analysis/motifs.py``) counted the moving piece as
+    the piece it uncovered (a piece sliding along a line was a "discovered
+    attack"), read a captured defender's duties from the attacks of the
+    piece that took it, and counted pins, forks and traps the moving piece
+    already had before it moved. The stored ``MoveTactic`` rows were
+    written by that detector. This step runs the shared re-classify routine
+    (``_reclassify_batch``, as steps 2 and 4 do) from the stored evals: it
+    replaces each game's motif rows and endgame entry and rewrites the
+    classification, phase and accuracy with the same values as before (the
+    classifier did not change). No engine work. A game whose evals are
+    incomplete is reset, as in steps 2 and 4 (none are expected: every
+    analyzed game was classified from complete evals).
+    """
+    motif_counts_before = await _motif_counts(conn)
+    games = (await conn.execute(
+        select(Game.id, Game.user_color, Game.user_result)
+        .where(Game.analyzed_at.isnot(None))
+        .order_by(Game.id)
+    )).all()
+    reclassified = 0
+    moves_changed = 0
+    reset: list[uuid.UUID] = []
+    for batch in _chunks(games, _RECLASSIFY_GAMES_PER_BATCH):
+        done, changed, failed = await _reclassify_batch(conn, batch)
+        reclassified += done
+        moves_changed += changed
+        reset.extend(failed)
+    if reset:
+        await _reset_games(conn, reset)
+    motif_counts_after = await _motif_counts(conn)
+
+    def fmt(counts: dict[str, int]) -> str:
+        return ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"
+
+    logger.info(
+        "Migration 12: re-detected motifs in %d game(s) (%d move(s) changed, %d reset); "
+        "motif rows before: %s; after: %s",
+        reclassified, moves_changed, len(reset),
+        fmt(motif_counts_before), fmt(motif_counts_after),
+    )
+    return (
+        f"{reclassified} game(s) re-detected, {sum(motif_counts_before.values())} -> "
+        f"{sum(motif_counts_after.values())} motif row(s), {moves_changed} move(s) "
+        f"changed, {len(reset)} reset"
+    )
+
+
+# --- step 13 -------------------------------------------------------------------
+
+# Literal definitions (never user input), matching ``Game.notes``,
+# ``Game.is_bookmarked`` and the ``ix_games_player_bookmarked`` index.
+_STEP13_COLUMNS = (
+    ("notes", "TEXT"),
+    ("is_bookmarked", "BOOLEAN NOT NULL DEFAULT 0"),
+)
+_STEP13_INDEX = (
+    "CREATE INDEX IF NOT EXISTS ix_games_player_bookmarked ON games (player_id, is_bookmarked)"
+)
+
+
+async def _step13_add_game_notes_and_bookmarks(conn: AsyncConnection) -> str:
+    """Add ``games.notes`` and ``games.is_bookmarked`` (the user's note and
+    star on a game) and the index for the bookmarked filter.
+
+    Every existing game starts without a note and without a star
+    (``DEFAULT 0``). A column that is already there (a database created
+    after this change) is left alone; ``create_all`` does not add an index
+    to an existing table, so the index is ensured here either way.
+    """
+    present = {r[1] for r in (await conn.execute(text("PRAGMA table_info(games)"))).all()}
+    if not present:
+        return "no games table"
+    added = [name for name, _ in _STEP13_COLUMNS if name not in present]
+    for name, definition in _STEP13_COLUMNS:
+        if name in added:
+            await conn.execute(text(f"ALTER TABLE games ADD COLUMN {name} {definition}"))
+    await conn.execute(text(_STEP13_INDEX))
+    logger.info("Migration 13: added %d column(s) to games, ensured 1 index", len(added))
+    return f"{len(added)} column(s) added, 1 index ensured"
+
+
+# --- step 14 -------------------------------------------------------------------
+
+# Same definition ``Base.metadata.create_all`` gives ``PracticeAttempt``.
+_STEP14_TABLE = """
+CREATE TABLE IF NOT EXISTS practice_attempts (
+    id CHAR(32) NOT NULL,
+    player_id CHAR(32) NOT NULL,
+    game_id CHAR(32) NOT NULL,
+    ply INTEGER NOT NULL,
+    fen_key TEXT NOT NULL,
+    correct BOOLEAN NOT NULL,
+    tries INTEGER NOT NULL,
+    solved BOOLEAN NOT NULL,
+    hint_used BOOLEAN NOT NULL,
+    attempted_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
+    FOREIGN KEY(player_id) REFERENCES players (id),
+    FOREIGN KEY(game_id) REFERENCES games (id)
+)
+"""
+_STEP14_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS ix_practice_attempts_player_fen "
+    "ON practice_attempts (player_id, fen_key, attempted_at)",
+    "CREATE INDEX IF NOT EXISTS ix_practice_attempts_game_ply "
+    "ON practice_attempts (game_id, ply)",
+)
+
+
+async def _step14_add_practice_attempts_table(conn: AsyncConnection) -> str:
+    """Create ``practice_attempts`` (the Practice page's attempts) with its
+    indexes. The lifespan's ``create_all`` normally created it already; the
+    step makes the schema change explicit and is a no-op then."""
+    existed = bool((await conn.execute(text("PRAGMA table_info(practice_attempts)"))).all())
+    await conn.execute(text(_STEP14_TABLE))
+    for ddl in _STEP14_INDEXES:
+        await conn.execute(text(ddl))
+    logger.info(
+        "Migration 14: practice_attempts %s", "already present" if existed else "created",
+    )
+    return "table already present" if existed else "table created"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -912,6 +1047,9 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (9, "store-game-accuracy", _step9_store_game_accuracy),
     (10, "store-game-termination", _step10_store_game_termination),
     (11, "store-move-time-spent", _step11_store_move_time_spent),
+    (12, "redetect-motifs", _step12_redetect_motifs),
+    (13, "add-game-notes-and-bookmarks", _step13_add_game_notes_and_bookmarks),
+    (14, "add-practice-attempts-table", _step14_add_practice_attempts_table),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

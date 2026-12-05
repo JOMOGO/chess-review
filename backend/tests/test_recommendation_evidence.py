@@ -109,7 +109,7 @@ _TENTATIVE_KEYS = {
 # Pages of the app (App.tsx) an in-app action may point at.
 _APP_PAGES = {
     "games", "openings", "phases", "time", "accuracy", "ratings",
-    "recommendations", "tactics", "endgames", "endings",
+    "recommendations", "tactics", "endgames", "endings", "practice",
 }
 
 _REC_SOURCE = Path(rec.__file__).read_text(encoding="utf-8")
@@ -493,3 +493,20 @@ def test_typescript_evidence_types_match() -> None:
     assert _ts_interface_fields(source, "TentativeEvidence") == _TENTATIVE_KEYS | {"arm"}
     assert _ts_interface_fields(source, "SampleGame") == {"game_id", "move_ply"}
     assert _ts_interface_fields(source, "EndingSample") == {"game_id", "final_ply"}
+
+
+async def test_group_items_link_to_practice(mem_session: AsyncSession) -> None:  # noqa: F811
+    """An opening, phase or motif item offers "Practice these" with its group
+    as the Practice page's filter."""
+
+    def practice_query(item: dict) -> dict[str, list[str]]:
+        (href,) = [a["href"] for a in item["actions"] if a["kind"] == "practice"]
+        assert urlsplit(href).path.endswith("/practice")
+        return parse_qs(urlsplit(href).query)
+
+    _, (leak,) = await _opening_leak(mem_session)
+    assert practice_query(leak) == {"opening": ["Bad"], "color": ["white"]}
+    _, phase_items = await _phase_weakness(mem_session)
+    assert practice_query(phase_items[0]) == {"phase": [phase_items[0]["evidence"]["phase"]]}
+    _, (tactic,) = await _tactic_blindspot(mem_session)
+    assert practice_query(tactic) == {"motif": [tactic["evidence"]["motif"]]}

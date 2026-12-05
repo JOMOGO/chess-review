@@ -1,11 +1,12 @@
 import { useEffect, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation } from '@tanstack/react-query'
-import { BookOpen, Clock, Crown, Flag, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
+import { BookOpen, Clock, Crown, Dumbbell, Flag, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
 import {
   listGames, startImport, isApiError,
-  getAccuracyTrend,
+  getAccuracyTrend, saveBookmarkedPgn,
 } from '../api/client'
+import { practiceHref } from '../lib/gameLinks'
 import { setStoredPlayer, setStoredImport, getStoredImport, getStoredPlayer, clearStoredPlayer } from '../lib/storage'
 import { useAnalysisCoverage, useLastImport, usePlayer } from '../lib/usePlayerData'
 import QueryError from '../components/QueryError'
@@ -54,6 +55,15 @@ export default function PlayerDashboard() {
     queryFn: () => listGames(id!, { limit: 5 }),
     enabled: !!id,
   })
+
+  // Your bookmarked games (the star on the review page): a short list, only
+  // shown when there are any. Not range-filtered: a bookmark is a bookmark.
+  const bookmarkedQuery = useQuery({
+    queryKey: ['games', id, { bookmarked: true, limit: 5 }],
+    queryFn: () => listGames(id!, { bookmarked: true, limit: 5 }),
+    enabled: !!id,
+  })
+  const saveBookmarked = useMutation({ mutationFn: () => saveBookmarkedPgn(id!) })
 
   const trendQuery = useQuery({
     queryKey: ['accuracyTrend', id, range, timeClass],
@@ -281,6 +291,24 @@ export default function PlayerDashboard() {
         </div>
       </Link>
 
+      <Link
+        to={practiceHref(id!)}
+        className="block rounded-lg p-4 border mb-3 transition-colors hover:border-indigo-500"
+        style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+      >
+        <div className="flex items-center gap-3">
+          <Dumbbell className="w-6 h-6 text-indigo-400" strokeWidth={1.75} />
+          <div>
+            <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Practice your own mistakes
+            </p>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+              Positions from your games where you went wrong, as puzzles.
+            </p>
+          </div>
+        </div>
+      </Link>
+
       <div className="grid grid-cols-3 gap-3 mb-8">
         <NavCard to={`/players/${id}/games`} Icon={List} label="Games" desc={`${totalGames} games`} />
         <NavCard to={`/players/${id}/accuracy`} Icon={Target} label="Accuracy" desc="Trend over time" />
@@ -292,6 +320,70 @@ export default function PlayerDashboard() {
         <NavCard to={`/players/${id}/endgames`} Icon={Crown} label="Endgames" desc="Conversion of won endgames" />
         <NavCard to={`/players/${id}/endings`} Icon={Flag} label="Game Endings" desc="On time, resigned, drawn" />
       </div>
+
+      {bookmarkedQuery.isError ? (
+        <div className="mb-8">
+          <QueryError
+            compact
+            message="Could not load your bookmarked games."
+            error={bookmarkedQuery.error}
+            onRetry={() => bookmarkedQuery.refetch()}
+          />
+        </div>
+      ) : bookmarkedQuery.data && bookmarkedQuery.data.total > 0 && (
+        <section className="mb-8" aria-labelledby="bookmarked-heading">
+          <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+            <h2 id="bookmarked-heading" className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+              <span aria-hidden style={{ color: 'var(--warning)' }}>★</span> Bookmarked games
+            </h2>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => saveBookmarked.mutate()}
+                disabled={saveBookmarked.isPending}
+                title="Save every bookmarked game, annotated, as one PGN file in your Downloads folder"
+                className="px-3 py-1 text-xs rounded border hover:border-indigo-500 disabled:opacity-50"
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+              >
+                {saveBookmarked.isPending ? 'Saving…' : 'Save all as PGN'}
+              </button>
+              <Link to={`/players/${id}/games?bookmarked=yes`} className="text-sm text-indigo-400 hover:text-indigo-300">
+                View all ({bookmarkedQuery.data.total}) →
+              </Link>
+            </div>
+          </div>
+          <div role="status" aria-live="polite">
+            {saveBookmarked.isSuccess && (
+              <p className="text-xs mb-2 break-all" style={{ color: 'var(--success)' }}>
+                Saved {saveBookmarked.data.games} game{saveBookmarked.data.games === 1 ? '' : 's'} to {saveBookmarked.data.path}
+              </p>
+            )}
+            {saveBookmarked.isError && (
+              <p className="text-xs mb-2" style={{ color: 'var(--text-danger)' }}>
+                Could not save the file: {saveBookmarked.error.message}
+              </p>
+            )}
+          </div>
+          <div className="space-y-1.5">
+            {bookmarkedQuery.data.games.map((g) => (
+              <GameRow
+                key={g.id}
+                to={`/games/${g.id}`}
+                from={`/players/${id}`}
+                userColor={g.user_color}
+                result={g.user_result}
+                playedAt={g.played_at}
+                players={`${g.white_username} vs ${g.black_username}`}
+                badge={g.has_notes && (
+                  <span className="text-xs leading-none" style={{ color: 'var(--text-muted)' }}
+                    role="img" aria-label="Has a note" title="Has a note">✎</span>
+                )}
+                meta={<span>{g.opening_name || g.eco || '?'} &middot; {g.time_class}</span>}
+              />
+            ))}
+          </div>
+        </section>
+      )}
 
       <div>
         <div className="flex items-center justify-between mb-3">
