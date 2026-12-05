@@ -20,13 +20,16 @@ The original brief for this project described a Docker/Postgres/Redis/ARQ web se
 ## Architecture
 
 ### Entry point and process model
-- `backend/src/chess_review/entry.py` is the app entry. It picks a free port, starts uvicorn on a background thread, polls `/api/health`, then opens a `pywebview` window pointing at the local server. Closing the window shuts uvicorn down.
-- `backend/src/chess_review/main.py` defines the FastAPI app and a `lifespan` that:
-  1. `Base.metadata.create_all` against SQLite (no Alembic migration runs at startup — the `alembic/versions/` folder is empty).
+- `backend/src/chess_review/entry.py` is the app entry. It picks a free port, starts uvicorn on a background thread, polls `/api/health`, then opens a `pywebview` window pointing at the local server. If the server does not come up it opens an error window with the log path instead of exiting silently. Closing the window shuts uvicorn down.
+- `backend/src/chess_review/main.py` defines the FastAPI app and a `lifespan` that only does the fast part, so `/api/health` answers at once and the window always opens:
+  1. `Base.metadata.create_all` against SQLite.
   2. Starts the `TaskManager` (async in-process queue).
-  3. Auto-downloads Stockfish via `engine/sf_download.py` if no binary exists in the app-data dir.
-  4. Starts the `StockfishPool` (one `chess.engine.UciProtocol` per worker).
-  5. Mounts `frontend/dist` as static + SPA fallback so any non-`/api/...` path serves `index.html`.
+  3. Starts the background startup task (`startup.py`).
+  4. Mounts `frontend/dist` as static + SPA fallback so any non-`/api/...` path serves `index.html`.
+- `backend/src/chess_review/startup.py` runs the slow part in the background, in order: data migrations (`migrations.py`, in their own thread), closing import jobs left `running` by the previous session, auto-downloading Stockfish via `engine/sf_download.py` if no binary exists, starting the `StockfishPool` (one `chess.engine.UciProtocol` per worker), and planning recovery jobs for unanalyzed games. `/api/health` reports the phase (`startup`, `engine_state`); every other `/api/...` route answers 503 until the phase is `ready`, and the frontend shows `StartupScreen` meanwhile. A failed engine download does not block the app; `POST /api/engine/retry` tries again without a restart.
+
+### Schema and data migrations (`migrations.py`)
+Numbered run-once steps tracked in SQLite `PRAGMA user_version`; each step runs in one transaction together with the version bump. `create_all` only creates missing tables, so a new column or index on an existing table, or a repair of stored data, needs a new step here. Append a step; never edit or renumber a released one. Steps must be no-ops on an empty database.
 
 ### Data paths (`util/paths.py`)
 PyInstaller-aware. App data **always** lives in `%LOCALAPPDATA%/ChessReview/` (DB, log, downloaded Stockfish, WebView2 profile) — dev mode and the packaged `.exe` deliberately share it so they look at the same data. Static frontend is `sys._MEIPASS/static` when frozen, `<repo>/frontend/dist` in dev.
@@ -42,14 +45,14 @@ Per-position analysis priority in `engine/analysis_orchestrator.py`:
 3. **Lichess cloud eval** (`lichess_cloud.py`) — skipped past `settings.cloud_max_ply` (default 40), coverage tanks past the opening.
 4. **Local Stockfish** on the pinned engine via `StockfishPool.analyse_on` (no semaphore handoff).
 
-Two-tier strategy: an **inventory pass** at `inventory_depth` (default 14) for every position, then a **deep pass** at `deep_depth` (default 22) re-runs the positions on either side of any move whose eval swings by more than `swing_threshold_cp` (default 100). Forced-move positions (exactly one legal move) skip the search and copy the after-position's eval.
+Two-tier strategy: an **inventory pass** at `inventory_depth` (default 14) for every position, then a **deep pass** at `deep_depth` (default 25) re-runs the positions on either side of any move whose eval swings by more than `swing_threshold_cp` (default 100). Forced-move positions (exactly one legal move) skip the search and copy the after-position's eval.
 
 After all evals land, `classify_move` (in `analysis_orchestrator.py`) labels each move best/good/inaccuracy/mistake/blunder using cp loss thresholds 10/40/100/300, with dampening when both before and after are already winning/losing. `classify_phase` uses ply + non-king piece count.
 
 ### Stockfish pool
 `engine/stockfish_pool.py`. Manages N `python-chess` engine subprocesses (`creationflags=CREATE_NO_WINDOW` on Windows so no console pops up). `analyse(game=...)` passes the game token straight through to `python-chess` — it only sends `ucinewgame` when the token changes, so a stable per-game value keeps the TT hot. `auto_hash_mb` sizes `Hash` MB per engine targeting ~1/4 of total RAM split across the pool, clamped to [256, 1024]. Detects RAM via `GlobalMemoryStatusEx` on Windows.
 
-`engine/cpu_detect.py` runs raw CPUID via shellcode in `VirtualAlloc`'d executable memory (Windows-only) to pick the best Stockfish build tier (`avx512icl` → `bmi2` → `x86-64` fallback chain).
+`engine/cpu_detect.py` runs raw CPUID via shellcode in `VirtualAlloc`'d executable memory (Windows-only) to pick the best Stockfish build tier for the CPU (see `STOCKFISH_TIERS`). If that build cannot be downloaded or started, `sf_download.py` falls back straight to the plain `x86-64` build; there is no step-by-step chain through the tiers in between.
 
 ### Frontend
 React 19 + Vite + Tailwind 4 + TanStack Query + `react-chessboard` + Recharts + `react-router-dom` v7. `frontend/vite.config.ts` proxies `/api` to `http://localhost:18765` for dev. Routes live in `App.tsx`; pages in `src/pages/`; the API client (with all response type defs) is `src/api/client.ts`. Dark mode + import progress toast persist via `lib/storage.ts` (localStorage).
@@ -67,13 +70,17 @@ All commands assume the repo root `C:\code\chess-review` (PowerShell paths). The
 pip install -e "backend[dev]"
 
 # Run the FastAPI server in dev mode (auto-reload, CORS enabled for :5173)
+# NOTE the `--loop asyncio:ProactorEventLoop`: on Windows, `--reload` makes uvicorn
+# pick the SelectorEventLoop, which CANNOT spawn subprocesses — so Stockfish fails to
+# start ("Engine unavailable") even though game import works. Forcing the Proactor loop
+# fixes it. The packaged .exe (entry.py, no --reload) already gets Proactor and is fine.
 $env:CHESS_REVIEW_DEV_MODE = "true"
-uvicorn chess_review.main:app --host 127.0.0.1 --port 18765 --reload --app-dir backend/src
+uvicorn chess_review.main:app --host 127.0.0.1 --port 18765 --reload --app-dir backend/src --loop asyncio:ProactorEventLoop
 
 # Run the full desktop app (uvicorn + pywebview window)
 python -m chess_review.entry   # or: chess-review  (after pip install -e)
 
-# Tests (none exist yet under backend/tests/, but the harness is configured)
+# Tests (backend/tests/; they redirect the database and app-data dir, use no network and start no Stockfish)
 pytest backend            # all
 pytest backend -k fen_key # single test by keyword
 ```
@@ -99,7 +106,7 @@ The spec file (`chess_review.spec`) bundles `frontend/dist/` as `static/` and li
 ### Env overrides
 Anything in `config.py::Settings` accepts the `CHESS_REVIEW_` prefix, e.g.:
 - `CHESS_REVIEW_INVENTORY_DEPTH=18` / `CHESS_REVIEW_DEEP_DEPTH=25` — engine depths
-- `CHESS_REVIEW_SF_WORKERS=4` — override the half-of-cores default
+- `CHESS_REVIEW_SF_WORKERS=4` — override the `cores - 2` default
 - `CHESS_REVIEW_SF_HASH_MB=512` — override the auto-sizing
 - `CHESS_REVIEW_SYZYGY_PATH=...` — directory of `.rtbw/.rtbz` for in-engine tablebase probing
 - `CHESS_REVIEW_LICHESS_CLOUD_ENABLED=false` — disable cloud lookups
@@ -123,4 +130,6 @@ These come from the spec and are enforced (or should be) in the code:
 - `engine/cpu_detect.py` JITs shellcode to call `CPUID` directly because there's no stdlib API for it. Touch with care; it's `ctypes` + `VirtualAlloc`.
 - `taskqueue/manager.py` is a deliberate replacement for ARQ/Redis (single-user app, no need). `JobState` is passed into the task function as a `progress=` kwarg so tasks can update counters live.
 - The cloud-eval skip past `cloud_max_ply=40` exists because Lichess's cache hit rate cliffs after the opening; querying past that just adds latency.
-- `lifespan` calls `Base.metadata.create_all` instead of running Alembic. `backend/alembic/versions/` is empty — schema lives in `models/tables.py`. If you need to evolve the schema in production, write a migration and wire Alembic into the lifespan or a CLI command.
+- There is no Alembic. The schema lives in `models/tables.py`, `lifespan` calls `Base.metadata.create_all`, and changes to existing tables or stored data go through a numbered step in `migrations.py` (single user, single SQLite file).
+- A position the engine failed on is never treated as 0.00: the game stays unanalyzed (`analyzed_at` NULL) and startup recovery retries it. `eval_to_cp(None, None)` means "no evaluation", not "equal".
+- Only one import or reanalysis job runs per player at a time (per-player lock in `taskqueue/tasks.py`; `start_import` returns the running job).
