@@ -121,7 +121,10 @@ async def schedule_recovery(tm: TaskManager, pool: object) -> int:
             continue
         logger.info("Recovering %d unanalyzed game(s) for player %s", count, player_id)
         job_id = await create_reanalysis_job(player_id, count)
-        await tm.enqueue(reanalyze_player, str(player_id), sf_pool=pool, job_id=str(job_id))
+        await tm.enqueue(
+            reanalyze_player, str(player_id),
+            job_key=str(job_id), sf_pool=pool, job_id=str(job_id),
+        )
         planned += 1
     return planned
 

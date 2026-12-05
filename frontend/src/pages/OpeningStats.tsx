@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, LabelList,
@@ -11,8 +11,10 @@ import {
 import { rangeToPlayedFrom } from '../lib/timeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { scoreColor, relativeDate } from '../lib/openings'
-import { colorIcon, resultIcon, resultColor } from '../lib/format'
+import { colorIcon } from '../lib/format'
 import WdlBar from '../components/WdlBar'
+import GameRow from '../components/GameRow'
+import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { gameHref, useFromHere } from '../lib/gameLinks'
@@ -223,21 +225,12 @@ export default function OpeningStats({
         <span className="text-xs uppercase tracking-wide ml-3" style={{ color: 'var(--text-muted)' }}>
           Min games per branch
         </span>
-        <div className="inline-flex rounded border overflow-hidden text-xs" style={{ borderColor: 'var(--border)' }}>
-          {MIN_GAMES_OPTIONS.map((n) => (
-            <button
-              key={n}
-              onClick={() => setMinGames(n)}
-              className={`px-2.5 py-1 transition-colors ${minGames === n ? 'font-semibold' : ''}`}
-              style={{
-                background: minGames === n ? 'var(--accent-bg, #4f46e5)' : 'transparent',
-                color: minGames === n ? 'white' : 'var(--text-secondary)',
-              }}
-            >
-              {n}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          label="Min games per branch"
+          value={minGames}
+          onChange={setMinGames}
+          options={MIN_GAMES_OPTIONS.map((n) => ({ value: n, label: n }))}
+        />
       </div>
 
       {sorted.length === 0 ? (
@@ -361,27 +354,17 @@ export default function OpeningStats({
 }
 
 function GroupToggle({ value, onChange }: { value: GroupMode; onChange: (v: GroupMode) => void }) {
-  const opts: { v: GroupMode; label: string }[] = [
-    { v: 'flat', label: 'Flat' },
-    { v: 'eco', label: 'ECO' },
-    { v: 'name', label: 'Name' },
-  ]
   return (
-    <div className="inline-flex rounded border overflow-hidden text-xs" style={{ borderColor: 'var(--border)' }}>
-      {opts.map((o) => (
-        <button
-          key={o.v}
-          onClick={() => onChange(o.v)}
-          className={`px-2.5 py-1 transition-colors ${value === o.v ? 'font-semibold' : ''}`}
-          style={{
-            background: value === o.v ? 'var(--accent-bg, #4f46e5)' : 'transparent',
-            color: value === o.v ? 'white' : 'var(--text-secondary)',
-          }}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
+    <SegmentedControl
+      label="Group openings"
+      value={value}
+      onChange={onChange}
+      options={[
+        { value: 'flat', label: 'Flat' },
+        { value: 'eco', label: 'ECO' },
+        { value: 'name', label: 'Name' },
+      ]}
+    />
   )
 }
 
@@ -412,7 +395,9 @@ function OpeningRow({
       }}
     >
       <button
+        type="button"
         onClick={onToggle}
+        aria-expanded={isOpen}
         className="w-full p-3 flex items-center justify-between text-left hover:opacity-90"
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -498,7 +483,9 @@ function GroupBlock({
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       <button
+        type="button"
         onClick={onToggle}
+        aria-expanded={isOpen}
         className="w-full p-3 flex items-center justify-between text-left hover:opacity-90"
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -605,40 +592,27 @@ function OpeningGames({
       {games.map((g) => {
         const ap = accuracyByGameId.get(g.id)
         return (
-          <Link
+          <GameRow
             key={g.id}
+            variant="compact"
             to={gameHref(g.id, 'opening')}
-            state={{ from }}
+            from={from}
             title="Opens at your first error in the opening, or where the opening ends"
-            className="block rounded px-2 py-1.5 text-xs flex items-center justify-between hover:bg-gray-700/50"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <span className="truncate">
-              {colorIcon(g.user_color)}{' '}
-              {g.white_username} vs {g.black_username}
-            </span>
-            <span className="flex items-center gap-3 flex-shrink-0">
-              {ap && (
-                <>
-                  <span style={{ color: 'var(--text-muted)' }}>
-                    {ap.accuracy.toFixed(1)}% acc
-                  </span>
-                  <span style={{ color: 'var(--text-muted)' }}>
-                    {ap.avg_cpl.toFixed(1)} CPL
-                  </span>
-                </>
-              )}
-              <span style={{ color: 'var(--text-muted)' }}>
-                {new Date(g.played_at).toLocaleDateString()}
-              </span>
-              <span
-                className={resultColor(g.user_result)}
-                style={g.user_result === 'draw' ? { color: 'var(--text-muted)' } : undefined}
-              >
-                {resultIcon(g.user_result)}
-              </span>
-            </span>
-          </Link>
+            userColor={g.user_color}
+            result={g.user_result}
+            playedAt={g.played_at}
+            players={`${g.white_username} vs ${g.black_username}`}
+            aside={ap && (
+              <>
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {ap.accuracy.toFixed(1)}% acc
+                </span>
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {ap.avg_cpl.toFixed(1)} CPL
+                </span>
+              </>
+            )}
+          />
         )
       })}
     </div>

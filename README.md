@@ -16,33 +16,53 @@ across all your games — not just one-off blunders.
 ## How it works
 
 - Imports chess.com archives newest-first, parses PGNs with `python-chess`, and **deduplicates positions** across games via a normalized FEN key (halfmove/fullmove stripped).
-- **Two-pass Stockfish analysis**: shallow inventory at depth 14, deep re-analysis at depth 22 on the positions on either side of any move whose eval swings by more than 100 cp.
+- **Two-pass Stockfish analysis**: an inventory pass at depth 14 over every position, then a deep pass at depth 25 on the positions on either side of any move whose eval swings by more than 100 cp, plus a few likely missed tactics per game. Both depths can be changed on the Settings page.
 - **Engine pinned per game** so the transposition table stays hot across overlapping positions in the same game.
 - **Cache layered before the engine**: in-DB `PositionEval` rows → Lichess tablebase (≤7 pieces) → Lichess cloud eval (opening only) → local Stockfish.
-- **CPU-tier-matched Stockfish build** auto-downloaded on first launch (AVX-512 → BMI2 → x86-64 fallback chain), sized via CPUID.
+- **Stockfish is downloaded on first launch** (not bundled): a CPU-tier-matched Stockfish 18 build (AVX-512 → BMI2 → x86-64 fallback chain, picked via CPUID). The window opens right away and shows the download; if it fails, the progress panel has a retry button.
 
 ## Install
 
-Download `chess-review.exe` from the [Releases](../../releases) page and double-click.
+Download `chess-review.exe` from the [Releases](../../releases) page and double-click. The first start needs an internet connection to download Stockfish (about 30 MB).
 
-App data (SQLite DB, log, downloaded Stockfish binary) lives in `%LOCALAPPDATA%\ChessReview\`. Uninstalling is just deleting the `.exe` and that folder.
+App data (SQLite DB, log, downloaded Stockfish binary) lives in `%LOCALAPPDATA%\ChessReview\`; the Settings page shows the paths and opens them in Explorer. Uninstalling is just deleting the `.exe` and that folder.
+
+Only one copy of the app runs at a time: starting it again brings the open window to the front.
+
+## Using it
+
+- Import a chess.com username; the progress panel (top right) shows the download and the analysis. New games are fetched each time the app opens.
+- The panel's **Cancel** stops an import or analysis. Finished games stay analyzed; the rest is analyzed the next time the app starts.
+- **Settings** (navigation bar): analysis depths, number of Stockfish workers, Lichess cloud on/off, "Check for new games now", the version and the data paths. The page says when each change takes effect: depths for games analyzed from then on, the cloud switch from the next analysis run, the worker count after a restart. A deeper setting does not re-analyze games that are already analyzed.
 
 ## Build from source
 
-Requires Python 3.12+ and Node 20+ on Windows.
+Requires Python 3.12+ and Node 22 on Windows (the CI and release builds use Python 3.12 and Node 22).
 
 ```powershell
 pip install -e "backend[dev,build]"
 cd frontend; npm install; cd ..
-python build.py     # produces dist/chess-review.exe
+python build.py     # tests + lint + frontend build, then dist/chess-review.exe
+python build.py --skip-checks   # build without running the tests and the lint first
 ```
+
+`build.py` stops before PyInstaller if a check fails. It also refuses to build when the installed package metadata doesn't match the version in `backend/pyproject.toml` (an editable install keeps the old version until it is reinstalled); run the `pip install -e` line again then.
+
+## Tests and checks
+
+```powershell
+python -m pytest backend          # backend tests (no Stockfish, no network)
+cd frontend; npm run lint; npm run build
+```
+
+GitHub Actions runs the same three checks on every push and pull request (`.github/workflows/ci.yml`); the release workflow runs them before it builds the `.exe`.
 
 ## Dev loop
 
 ```powershell
 # Terminal 1 — backend (FastAPI on :18765)
 $env:CHESS_REVIEW_DEV_MODE = "true"
-uvicorn chess_review.main:app --reload --app-dir backend/src --port 18765
+uvicorn chess_review.main:app --host 127.0.0.1 --port 18765 --reload --app-dir backend/src --loop asyncio:ProactorEventLoop
 
 # Terminal 2 — frontend (Vite on :5173, proxies /api to :18765)
 cd frontend
@@ -51,9 +71,11 @@ npm run dev
 
 Then open <http://localhost:5173>.
 
+`--loop asyncio:ProactorEventLoop` matters on Windows: with `--reload`, uvicorn otherwise picks an event loop that can't start subprocesses, so Stockfish never starts ("Engine unavailable") although importing works. Dev mode and the packaged app share the data folder in `%LOCALAPPDATA%\ChessReview\`.
+
 ## Configuration
 
-Anything in `backend/src/chess_review/config.py::Settings` accepts a `CHESS_REVIEW_` env prefix or an entry in `.env`. Useful knobs:
+The common settings are on the Settings page. Underneath, anything in `backend/src/chess_review/config.py::Settings` accepts a `CHESS_REVIEW_` env prefix or an entry in `.env`. Order: defaults < values saved on the Settings page < environment variables / `.env` (a setting fixed by the environment is shown as such on the page and can't be changed there). Useful knobs:
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -76,4 +98,4 @@ Engine: Stockfish 18, called via UCI subprocess from a per-process engine pool.
 
 ## License
 
-[GPL-3.0-only](LICENSE). The bundled Stockfish 18 binary is also GPL-3.0-only.
+[GPL-3.0-only](LICENSE). Stockfish 18, which the app downloads on first start, is also GPL-3.0-only.

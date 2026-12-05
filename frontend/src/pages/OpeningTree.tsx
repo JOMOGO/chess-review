@@ -6,6 +6,7 @@ import { getOpeningTree, type TimeClassFilter, type TimeRange } from '../api/cli
 import type { OpeningTreeNode } from '../api/client'
 import { scoreColor } from '../lib/openings'
 import WdlBar from '../components/WdlBar'
+import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { withScope } from '../lib/gameLinks'
@@ -106,21 +107,12 @@ export default function OpeningTree({
           <span className="text-xs uppercase tracking-wide ml-3" style={{ color: 'var(--text-muted)' }}>
             Min games per branch
           </span>
-          <div className="inline-flex rounded border overflow-hidden text-xs" style={{ borderColor: 'var(--border)' }}>
-            {MIN_VISITS_OPTIONS.map((n) => (
-              <button
-                key={n}
-                onClick={() => setMinVisits(n)}
-                className={`px-2.5 py-1 transition-colors ${minVisits === n ? 'font-semibold' : ''}`}
-                style={{
-                  background: minVisits === n ? 'var(--accent-bg, #4f46e5)' : 'transparent',
-                  color: minVisits === n ? 'white' : 'var(--text-secondary)',
-                }}
-              >
-                {n}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            label="Min games per branch"
+            value={minVisits}
+            onChange={setMinVisits}
+            options={MIN_VISITS_OPTIONS.map((n) => ({ value: n, label: n }))}
+          />
         </span>
       </div>
 
@@ -159,27 +151,17 @@ export default function OpeningTree({
 }
 
 function ColorToggle({ value, onChange }: { value: ColorFilter; onChange: (v: ColorFilter) => void }) {
-  const opts: { v: ColorFilter; label: string }[] = [
-    { v: 'all', label: 'All' },
-    { v: 'white', label: '♔ White' },
-    { v: 'black', label: '♚ Black' },
-  ]
   return (
-    <div className="inline-flex rounded border overflow-hidden text-xs" style={{ borderColor: 'var(--border)' }}>
-      {opts.map((o) => (
-        <button
-          key={o.v}
-          onClick={() => onChange(o.v)}
-          className={`px-2.5 py-1 transition-colors ${value === o.v ? 'font-semibold' : ''}`}
-          style={{
-            background: value === o.v ? 'var(--accent-bg, #4f46e5)' : 'transparent',
-            color: value === o.v ? 'white' : 'var(--text-secondary)',
-          }}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
+    <SegmentedControl
+      label="You play"
+      value={value}
+      onChange={onChange}
+      options={[
+        { value: 'all', label: 'All' },
+        { value: 'white', label: '♔ White' },
+        { value: 'black', label: '♚ Black' },
+      ]}
+    />
   )
 }
 

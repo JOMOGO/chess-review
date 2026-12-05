@@ -5,11 +5,12 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, StrictBool, StrictInt, field_validator
 
 
 class HealthResponse(BaseModel):
     status: str
+    version: str
     db: bool
     engine: str
     queue: bool
@@ -94,85 +95,52 @@ class ImportStatusResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
-class GameListItem(BaseModel):
-    id: str
-    white_username: str
-    black_username: str
-    white_rating: int | None
-    black_rating: int | None
-    user_color: str
-    result: str
-    user_result: str
-    time_control: str
-    time_class: str
-    eco: str | None
-    opening_name: str | None
-    played_at: datetime
-    ply_count: int
-    analyzed_at: datetime | None
-
-    model_config = {"from_attributes": True}
+class CancelImportResponse(BaseModel):
+    # False when the player had no unfinished job (or it ended by itself
+    # just before the cancel arrived).
+    cancelled: bool
+    job_id: uuid.UUID | None = None
 
 
-class GameMoveOut(BaseModel):
-    ply: int
-    san: str
-    uci: str
-    fen_before: str | None = None
-    fen_after: str | None = None
-    clock_remaining_ms: int | None
-    eval_before_cp: int | None
-    eval_after_cp: int | None
-    cp_loss: int | None
-    classification: str | None
-    phase: str | None
-    is_user_move: bool
-
-    model_config = {"from_attributes": True}
+class SettingItem(BaseModel):
+    value: int | bool
+    default: int | bool
+    # Set by an environment variable (or .env): shown, not editable.
+    locked: bool
+    env_var: str
+    minimum: int | None = None
+    maximum: int | None = None
 
 
-class GameDetail(BaseModel):
-    id: str
-    white_username: str
-    black_username: str
-    white_rating: int | None
-    black_rating: int | None
-    user_color: str
-    result: str
-    user_result: str
-    time_control: str
-    time_class: str
-    eco: str | None
-    opening_name: str | None
-    played_at: datetime
-    ply_count: int
-    pgn: str
-    moves: list[GameMoveOut]
-
-    model_config = {"from_attributes": True}
+class SettingsResponse(BaseModel):
+    version: str
+    data_dir: str
+    log_file: str
+    cpu_count: int
+    # Stockfish engines this session was started with, and what "auto"
+    # (sf_workers = 0) means on this machine.
+    workers_running: int
+    workers_auto: int
+    settings: dict[str, SettingItem]
 
 
-class OpeningTreeNode(BaseModel):
-    fen_key: str
-    san: str
-    visit_count: int
-    avg_cp_loss: float
-    total_cp_loss: int
-    children: list["OpeningTreeNode"] = []
+class SettingsUpdate(BaseModel):
+    """Only the fields that change; strict types (no "14" or true-as-1)."""
+
+    model_config = {"extra": "forbid"}
+
+    inventory_depth: StrictInt | None = None
+    deep_depth: StrictInt | None = None
+    # 0 = auto.
+    sf_workers: StrictInt | None = None
+    lichess_cloud_enabled: StrictBool | None = None
 
 
-class InsightPhasePerformance(BaseModel):
-    phase: str
-    color: str | None
-    sample_size: int
-    avg_cpl: float
-    blunder_rate: float
-    mistake_rate: float
-    inaccuracy_rate: float
+class OpenPathRequest(BaseModel):
+    # Only these two fixed locations can be opened; never a path from the
+    # request.
+    target: Literal["data_dir", "log_file"]
 
 
-class InsightTimePressure(BaseModel):
-    bucket: str
-    sample_size: int
-    avg_cpl: float
-    blunder_rate: float
+class OpenPathResponse(BaseModel):
+    opened: str

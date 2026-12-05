@@ -604,12 +604,38 @@ async def _step5_add_deep_progress_columns(conn: AsyncConnection) -> str:
     return f"{len(added)} column(s) added" if added else "columns already present"
 
 
+# --- step 6 --------------------------------------------------------------------
+
+# Same definition ``Base.metadata.create_all`` gives ``AppSetting``.
+_STEP6_TABLE = """
+CREATE TABLE IF NOT EXISTS app_settings (
+    "key" TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY ("key")
+)
+"""
+
+
+async def _step6_add_app_settings_table(conn: AsyncConnection) -> str:
+    """Create ``app_settings`` (values saved on the Settings page).
+
+    The lifespan's ``create_all`` normally created it already before this
+    runs; the step makes the schema change explicit and is a no-op then.
+    """
+    existed = bool((await conn.execute(text("PRAGMA table_info(app_settings)"))).all())
+    await conn.execute(text(_STEP6_TABLE))
+    logger.info("Migration 6: app_settings %s", "already present" if existed else "created")
+    return "table already present" if existed else "table created"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
     (3, "reset-games-without-deep-pass", _step3_reset_games_without_deep_pass),
     (4, "fix-tablebase-scores-and-reclassify", _step4_fix_tablebase_scores_and_reclassify),
     (5, "add-deep-progress-columns", _step5_add_deep_progress_columns),
+    (6, "add-app-settings-table", _step6_add_app_settings_table),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

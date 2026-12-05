@@ -1,6 +1,7 @@
-import { useState, useRef, useEffect, useMemo } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { useState, useRef, useEffect, useMemo, useId } from 'react'
+import { useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
+import GameRow from '../components/GameRow'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import { listGames, type GameListParams, type TimeRange } from '../api/client'
 import QueryError from '../components/QueryError'
@@ -240,9 +241,9 @@ export default function GameList() {
             { value: 'no', label: 'Not yet' },
           ]}
         />
-        <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }}>Sort by</span>
+        <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }} aria-hidden>Sort by</span>
         <Select
-          label=""
+          ariaLabel="Sort by"
           value={sort}
           onChange={(v) => { setSort(v as Sort); resetPage() }}
           options={[
@@ -253,12 +254,12 @@ export default function GameList() {
           ]}
         />
         <Select
-          label=""
+          ariaLabel="Sort order"
           value={order}
           onChange={(v) => { setOrder(v as Order); resetPage() }}
           options={[
-            { value: 'desc', label: '↓' },
-            { value: 'asc', label: '↑' },
+            { value: 'desc', label: '↓ Descending' },
+            { value: 'asc', label: '↑ Ascending' },
           ]}
         />
         <button
@@ -331,12 +332,14 @@ export default function GameList() {
         />
         <div className="sm:col-span-2 lg:col-span-3">
           <label
+            htmlFor="game-list-opening"
             className="text-xs uppercase tracking-wide block mb-1"
             style={{ color: 'var(--text-muted)' }}
           >
             Opening contains
           </label>
           <input
+            id="game-list-opening"
             value={opening}
             onChange={(e) => { setOpening(e.target.value); resetPage() }}
             placeholder="e.g. Caro-Kann, Sicilian, Catalan…"
@@ -396,50 +399,34 @@ export default function GameList() {
               const oppRating = g.user_color === 'white' ? g.black_rating : g.white_rating
               const myRating = g.user_color === 'white' ? g.white_rating : g.black_rating
               return (
-                <Link
+                <GameRow
                   key={g.id}
+                  large
                   to={`/games/${g.id}`}
-                  state={{ from: `/players/${id}/games?${searchParams.toString()}` }}
-                  className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
-                  style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
-                >
-                  <div className="flex justify-between items-center">
-                    <div className="flex items-center gap-2">
-                      <span className="text-lg">{g.user_color === 'white' ? '♔' : '♚'}</span>
-                      <span className="text-sm" style={{ color: 'var(--text-primary)' }}>
-                        {g.white_username}
-                        {g.white_rating ? ` (${g.white_rating})` : ''} vs{' '}
-                        {g.black_username}
-                        {g.black_rating ? ` (${g.black_rating})` : ''}
-                      </span>
-                      {!g.analyzed_at && (
-                        <span
-                          className="text-[10px] px-1.5 py-0.5 rounded ml-1"
-                          style={{
-                            background: 'var(--bg-hover)',
-                            color: 'var(--text-muted)',
-                          }}
-                        >
-                          not analyzed
-                        </span>
-                      )}
-                    </div>
+                  from={`/players/${id}/games?${searchParams.toString()}`}
+                  userColor={g.user_color}
+                  result={g.user_result}
+                  playedAt={g.played_at}
+                  players={
+                    <>
+                      {g.white_username}
+                      {g.white_rating ? ` (${g.white_rating})` : ''} vs{' '}
+                      {g.black_username}
+                      {g.black_rating ? ` (${g.black_rating})` : ''}
+                    </>
+                  }
+                  badge={!g.analyzed_at && (
                     <span
-                      className={`text-sm font-medium ${
-                        g.user_result === 'win'
-                          ? 'text-green-400'
-                          : g.user_result === 'loss'
-                            ? 'text-red-400'
-                            : 'text-gray-400'
-                      }`}
+                      className="text-[10px] px-1.5 py-0.5 rounded ml-1"
+                      style={{
+                        background: 'var(--bg-hover)',
+                        color: 'var(--text-muted)',
+                      }}
                     >
-                      {g.user_result === 'win' ? '✓ Win' : g.user_result === 'loss' ? '✕ Loss' : '½ Draw'}
+                      not analyzed
                     </span>
-                  </div>
-                  <div
-                    className="flex justify-between text-xs mt-1 ml-7"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
+                  )}
+                  meta={
                     <span className="flex items-center gap-2">
                       <span>{g.opening_name || g.eco || '?'}</span>
                       <span style={{ color: 'var(--text-muted)' }}>|</span>
@@ -455,9 +442,8 @@ export default function GameList() {
                         </>
                       )}
                     </span>
-                    <span>{new Date(g.played_at).toLocaleDateString()}</span>
-                  </div>
-                </Link>
+                  }
+                />
               )
             })}
           </div>
@@ -508,6 +494,8 @@ function MultiSelect({
 }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const menuId = useId()
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -516,6 +504,19 @@ function MultiSelect({
     document.addEventListener('mousedown', handler)
     return () => document.removeEventListener('mousedown', handler)
   }, [])
+
+  // Escape closes the list and puts the focus back on its button.
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.stopPropagation()
+      setOpen(false)
+      buttonRef.current?.focus()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open])
 
   const toggle = (value: string) => {
     onChange(
@@ -528,7 +529,12 @@ function MultiSelect({
   return (
     <div ref={ref} className="relative">
       <button
+        ref={buttonRef}
+        type="button"
         onClick={() => setOpen(!open)}
+        aria-haspopup="true"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
         className={`px-3 py-1.5 text-sm rounded-lg border flex items-center gap-1.5
           ${selected.length > 0
             ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
@@ -544,19 +550,26 @@ function MultiSelect({
         {selected.length > 0 && (
           <span className="bg-indigo-500 text-white text-xs rounded-full w-4 h-4 flex items-center justify-center">
             {selected.length}
+            <span className="sr-only"> selected</span>
           </span>
         )}
-        <span className="text-xs ml-0.5">▾</span>
+        <span className="text-xs ml-0.5" aria-hidden>▾</span>
       </button>
 
       {open && (
         <div
+          id={menuId}
+          role="group"
+          aria-label={label}
           className="absolute top-full left-0 mt-1 rounded-lg shadow-xl z-50 min-w-[140px] border"
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
         >
           {options.map((opt) => (
             <button
               key={opt.value}
+              type="button"
+              role="checkbox"
+              aria-checked={selected.includes(opt.value)}
               onClick={() => toggle(opt.value)}
               className="w-full px-3 py-2 text-sm text-left flex items-center gap-2 hover:bg-gray-700/50"
               style={{
@@ -566,6 +579,7 @@ function MultiSelect({
               }}
             >
               <span
+                aria-hidden
                 className="w-3.5 h-3.5 border rounded flex items-center justify-center text-[10px]"
                 style={
                   selected.includes(opt.value)
@@ -575,7 +589,7 @@ function MultiSelect({
               >
                 {selected.includes(opt.value) ? '✓' : ''}
               </span>
-              <span>{opt.icon}</span>
+              <span aria-hidden>{opt.icon}</span>
               <span className={opt.color}>{opt.label}</span>
             </button>
           ))}
@@ -587,11 +601,14 @@ function MultiSelect({
 
 function Select({
   label,
+  ariaLabel,
   value,
   onChange,
   options,
 }: {
   label?: string
+  /** Name for screen readers when there is no visible label. */
+  ariaLabel?: string
   value: string
   onChange: (v: string) => void
   options: { value: string; label: string }[]
@@ -600,6 +617,7 @@ function Select({
     <label className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
       {label}
       <select
+        aria-label={label ? undefined : ariaLabel}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         className="px-2 py-1 text-sm rounded-md border"
@@ -634,15 +652,17 @@ function RangeRow({
   minPlaceholder: string
   maxPlaceholder: string
 }) {
+  const id = useId()
   return (
-    <div>
-      <label className="text-xs uppercase tracking-wide block mb-1" style={{ color: 'var(--text-muted)' }}>
+    <div role="group" aria-labelledby={id}>
+      <span id={id} className="text-xs uppercase tracking-wide block mb-1" style={{ color: 'var(--text-muted)' }}>
         {label}
-      </label>
+      </span>
       <div className="flex gap-2 items-center">
         <input
           type="number"
           inputMode="numeric"
+          aria-label={`${label}: minimum`}
           value={min}
           onChange={(e) => onMin(e.target.value)}
           placeholder={minPlaceholder}
@@ -653,6 +673,7 @@ function RangeRow({
         <input
           type="number"
           inputMode="numeric"
+          aria-label={`${label}: maximum`}
           value={max}
           onChange={(e) => onMax(e.target.value)}
           placeholder={maxPlaceholder}
@@ -677,14 +698,16 @@ function DateRangeRow({
   onFrom: (v: string) => void
   onTo: (v: string) => void
 }) {
+  const id = useId()
   return (
-    <div>
-      <label className="text-xs uppercase tracking-wide block mb-1" style={{ color: 'var(--text-muted)' }}>
+    <div role="group" aria-labelledby={id}>
+      <span id={id} className="text-xs uppercase tracking-wide block mb-1" style={{ color: 'var(--text-muted)' }}>
         {label}
-      </label>
+      </span>
       <div className="flex gap-2 items-center">
         <input
           type="date"
+          aria-label={`${label}: from`}
           value={from}
           onChange={(e) => onFrom(e.target.value)}
           className="w-full px-2 py-1 text-sm rounded-md border"
@@ -693,6 +716,7 @@ function DateRangeRow({
         <span style={{ color: 'var(--text-muted)' }}>—</span>
         <input
           type="date"
+          aria-label={`${label}: to`}
           value={to}
           onChange={(e) => onTo(e.target.value)}
           className="w-full px-2 py-1 text-sm rounded-md border"
@@ -754,8 +778,10 @@ function Pagination({
   }
 
   return (
-    <div className={`flex items-center gap-1 ${compact ? '' : 'flex-wrap'}`}>
+    <nav aria-label="Pages" className={`flex items-center gap-1 ${compact ? '' : 'flex-wrap'}`}>
       <button
+        type="button"
+        aria-label="Previous page"
         onClick={() => go(page - 1)}
         disabled={page <= 1}
         className={btnClass(false, page <= 1)}
@@ -769,6 +795,9 @@ function Pagination({
         ) : (
           <button
             key={p}
+            type="button"
+            aria-label={`Page ${p}`}
+            aria-current={p === page ? 'page' : undefined}
             onClick={() => go(p)}
             className={btnClass(p === page, false)}
             style={p === page ? undefined : inactiveStyle}
@@ -778,6 +807,8 @@ function Pagination({
         ),
       )}
       <button
+        type="button"
+        aria-label="Next page"
         onClick={() => go(page + 1)}
         disabled={page >= totalPages}
         className={btnClass(false, page >= totalPages)}
@@ -785,6 +816,6 @@ function Pagination({
       >
         ›
       </button>
-    </div>
+    </nav>
   )
 }

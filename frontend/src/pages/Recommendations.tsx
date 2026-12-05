@@ -19,6 +19,7 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { withScope } from '../lib/gameLinks'
+import { kindColor, tint } from '../lib/palette'
 
 const KIND_LABELS: Record<RecommendationKind, string> = {
   opening_leak: 'Opening',
@@ -36,26 +37,11 @@ const KIND_LABELS: Record<RecommendationKind, string> = {
   tilt: 'Tilt',
 }
 
-const KIND_COLORS: Record<RecommendationKind, string> = {
-  opening_leak: '#a78bfa',
-  phase_weakness: '#fb923c',
-  phase_vs_peer: '#818cf8',
-  time_pressure: '#f87171',
-  rating_wall: '#facc15',
-  color_asymmetry: '#34d399',
-  missed_wins: '#60a5fa',
-  endgame_pattern: '#a3e635',
-  anti_repertoire: '#c084fc',
-  tactic_blindspot: '#5eead4',
-  blunder_pattern: '#f43f5e',
-  time_of_day: '#22d3ee',
-  tilt: '#fb7185',
-}
+// Kind colours: lib/palette.ts (kindColor), values per theme in index.css.
 
 // A kind from a newer backend that this page doesn't know yet still renders.
 const kindLabel = (kind: string) =>
   KIND_LABELS[kind as RecommendationKind] ?? kind.replace(/_/g, ' ')
-const kindColor = (kind: string) => KIND_COLORS[kind as RecommendationKind] ?? '#94a3b8'
 
 const TREND_GLYPH: Record<'improving' | 'worsening' | 'stable', string> = {
   improving: '↓',
@@ -64,8 +50,8 @@ const TREND_GLYPH: Record<'improving' | 'worsening' | 'stable', string> = {
 }
 
 const TREND_COLOR: Record<'improving' | 'worsening' | 'stable', string> = {
-  improving: '#10b981',
-  worsening: '#ef4444',
+  improving: 'var(--success)',
+  worsening: 'var(--text-danger)',
   stable: 'var(--text-muted)',
 }
 
@@ -257,13 +243,13 @@ function RecommendationCard({
         opacity: tentative ? 0.85 : undefined,
       }}
     >
-      <button onClick={onToggle} className="w-full p-3 text-left flex items-start gap-3">
+      <button type="button" onClick={onToggle} aria-expanded={isOpen} className="w-full p-3 text-left flex items-start gap-3">
         <span
           className="mt-0.5 w-7 h-7 flex items-center justify-center rounded-full font-bold text-xs flex-shrink-0"
           style={
             tentative
               ? { border: '1px dashed var(--border)', color: 'var(--text-muted)' }
-              : { background: color + '22', color }
+              : { background: tint(color, 13), color }
           }
         >
           {tentative ? '?' : rank}
@@ -275,7 +261,7 @@ function RecommendationCard({
               style={
                 tentative
                   ? { background: 'var(--bg-hover)', color: 'var(--text-muted)' }
-                  : { background: color + '22', color }
+                  : { background: tint(color, 13), color }
               }
             >
               {kindLabel(r.kind)}
@@ -295,7 +281,7 @@ function RecommendationCard({
           {tentative ? <BarDistance rec={r} /> : <ScoreBar score={r.score} />}
           {!tentative && r.trend && <TrendChip trend={r.trend} />}
         </div>
-        <span className="w-5 text-center self-center" style={{ color: 'var(--text-muted)' }}>
+        <span className="w-5 text-center self-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
           {isOpen ? '▴' : '▾'}
         </span>
       </button>
@@ -556,8 +542,8 @@ function Catalogue() {
                 <span
                   className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded"
                   style={{
-                    background: KIND_COLORS[kind] + '22',
-                    color: KIND_COLORS[kind],
+                    background: tint(kindColor(kind), 13),
+                    color: kindColor(kind),
                   }}
                 >
                   {KIND_LABELS[kind]}
@@ -595,7 +581,7 @@ function BaselineStat({ label, value }: { label: string; value: string | number 
 
 function ScoreBar({ score }: { score: number }) {
   const pct = Math.round(score * 100)
-  const color = pct >= 70 ? '#ef4444' : pct >= 40 ? '#f59e0b' : '#10b981'
+  const color = pct >= 70 ? 'var(--text-danger)' : pct >= 40 ? 'var(--warning)' : 'var(--success)'
   return (
     <div className="flex flex-col items-end self-center min-w-[60px]">
       <span className="text-xs" style={{ color: 'var(--text-muted)' }}>priority</span>

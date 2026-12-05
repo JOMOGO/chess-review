@@ -11,8 +11,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chess_review.db import get_session
 from chess_review.ingestion.chesscom import ChessComClient, ChessComError, PlayerNotFoundError
 from chess_review.models import ImportJob, Player
-from chess_review.schemas import CreatePlayerRequest, ImportStatusResponse, PlayerOut
-from chess_review.taskqueue.tasks import ACTIVE_JOB_STATUSES, import_player_games
+from chess_review.schemas import (
+    CancelImportResponse,
+    CreatePlayerRequest,
+    ImportStatusResponse,
+    PlayerOut,
+)
+from chess_review.taskqueue.tasks import (
+    ACTIVE_JOB_STATUSES,
+    import_player_games,
+    mark_job_cancelled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,9 +142,56 @@ async def start_import(
         tm = request.app.state.task_manager
         await tm.enqueue(
             import_player_games, str(player.id),
+            job_key=str(job.id),
             job_id=str(job.id), sf_pool=request.app.state.sf_pool, full=full,
         )
     return {"job_id": str(job.id), "started": True}
+
+
+@router.post("/{player_id}/import/cancel", response_model=CancelImportResponse)
+async def cancel_import(
+    player_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> CancelImportResponse:
+    """Cancel the player's pending or running import/reanalysis job.
+
+    The job stops at its current step: games whose analysis had finished
+    stay analyzed, the game being analyzed at that moment stays unanalyzed
+    (``analyzed_at`` NULL), and the engines go back to the pool. The job
+    ends as ``cancelled``; nothing restarts it in this session (the startup
+    recovery picks up the remaining games next time). ``cancelled: false``
+    when there was no unfinished job, or it finished by itself first.
+    """
+    player = (await session.execute(
+        select(Player).where(Player.id == player_id)
+    )).scalar_one_or_none()
+    if not player:
+        raise HTTPException(status_code=404, detail="Player not found")
+
+    # Same lock as start_import, so no new job starts halfway through.
+    async with _start_lock:
+        active = (await session.execute(
+            select(ImportJob.id)
+            .where(
+                ImportJob.player_id == player.id,
+                ImportJob.status.in_(ACTIVE_JOB_STATUSES),
+            )
+            .order_by(ImportJob.started_at.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+        if active is None:
+            return CancelImportResponse(cancelled=False, job_id=None)
+        tm = request.app.state.task_manager
+        # Waits until the task has stopped (or never started).
+        await tm.cancel(str(active))
+        # Written after the task has ended, and only while the row is still
+        # unfinished: covers a job that never started as well as one that
+        # was cut off mid-way.
+        changed = await mark_job_cancelled(active)
+    if changed:
+        logger.info("Cancelled job %s for player %s", active, player.id)
+    return CancelImportResponse(cancelled=changed, job_id=active)
 
 
 @router.get("/{player_id}/import/status", response_model=ImportStatusResponse | None)

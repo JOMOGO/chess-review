@@ -254,3 +254,20 @@ class ImportJob(Base):
     )
 
     player: Mapped["Player"] = relationship(back_populates="import_jobs")
+
+
+class AppSetting(Base):
+    """One user setting saved from the Settings page, as JSON text.
+
+    Read at startup on top of the defaults in ``config.py``; an environment
+    variable (``CHESS_REVIEW_*`` or ``.env``) still wins. Created by
+    migration 6 on existing databases (and by ``create_all`` on new ones).
+    """
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )

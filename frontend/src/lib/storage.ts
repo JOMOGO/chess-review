@@ -80,3 +80,18 @@ export function onImportChanged(callback: () => void): () => void {
   window.addEventListener(IMPORT_EVENT, callback)
   return () => window.removeEventListener(IMPORT_EVENT, callback)
 }
+
+// Set once the on-open import has run for this window (or must not run).
+// sessionStorage, not localStorage: it resets every time the pywebview
+// window reopens, so the auto-import runs once per app launch.
+const AUTO_IMPORT_FLAG = 'chess_review_auto_import_done'
+
+export function isAutoImportDone(): boolean {
+  return !!sessionStorage.getItem(AUTO_IMPORT_FLAG)
+}
+
+/** No automatic import for the rest of this session (it ran, or the user
+ * cancelled a job and nothing should start again by itself). */
+export function suppressAutoImport(): void {
+  sessionStorage.setItem(AUTO_IMPORT_FLAG, '1')
+}

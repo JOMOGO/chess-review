@@ -3,6 +3,7 @@
 from pydantic_settings import BaseSettings
 
 from chess_review.util.paths import get_db_path, get_stockfish_path
+from chess_review.version import __version__
 
 
 class Settings(BaseSettings):
@@ -37,7 +38,7 @@ class Settings(BaseSettings):
     cloud_max_ply: int = 40
 
     # chess.com
-    chesscom_user_agent: str = "chess-review/0.1"
+    chesscom_user_agent: str = f"chess-review/{__version__}"
 
     # Server
     host: str = "127.0.0.1"
@@ -58,3 +59,9 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# Fields set through a ``CHESS_REVIEW_*`` environment variable or ``.env``.
+# Captured before anything is assigned at runtime (pydantic adds assigned
+# fields to ``model_fields_set``). Values saved on the Settings page never
+# override these (see ``app_settings.py``).
+ENV_SET_FIELDS: frozenset[str] = frozenset(settings.model_fields_set)

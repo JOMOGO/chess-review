@@ -1,10 +1,14 @@
 import { useEffect, useState, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { getImportStatus, getHealth, retryEngine, startImport } from '../api/client'
+import { cancelImport, getImportStatus, getHealth, isFinalJobStatus, retryEngine, startImport } from '../api/client'
 import type { ImportStatus } from '../api/client'
-import { getStoredImport, getStoredPlayer, setStoredImport, onImportChanged, isToastVisible, setToastVisible } from '../lib/storage'
+import {
+  getStoredImport, getStoredPlayer, setStoredImport, onImportChanged, isToastVisible, setToastVisible,
+  suppressAutoImport,
+} from '../lib/storage'
 import type { StoredImport } from '../lib/storage'
 import { invalidatePlayerData } from '../lib/refresh'
+import { tint } from '../lib/palette'
 
 // While a job runs, refresh what's on screen at a calm pace instead of on
 // every 1-second poll: game counts and lists at most every 10 s (only when
@@ -20,7 +24,7 @@ interface RefreshMark {
   value: number
 }
 
-// A job that reached done/failed. Kept in component state so the result
+// A job that reached done/failed/cancelled. Kept in component state so the result
 // (and any error) stays on screen after the stored import is cleared.
 interface FinishedJob {
   playerId: string
@@ -34,6 +38,10 @@ export default function ImportToast() {
   const [finished, setFinished] = useState<FinishedJob | null>(null)
   const [retrying, setRetrying] = useState(false)
   const [retryError, setRetryError] = useState<string | null>(null)
+  // Cancel: first a short confirmation, then the request.
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  const [cancelError, setCancelError] = useState<string | null>(null)
   const queryClient = useQueryClient()
   const prevPositions = useRef(0)
   const prevTime = useRef(0)
@@ -48,6 +56,8 @@ export default function ImportToast() {
     setStored(next)
     setVisible(isToastVisible())
     if (next) setFinished(null)  // a new job replaces the old result
+    setConfirmCancel(false)
+    setCancelError(null)
   }), [])
 
   const query = useQuery({
@@ -60,11 +70,11 @@ export default function ImportToast() {
       // A newer job was stored while this request was in flight (e.g. the
       // on-open import replacing a leftover entry): leave it alone.
       if (getStoredImport()?.jobId !== jobId) return s
-      // When the job ends (done or failed), keep a copy for display and
-      // clear the stored import right away, so the auto-import and Force
-      // import are never blocked by a finished job. A failure or a warning
-      // pops the toast open even if it was minimized.
-      if (s && (s.status === 'done' || s.status === 'failed')) {
+      // When the job ends (done, failed or cancelled), keep a copy for
+      // display and clear the stored import right away, so the auto-import
+      // and Force import are never blocked by a finished job. A failure or a
+      // warning pops the toast open even if it was minimized.
+      if (s && isFinalJobStatus(s.status)) {
         setFinished({ playerId, full, status: s })
         setRetryError(null)
         setStoredImport(null)
@@ -76,11 +86,7 @@ export default function ImportToast() {
       return s
     },
     enabled: !!stored,
-    refetchInterval: (q) => {
-      const s = q.state.data?.status
-      if (s === 'done' || s === 'failed') return false
-      return 1000
-    },
+    refetchInterval: (q) => (isFinalJobStatus(q.state.data?.status) ? false : 1000),
   })
 
   // The one ongoing health poll of the app: every 10 s, every second while
@@ -124,8 +130,7 @@ export default function ImportToast() {
   }, [engineState])
 
   const isDone = status?.status === 'done'
-  const isFailed = status?.status === 'failed'
-  const isActive = stored && status && !isDone && !isFailed
+  const isActive = stored && status && !isFinalJobStatus(status.status)
 
   const storedPlayerId = stored?.playerId
   const storedJobId = stored?.jobId
@@ -160,10 +165,11 @@ export default function ImportToast() {
     }
   }, [polledAt, importedGames, analyzedGames, storedPlayerId, storedJobId, queryClient])
 
-  // A clean "done" disappears by itself; failures and warnings stay until
-  // dismissed.
+  // A clean "done" and a cancel disappear by themselves; failures and
+  // warnings stay until dismissed.
   useEffect(() => {
-    if (finished?.status.status === 'done' && !finished.status.error) {
+    const st = finished?.status
+    if (st && ((st.status === 'done' && !st.error) || st.status === 'cancelled')) {
       const t = setTimeout(() => setFinished(null), 8000)
       return () => clearTimeout(t)
     }
@@ -178,6 +184,23 @@ export default function ImportToast() {
       .then(({ job_id }) => setStoredImport({ playerId, jobId: job_id, full }))
       .catch((e: unknown) => setRetryError(e instanceof Error ? e.message : 'Could not start the import'))
       .finally(() => setRetrying(false))
+  }
+
+  const cancelNow = () => {
+    if (!stored) return
+    const { playerId } = stored
+    setCancelling(true)
+    setCancelError(null)
+    // Nothing may start again by itself in this session: the on-open import
+    // waits for a running job to end and would then start a new one.
+    suppressAutoImport()
+    cancelImport(playerId)
+      .then(() => queryClient.invalidateQueries({ queryKey: ['importStatus', playerId] }))
+      .catch((e: unknown) => setCancelError(e instanceof Error ? e.message : 'Could not cancel'))
+      .finally(() => {
+        setCancelling(false)
+        setConfirmCancel(false)
+      })
   }
 
   // Calculate speed (positions/sec). Single effect handles both
@@ -241,17 +264,40 @@ export default function ImportToast() {
         ? 'Starting Stockfish…'
         : 'Engine unavailable'
 
-  // Nothing to show
-  if (!stored && !finished && engineOk) return null
-  if (!stored && !finished && !health) return null
-
-  // Minimized — don't render (navbar icon handles reopening)
-  if (!visible && (stored || finished)) return null
-
   const result = !stored ? finished?.status : undefined
 
+  // Read out by screen readers when it changes: job started / finished /
+  // failed / cancelled, engine problems. Never the counters, which change
+  // every second. Always rendered, also while the toast is hidden.
+  const announcement = result?.status === 'failed'
+    ? `Import failed. ${result.error ?? ''}`
+    : result?.status === 'cancelled'
+      ? 'Analysis cancelled.'
+      : result?.status === 'done'
+        ? (result.total_games === 0 ? 'Up to date: no new games.' : 'Analysis complete.')
+        : stored
+          ? 'Importing and analyzing games.'
+          : health && !engineOk && !engineBusy
+            ? `Engine unavailable. ${health.engine_error ?? ''}`
+            : ''
+  const live = (
+    <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+  )
+
+  // Nothing to show
+  if (!stored && !finished && engineOk) return live
+  if (!stored && !finished && !health) return live
+
+  // Minimized — don't render (navbar icon handles reopening)
+  if (!visible && (stored || finished)) return live
+
   return (
-    <div className="fixed top-16 right-4 bg-[#16162a] border border-gray-700 rounded-lg shadow-xl p-3 w-80 z-50 space-y-2">
+    <>
+    {live}
+    <section
+      aria-label="Import and analysis progress"
+      className="fixed top-16 right-4 bg-[#16162a] border border-gray-700 rounded-lg shadow-xl p-3 w-80 z-50 space-y-2"
+    >
       {/* Engine status */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2 text-xs">
@@ -260,12 +306,14 @@ export default function ImportToast() {
           <span className="text-gray-400">{engineLabel}</span>
         </div>
         {stored && (
-          <button onClick={() => setToastVisible(false)}
-            className="text-gray-500 hover:text-white text-xs" title="Minimize">✕</button>
+          <button type="button" onClick={() => setToastVisible(false)}
+            className="text-gray-500 hover:text-white text-xs" title="Minimize"
+            aria-label="Minimize the progress panel">✕</button>
         )}
         {result && (
-          <button onClick={() => setFinished(null)}
-            className="text-gray-500 hover:text-white text-xs" title="Dismiss">✕</button>
+          <button type="button" onClick={() => setFinished(null)}
+            className="text-gray-500 hover:text-white text-xs" title="Dismiss"
+            aria-label="Dismiss">✕</button>
         )}
       </div>
 
@@ -283,7 +331,9 @@ export default function ImportToast() {
                        hover:border-indigo-500 hover:text-white transition-colors">
             ↻ Try again
           </button>
-          {engineRetryError && <p className="text-red-400/70 text-[10px] mt-1">{engineRetryError}</p>}
+          {engineRetryError && (
+            <p className="text-[10px] mt-1" style={{ color: 'var(--text-danger)' }}>{engineRetryError}</p>
+          )}
         </div>
       )}
 
@@ -360,22 +410,22 @@ export default function ImportToast() {
           {analyzing && status!.analyzed_positions > 0 && (
             <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] pl-5">
               {status!.cache_hits > 0 && (
-                <span className="text-green-400/80" title="Already in local database">
+                <span style={{ color: 'var(--success)' }} title="Already in local database">
                   ⚡ {status!.cache_hits.toLocaleString()} cached
                 </span>
               )}
               {status!.cloud_hits > 0 && (
-                <span className="text-blue-400/80" title="Lichess cloud eval">
+                <span style={{ color: 'var(--source-cloud)' }} title="Lichess cloud eval">
                   ☁ {status!.cloud_hits.toLocaleString()} cloud
                 </span>
               )}
               {status!.tablebase_hits > 0 && (
-                <span className="text-purple-400/80" title="Perfect endgame eval (≤7 pieces)">
+                <span style={{ color: 'var(--source-tablebase)' }} title="Perfect endgame eval (≤7 pieces)">
                   ♚ {status!.tablebase_hits.toLocaleString()} tablebase
                 </span>
               )}
               {status!.engine_hits > 0 && (
-                <span className="text-orange-400/80" title="Computed by local Stockfish">
+                <span style={{ color: 'var(--source-engine)' }} title="Computed by local Stockfish">
                   ♜ {status!.engine_hits.toLocaleString()} Stockfish
                 </span>
               )}
@@ -384,7 +434,14 @@ export default function ImportToast() {
 
           {/* Progress bar + ETA */}
           <div>
-            <div className="w-full bg-gray-700 rounded-full h-1.5">
+            <div
+              className="w-full bg-gray-700 rounded-full h-1.5"
+              role="progressbar"
+              aria-label="Overall progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progress}
+            >
               <div className="bg-indigo-500 h-1.5 rounded-full transition-all"
                 style={{ width: `${progress}%` }} />
             </div>
@@ -393,6 +450,38 @@ export default function ImportToast() {
               {etaStr && <span className="text-[10px] text-gray-500">{etaStr}</span>}
             </div>
           </div>
+
+          {/* Cancel, with a short confirmation first */}
+          {confirmCancel ? (
+            <div className="rounded border p-2 text-xs" style={{ borderColor: 'var(--border)' }}>
+              <p style={{ color: 'var(--text-secondary)' }}>
+                Stop the import and analysis? Games that are finished stay analyzed;
+                the rest is analyzed the next time Chess Review starts.
+              </p>
+              <div className="mt-1.5 flex gap-2">
+                <button type="button" onClick={cancelNow} disabled={cancelling}
+                  className="px-2 py-1 border rounded disabled:opacity-40 transition-colors"
+                  style={{ borderColor: 'var(--danger)', color: 'var(--text-danger)' }}>
+                  {cancelling ? 'Stopping…' : 'Stop'}
+                </button>
+                <button type="button" onClick={() => setConfirmCancel(false)} disabled={cancelling}
+                  className="px-2 py-1 border border-gray-600 rounded text-gray-300
+                             hover:border-indigo-500 hover:text-white disabled:opacity-40 transition-colors">
+                  Keep going
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex justify-end">
+              <button type="button" onClick={() => setConfirmCancel(true)}
+                className="text-[11px] text-gray-500 hover:text-white underline-offset-2 hover:underline">
+                Cancel
+              </button>
+            </div>
+          )}
+          {cancelError && (
+            <p className="text-[10px]" style={{ color: 'var(--text-danger)' }}>{cancelError}</p>
+          )}
         </>
       )}
 
@@ -404,41 +493,61 @@ export default function ImportToast() {
                        hover:border-indigo-500 hover:text-white disabled:opacity-40 transition-colors">
             ↻ Try again
           </button>
-          {retryError && <p className="text-red-400/70 text-[10px] mt-1">{retryError}</p>}
+          {retryError && (
+            <p className="text-[10px] mt-1" style={{ color: 'var(--text-danger)' }}>{retryError}</p>
+          )}
+        </div>
+      )}
+
+      {result?.status === 'cancelled' && (
+        <div className="rounded p-2 border" style={{ borderColor: 'var(--border)' }}>
+          <div className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
+            <span aria-hidden>■</span> Cancelled
+          </div>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+            {result.analyzed_games > 0
+              ? `${result.analyzed_games} game${result.analyzed_games === 1 ? '' : 's'} analyzed before stopping. `
+              : ''}
+            The games that are left are analyzed the next time you start Chess Review.
+          </p>
         </div>
       )}
 
       {result?.status === 'done' && (
-        <div className="bg-green-900/20 border border-green-800/30 rounded p-2">
+        <div
+          className="border rounded p-2"
+          style={{ background: tint('var(--success)', 10), borderColor: tint('var(--success)', 30), color: 'var(--success)' }}
+        >
           {result.total_games === 0 ? (
             <>
-              <div className="flex items-center gap-1.5 text-green-400 text-sm font-medium">
-                <span>✓</span> Up to date
+              <div className="flex items-center gap-1.5 text-sm font-medium">
+                <span aria-hidden>✓</span> Up to date
               </div>
-              <p className="text-green-400/70 text-xs mt-0.5">No new games on chess.com</p>
+              <p className="text-xs mt-0.5">No new games on chess.com</p>
             </>
           ) : (
             <>
-              <div className="flex items-center gap-1.5 text-green-400 text-sm font-medium">
-                <span>✓</span> Analysis complete
+              <div className="flex items-center gap-1.5 text-sm font-medium">
+                <span aria-hidden>✓</span> Analysis complete
               </div>
-              <p className="text-green-400/70 text-xs mt-0.5">
+              <p className="text-xs mt-0.5">
                 {result.imported_games} games · {result.analyzed_positions.toLocaleString()} positions
               </p>
               <div className="flex flex-wrap gap-x-3 text-[10px] mt-1">
-                {result.cache_hits > 0 && <span className="text-green-400/60">⚡ {result.cache_hits.toLocaleString()} cached</span>}
-                {result.cloud_hits > 0 && <span className="text-green-400/60">☁ {result.cloud_hits.toLocaleString()} cloud</span>}
-                {result.tablebase_hits > 0 && <span className="text-green-400/60">♚ {result.tablebase_hits.toLocaleString()} tablebase</span>}
-                <span className="text-green-400/60">♜ {result.engine_hits.toLocaleString()} Stockfish</span>
+                {result.cache_hits > 0 && <span>⚡ {result.cache_hits.toLocaleString()} cached</span>}
+                {result.cloud_hits > 0 && <span>☁ {result.cloud_hits.toLocaleString()} cloud</span>}
+                {result.tablebase_hits > 0 && <span>♚ {result.tablebase_hits.toLocaleString()} tablebase</span>}
+                <span>♜ {result.engine_hits.toLocaleString()} Stockfish</span>
               </div>
             </>
           )}
           {result.error && (
-            <p className="text-amber-400/90 text-xs mt-1.5">⚠ {result.error}</p>
+            <p className="text-xs mt-1.5" style={{ color: 'var(--warning)' }}>⚠ {result.error}</p>
           )}
         </div>
       )}
-    </div>
+    </section>
+    </>
   )
 }
 
@@ -451,24 +560,25 @@ function StepBlock({ icon, title, subtitle, current, total, active, done }: {
   active: boolean
   done: boolean
 }) {
-  const stateColor = done ? 'text-green-400' : active ? 'text-white' : 'text-gray-600'
-  const subColor = done ? 'text-green-400/60' : active ? 'text-gray-400' : 'text-gray-600'
+  // Theme colours, no opacity on top: every state keeps 4.5:1.
+  const stateColor = done ? 'var(--success)' : active ? 'var(--text-primary)' : 'var(--text-muted)'
+  const subColor = done ? 'var(--success)' : active ? 'var(--text-secondary)' : 'var(--text-muted)'
 
   return (
-    <div className={`flex gap-2 ${done ? 'opacity-60' : ''}`}>
-      <span className={`text-sm mt-0.5 ${stateColor}`}>
+    <div className="flex gap-2">
+      <span className="text-sm mt-0.5" style={{ color: stateColor }} aria-hidden>
         {done ? '✓' : icon}
       </span>
       <div className="flex-1 min-w-0">
         <div className="flex items-center justify-between">
-          <span className={`text-sm font-medium ${stateColor}`}>{title}</span>
+          <span className="text-sm font-medium" style={{ color: stateColor }}>{title}</span>
           {total > 0 && (
             <span className={`text-xs font-mono ${active ? 'text-indigo-400' : 'text-gray-500'}`}>
               {current.toLocaleString()} / {total.toLocaleString()}
             </span>
           )}
         </div>
-        <p className={`text-[11px] ${subColor}`}>{subtitle}</p>
+        <p className="text-[11px]" style={{ color: subColor }}>{subtitle}</p>
       </div>
     </div>
   )

@@ -11,7 +11,7 @@ import { useAnalysisCoverage, useLastImport, usePlayer } from '../lib/usePlayerD
 import QueryError from '../components/QueryError'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
-import { colorIcon, resultIcon, resultLabel } from '../lib/format'
+import GameRow from '../components/GameRow'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import { CPL_EXPLANATION } from '../lib/explanations'
@@ -124,6 +124,8 @@ export default function PlayerDashboard() {
           if the username is wrong.
         </>
       )
+    } else if (lastImport?.status === 'cancelled') {
+      emptyNote = 'The last import was cancelled before any games were downloaded. Use Force import to start it again.'
     } else if (lastImport?.status === 'done' && lastImport.error) {
       // Finished, but with a warning (e.g. months that could not be downloaded).
       emptyNote = <>The last import found no games: {lastImport.error} Use Force import to try again.</>
@@ -317,37 +319,16 @@ export default function PlayerDashboard() {
         ) : (
           <div className="space-y-1.5">
             {games.games.map((g) => (
-              <Link
+              <GameRow
                 key={g.id}
                 to={`/games/${g.id}`}
-                state={{ from: `/players/${id}` }}
-                className="block bg-[#16162a] border border-gray-700 rounded-lg p-3
-                           hover:border-indigo-500 transition-colors"
-              >
-                <div className="flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <span>{colorIcon(g.user_color)}</span>
-                    <span className="text-sm" style={{ color: 'var(--text-primary)' }}>
-                      {g.white_username} vs {g.black_username}
-                    </span>
-                  </div>
-                  <span
-                    className={`text-sm ${
-                      g.user_result === 'win'
-                        ? 'text-green-400'
-                        : g.user_result === 'loss'
-                          ? 'text-red-400'
-                          : 'text-gray-400'
-                    }`}
-                  >
-                    {resultIcon(g.user_result)} {resultLabel(g.user_result)}
-                  </span>
-                </div>
-                <div className="flex justify-between text-xs mt-1 ml-6" style={{ color: 'var(--text-muted)' }}>
-                  <span>{g.opening_name || g.eco || '?'} &middot; {g.time_class}</span>
-                  <span>{new Date(g.played_at).toLocaleDateString()}</span>
-                </div>
-              </Link>
+                from={`/players/${id}`}
+                userColor={g.user_color}
+                result={g.user_result}
+                playedAt={g.played_at}
+                players={`${g.white_username} vs ${g.black_username}`}
+                meta={<span>{g.opening_name || g.eco || '?'} &middot; {g.time_class}</span>}
+              />
             ))}
           </div>
         )}

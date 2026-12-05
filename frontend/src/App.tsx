@@ -13,21 +13,19 @@ import RatingPerformance from './pages/RatingPerformance'
 import Recommendations from './pages/Recommendations'
 import TacticalPatterns from './pages/TacticalPatterns'
 import EndgameConversion from './pages/EndgameConversion'
+import Settings from './pages/Settings'
 import NotFound from './pages/NotFound'
 import ErrorBoundary from './components/ErrorBoundary'
 import ImportToast from './components/ImportToast'
 import StartupScreen from './components/StartupScreen'
 import { useQuery } from '@tanstack/react-query'
 import { getHealth, isApiError, startImport } from './api/client'
-import { getStoredPlayer, getStoredImport, setStoredImport, isToastVisible, setToastVisible, onImportChanged, clearStoredPlayer } from './lib/storage'
+import {
+  getStoredPlayer, getStoredImport, setStoredImport, isToastVisible, setToastVisible, onImportChanged,
+  clearStoredPlayer, isAutoImportDone, suppressAutoImport,
+} from './lib/storage'
 import { useStoredPlayer } from './lib/usePlayerData'
 import { useTheme } from './lib/useTheme'
-
-// Set once we've kicked off the on-open import for this window. Lives in
-// sessionStorage (not localStorage) so it resets every time the pywebview
-// window reopens — i.e. the auto-import runs once per app launch, but not on
-// in-app navigation or React StrictMode double-mounts.
-const AUTO_IMPORT_FLAG = 'chess_review_auto_import_done'
 
 // Module-level so React StrictMode's double mount can't send two requests.
 let autoImportInFlight = false
@@ -44,6 +42,8 @@ let autoImportAfterJob = false
 // that keeps failing analysis can't block new games forever. A leftover
 // stored import from an earlier session must not block this either. The
 // ImportToast reacts to setStoredImport() and shows progress on its own.
+// Once per app launch (a sessionStorage flag, see lib/storage.ts); cancelling
+// a job sets that flag too, so nothing starts again by itself afterwards.
 // Waits until the backend has finished starting up (`ready`): before that
 // every API call is answered with 503.
 function useAutoImportOnOpen(ready: boolean) {
@@ -56,13 +56,13 @@ function useAutoImportOnOpen(ready: boolean) {
   useEffect(() => {
     if (!ready) return
     const attempt = () => {
-      if (autoImportInFlight || sessionStorage.getItem(AUTO_IMPORT_FLAG)) return
+      if (autoImportInFlight || isAutoImportDone()) return
       const saved = getStoredPlayer()
       if (!saved) return            // nothing imported yet — first run uses the import page
       autoImportInFlight = true
       startImport(saved.id)
         .then(({ job_id, started }) => {
-          if (started) sessionStorage.setItem(AUTO_IMPORT_FLAG, '1')
+          if (started) suppressAutoImport()
           else autoImportAfterJob = true
           setStoredImport({ playerId: saved.id, jobId: job_id })
         })
@@ -81,7 +81,7 @@ function useAutoImportOnOpen(ready: boolean) {
             }
           }
           // Otherwise leave it — the Force import button is still available.
-          sessionStorage.setItem(AUTO_IMPORT_FLAG, '1')
+          suppressAutoImport()
         })
         .finally(() => { autoImportInFlight = false })
     }
@@ -90,7 +90,7 @@ function useAutoImportOnOpen(ready: boolean) {
     return onImportChanged(() => {
       if (autoImportAfterJob && !getStoredImport()) {
         autoImportAfterJob = false
-        attempt()
+        attempt()  // does nothing if the job was cancelled (flag set)
       }
     })
   }, [ready])
@@ -147,6 +147,7 @@ function AppRoutes() {
       <Route path="/players/:id/recommendations" element={<Recommendations />} />
       <Route path="/players/:id/tactics" element={<TacticalPatterns />} />
       <Route path="/players/:id/endgames" element={<EndgameConversion />} />
+      <Route path="/settings" element={<Settings />} />
       <Route path="*" element={<NotFound />} />
     </Routes>
     </ErrorBoundary>
@@ -169,6 +170,7 @@ function App() {
         </Link>
         <div className="flex items-center gap-3">
           <PlayerNav />
+          {ready && <SettingsLink />}
           {ready && <ToastToggle />}
           <ThemeToggle />
         </div>
@@ -202,20 +204,37 @@ function PlayerNav() {
   )
 }
 
+function SettingsLink() {
+  const { pathname } = useLocation()
+  return (
+    <Link
+      to="/settings"
+      aria-current={pathname === '/settings' ? 'page' : undefined}
+      className="text-xs hover:text-indigo-400"
+      style={{ color: pathname === '/settings' ? 'var(--text-primary)' : 'var(--text-muted)' }}
+    >
+      Settings
+    </Link>
+  )
+}
+
 function ThemeToggle() {
   const { theme, toggle } = useTheme()
+  const label = theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
   return (
     <button
+      type="button"
       onClick={toggle}
+      aria-label={label}
       className="w-8 h-8 rounded-lg flex items-center justify-center border transition-colors"
       style={{
         borderColor: 'var(--border)',
         color: 'var(--text-secondary)',
         background: 'var(--bg-card)',
       }}
-      title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+      title={label}
     >
-      {theme === 'dark' ? '☀' : '☽'}
+      <span aria-hidden>{theme === 'dark' ? '☀' : '☽'}</span>
     </button>
   )
 }
@@ -234,13 +253,15 @@ function ToastToggle() {
 
   return (
     <button
+      type="button"
       onClick={() => setToastVisible(true)}
+      aria-label="Show analysis progress"
       className="w-8 h-8 rounded-lg flex items-center justify-center border transition-colors relative"
       style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }}
       title="Show analysis progress"
     >
-      ♛
-      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-indigo-500 rounded-full animate-pulse" />
+      <span aria-hidden>♛</span>
+      <span aria-hidden className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-indigo-500 rounded-full animate-pulse" />
     </button>
   )
 }

@@ -1,4 +1,5 @@
 from chess_review.models.tables import (
+    AppSetting,
     EndgameReach,
     Game,
     GameMove,
@@ -10,6 +11,7 @@ from chess_review.models.tables import (
 )
 
 __all__ = [
+    "AppSetting",
     "EndgameReach",
     "Game",
     "GameMove",

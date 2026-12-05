@@ -1,4 +1,4 @@
-import { Link, useParams } from 'react-router-dom'
+import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   getPhasePerformance, getPhaseExamples,
@@ -7,10 +7,11 @@ import {
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
+import ExampleCard from '../components/ExampleCard'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
-import { resultIcon, resultColor } from '../lib/format'
+import { beforeMove, gameHref } from '../lib/gameLinks'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 
@@ -171,9 +172,9 @@ function PhaseColumn({
 
       {/* Error rates */}
       <div className="flex items-center gap-3 text-xs flex-wrap" style={{ color: 'var(--text-secondary)' }}>
-        <ErrorRate label="Blunder" value={row.blunder_rate} color="#ef4444" />
-        <ErrorRate label="Mistake" value={row.mistake_rate} color="#f97316" />
-        <ErrorRate label="Inacc" value={row.inaccuracy_rate} color="#eab308" />
+        <ErrorRate label="Blunder" value={row.blunder_rate} color="var(--cls-blunder)" />
+        <ErrorRate label="Mistake" value={row.mistake_rate} color="var(--cls-mistake)" />
+        <ErrorRate label="Inacc" value={row.inaccuracy_rate} color="var(--cls-inaccuracy)" />
       </div>
 
       {/* Worst moves — always-visible. Each item is a two-line compact card
@@ -198,55 +199,18 @@ function PhaseColumn({
         ) : (
           <div className="space-y-1.5">
             {examples.map((ex) => (
-              <ExampleCard key={ex.move_id} ex={ex} playerId={playerId} />
+              <ExampleCard
+                key={ex.move_id}
+                ex={ex}
+                variant="compact"
+                to={gameHref(ex.game_id, beforeMove(ex.ply))}
+                from={`/players/${playerId}/phases`}
+              />
             ))}
           </div>
         )}
       </div>
     </div>
-  )
-}
-
-function ExampleCard({ ex, playerId }: { ex: PhaseExample; playerId: string }) {
-  return (
-    <Link
-      to={`/games/${ex.game_id}?ply=${Math.max(0, ex.ply - 1)}`}
-      state={{ from: `/players/${playerId}/phases` }}
-      className="block rounded-md px-2 py-1.5 border hover:border-indigo-500 transition-colors"
-      style={{ borderColor: 'var(--border)' }}
-    >
-      {/* Line 1: move + classification + cp loss */}
-      <div className="flex items-center gap-2">
-        <span className="font-mono text-sm" style={{ color: 'var(--text-primary)' }}>
-          {Math.floor((ex.ply + 1) / 2)}
-          {ex.ply % 2 === 1 ? '.' : '...'} {ex.san}
-        </span>
-        {ex.classification && (
-          <span
-            className={`text-[10px] px-1 py-0.5 rounded ${
-              ex.classification === 'blunder' || ex.classification === 'miss'
-                ? 'bg-red-500/20 text-red-400'
-                : ex.classification === 'mistake'
-                  ? 'bg-orange-500/20 text-orange-400'
-                  : 'bg-yellow-500/20 text-yellow-400'
-            }`}
-          >
-            {ex.classification}
-          </span>
-        )}
-        {ex.cp_loss != null && (
-          <span className="text-[11px] font-mono ml-auto" style={{ color: 'var(--text-muted)' }}>
-            -{(ex.cp_loss / 100).toFixed(2)}
-          </span>
-        )}
-      </div>
-      {/* Line 2: opening + result + date */}
-      <div className="flex items-center gap-2 mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-        <span className="truncate flex-1">{ex.opening_name ?? '?'}</span>
-        <span className={resultColor(ex.user_result)}>{resultIcon(ex.user_result)}</span>
-        <span>{new Date(ex.played_at).toLocaleDateString()}</span>
-      </div>
-    </Link>
   )
 }
 

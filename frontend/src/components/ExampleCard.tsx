@@ -1,0 +1,93 @@
+import { Link } from 'react-router-dom'
+import ClassificationBadge from './ClassificationBadge'
+import ResultBadge from './ResultBadge'
+
+export interface ExampleMove {
+  ply: number
+  san: string
+  classification: string | null
+  cp_loss: number | null
+  opening_name: string | null
+  user_result: string
+  played_at: string
+}
+
+/** "12. Nf3" / "12... Nc6" for a move at `ply`. */
+function moveText(ply: number, san: string): string {
+  return `${Math.floor((ply + 1) / 2)}${ply % 2 === 1 ? '.' : '...'} ${san}`
+}
+
+/**
+ * One example move (a mistake you made), linking to the game review at
+ * that move: move + classification + centipawn loss, then the opening, the
+ * result and the date.
+ * - `card` (Tactical Patterns): roomy card, result on the first line;
+ * - `compact` (Phase page columns): tight two-line card.
+ */
+export default function ExampleCard({
+  ex,
+  to,
+  from,
+  variant = 'card',
+}: {
+  ex: ExampleMove
+  to: string
+  from: string
+  variant?: 'card' | 'compact'
+}) {
+  const date = new Date(ex.played_at).toLocaleDateString()
+  if (variant === 'compact') {
+    return (
+      <Link
+        to={to}
+        state={{ from }}
+        className="block rounded-md px-2 py-1.5 border hover:border-indigo-500 transition-colors"
+        style={{ borderColor: 'var(--border)' }}
+      >
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-sm" style={{ color: 'var(--text-primary)' }}>
+            {moveText(ex.ply, ex.san)}
+          </span>
+          {ex.classification && <ClassificationBadge classification={ex.classification} size="xs" />}
+          {ex.cp_loss != null && (
+            <span className="text-[11px] font-mono ml-auto" style={{ color: 'var(--text-muted)' }}>
+              -{(ex.cp_loss / 100).toFixed(2)}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+          <span className="truncate flex-1">{ex.opening_name ?? '?'}</span>
+          <ResultBadge result={ex.user_result} />
+          <span>{date}</span>
+        </div>
+      </Link>
+    )
+  }
+  return (
+    <Link
+      to={to}
+      state={{ from }}
+      className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+    >
+      <div className="flex justify-between items-center">
+        <div className="flex items-center gap-3">
+          <span className="font-mono text-sm" style={{ color: 'var(--text-primary)' }}>
+            {moveText(ex.ply, ex.san)}
+          </span>
+          {ex.classification && <ClassificationBadge classification={ex.classification} />}
+          {ex.cp_loss != null && (
+            <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              -{(ex.cp_loss / 100).toFixed(1)}
+            </span>
+          )}
+        </div>
+        <ResultBadge result={ex.user_result} className="text-sm" />
+      </div>
+      <div className="flex justify-between text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+        <span>{ex.opening_name ?? '?'}</span>
+        <span>{date}</span>
+      </div>
+    </Link>
+  )
+}

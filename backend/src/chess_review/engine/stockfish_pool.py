@@ -7,7 +7,7 @@ import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Coroutine
 
 import chess
 import chess.engine
@@ -19,6 +19,10 @@ if sys.platform == "win32":
     _POPEN_FLAGS["creationflags"] = subprocess.CREATE_NO_WINDOW
 
 logger = logging.getLogger(__name__)
+
+# How long an engine whose search was interrupted (job cancelled) may take
+# to answer ``isready`` before it is replaced by a fresh process.
+SETTLE_TIMEOUT_S = 10.0
 
 
 def _detect_total_ram_mb() -> int | None:
@@ -81,6 +85,10 @@ class StockfishPool:
         self._semaphore = asyncio.Semaphore(pool_size)
         self._available: asyncio.Queue[chess.engine.UciProtocol] = asyncio.Queue()
         self._started = False
+        self._stopping = False
+        # Background settle/replace tasks (see ``release``), kept so they
+        # aren't garbage-collected mid-flight and ``stop`` can end them.
+        self._background: set[asyncio.Task[None]] = set()
 
     @property
     def available(self) -> bool:
@@ -161,8 +169,19 @@ class StockfishPool:
 
     async def _replace_dead(self) -> None:
         """Spawn a fresh Stockfish to fill a slot a dead engine just vacated."""
+        if self._stopping:
+            return
         logger.warning("Replacing dead Stockfish engine")
         new_engine = await self._spawn_one()
+        if self._stopping:
+            # The pool was stopped while the new process started: it has no
+            # owner, so end it instead of handing it out.
+            if new_engine is not None:
+                try:
+                    await new_engine.quit()
+                except Exception:
+                    pass
+            return
         if new_engine is None:
             logger.error(
                 "Could not respawn Stockfish; pool size effectively reduced"
@@ -174,7 +193,56 @@ class StockfishPool:
         self._available.put_nowait(new_engine)
         self._semaphore.release()
 
+    def _in_background(self, coro: Coroutine[Any, Any, None]) -> None:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _settle(self, engine: chess.engine.UciProtocol) -> None:
+        """Return an engine whose search was interrupted to the pool once it
+        is idle again, or replace it.
+
+        python-chess sends ``stop`` when an ``analyse`` is cancelled and only
+        starts the next command after that search has ended (``bestmove``),
+        so a ``ping`` (``isready``/``readyok``) that answers means the engine
+        is idle and safe to hand out. No answer in time: the process is
+        ended and a fresh one takes its slot.
+        """
+        try:
+            await asyncio.wait_for(engine.ping(), timeout=SETTLE_TIMEOUT_S)
+        except Exception:
+            logger.warning("Interrupted Stockfish engine did not settle; replacing it")
+            try:
+                self._engines.remove(engine)
+            except ValueError:
+                pass
+            try:
+                await asyncio.wait_for(engine.quit(), timeout=2.0)
+            except Exception:
+                transport = getattr(engine, "transport", None)
+                if transport is not None:
+                    transport.close()
+            await self._replace_dead()
+            return
+        if self._stopping:
+            return
+        self._available.put_nowait(engine)
+        self._semaphore.release()
+
     async def stop(self) -> None:
+        self._stopping = True
+        # Let settle/replace tasks finish rather than cancel them halfway (a
+        # spawn cut off mid-way could leave a process without an owner).
+        # With ``_stopping`` set they hand nothing out: a settled engine
+        # stays in ``_engines`` and is quit below, a fresh one is quit at
+        # once. Only a task that hangs is cancelled.
+        background = list(self._background)
+        if background:
+            _, pending = await asyncio.wait(background, timeout=SETTLE_TIMEOUT_S + 5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         for eng in self._engines:
             try:
                 await eng.quit()
@@ -198,17 +266,21 @@ class StockfishPool:
         the token changes between calls, so passing a stable per-game value
         keeps the transposition table warm across positions of the same game.
         """
-        async with self._semaphore:
-            engine = await self._available.get()
-            try:
-                info = await engine.analyse(
-                    board,
-                    chess.engine.Limit(depth=depth),
-                    game=game,
-                )
-                return info
-            finally:
-                await self._available.put(engine)
+        engine = await self.acquire()
+        if engine is None:
+            raise RuntimeError("Stockfish not available")
+        interrupted = False
+        try:
+            return await engine.analyse(
+                board,
+                chess.engine.Limit(depth=depth),
+                game=game,
+            )
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
+        finally:
+            self.release(engine, interrupted=interrupted)
 
     @property
     def pool_size(self) -> int:
@@ -232,9 +304,18 @@ class StockfishPool:
             raise
         return engine
 
-    def release(self, engine: chess.engine.UciProtocol | None) -> None:
+    def release(
+        self,
+        engine: chess.engine.UciProtocol | None,
+        *,
+        interrupted: bool = False,
+    ) -> None:
         """Return a previously-acquired engine to the pool, replacing it
         with a fresh process if it died.
+
+        ``interrupted``: the caller was cancelled, possibly in the middle of
+        a search. The engine then goes back only after it has settled (see
+        ``_settle``); until then its slot stays taken.
 
         Stockfish can crash (OOM, weird position, internal bug); without
         this check the dead process would go back in the queue and every
@@ -254,7 +335,10 @@ class StockfishPool:
             # Replacement is async (popen + configure); fire-and-forget so
             # the caller's release() returns immediately. Semaphore stays
             # decremented until the new engine is ready.
-            asyncio.create_task(self._replace_dead())
+            self._in_background(self._replace_dead())
+            return
+        if interrupted:
+            self._in_background(self._settle(engine))
             return
         self._available.put_nowait(engine)
         self._semaphore.release()
@@ -263,10 +347,14 @@ class StockfishPool:
     async def pinned(self) -> AsyncIterator[chess.engine.UciProtocol | None]:
         """Async context manager: acquire one engine, release on exit."""
         engine = await self.acquire()
+        interrupted = False
         try:
             yield engine
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
         finally:
-            self.release(engine)
+            self.release(engine, interrupted=interrupted)
 
     async def analyse_on(
         self,

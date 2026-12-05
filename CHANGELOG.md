@@ -5,6 +5,78 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Everything since 1.1.4. The version number is still 1.1.4; it is raised at the next release.
+
+### Added
+- **Cancel** an import or analysis from the progress panel (with a short confirmation). Finished games stay analyzed, the game being analyzed at that moment stays unanalyzed, and the rest is picked up the next time the app starts (`POST /api/players/{id}/import/cancel`; jobs end with the status `cancelled`).
+- **Settings page** (link in the navigation bar): inventory depth, deep depth, Stockfish workers (or auto), Lichess cloud on/off, the version, the data folder and log file with buttons to open them in Explorer, and "Check for new games now". Saved in the database (migration 6, table `app_settings`); a `CHESS_REVIEW_*` environment variable still wins and is shown as fixed. The page says when each setting takes effect.
+- **One instance at a time**: starting the app again brings the running window to the front (or says it is already running) instead of starting a second server on the same database.
+- **CI**: a workflow runs the backend tests, the frontend lint and the frontend build on every push and pull request; the release workflow and `build.py` run the same checks before building (`build.py --skip-checks` to skip them).
+- Min games per branch filter (1/2/5/10) on the opening win rates, like the Move Tree.
+- Background startup: the window always opens; migrations, the Stockfish download, the engine pool and recovery run in the background and `/api/health` reports the phase. A failed Stockfish download can be retried from the progress panel.
+- Run-once data migrations (`PRAGMA user_version`) and backend tests.
+- App-wide tempo filter (bullet/blitz/rapid/daily) next to the time range; time pressure buckets the clock as a share of the starting time.
+- Recommendations: a second layer of tentative patterns, statistics behind the detectors (Wilson intervals, Elo expectation, effect sizes, Benjamini-Hochberg), links to the games they are about and plain-language evidence with example games.
+- Game list filters on endgame bucket, motif and position; game review with next/previous mistake, the engine's main line, copy PGN and back to where you came from.
+- Progress of the deep analysis pass in the progress panel (migration 5).
+
+### Changed
+- One version number for the whole app, taken from the backend package (`backend/pyproject.toml`): FastAPI, the chess.com user agent, `/api/health` and the Settings page. The window title is "Chess Review".
+- Imports are incremental: only the archive months since the last import are fetched (Force import does a full one), months that keep failing are skipped and reported, and already analyzed games are not queued again. One import or reanalysis job per player.
+- Move classification, phase and derived statistics reworked (one definition of a won position, capped CPL, tablebase distance to mate in moves); migrations 2–4 correct stored evaluations and re-classify from cache.
+- Accessibility: toggles report their state (`aria-pressed`, `aria-expanded`), icon-only buttons and form fields have names, info tips open on keyboard focus and close with Escape, the game-list filter menus close with Escape, the progress panel announces state changes, the game review's keys leave form fields alone and its eval graph can be used with the keyboard.
+- Contrast: muted text, classification, motif and recommendation-kind colours and the progress panel use theme variables with a dark and a light variant of at least 4.5:1.
+- Shared components for button groups, result and classification badges, game rows and example cards.
+
+### Fixed
+- A position the engine failed on is no longer stored and classified as 0.00; the game stays unanalyzed and is retried. Without an engine the import still runs and says analysis was skipped.
+- Errors and empty states are shown honestly: an error boundary, a not-found page, readable API errors, JSON 404s for unknown API paths, bounded query parameters, and a username check before a player is created.
+
+### Removed
+- Unused API schemas and the unused `GET /api/positions/{fen_key}/eval` endpoint.
+
+## [1.1.4]
+
+Release date not recorded here (see the `v1.1.4` tag).
+
+### Added
+- Auto-import of new chess.com games when the app opens.
+
+## [1.1.3]
+
+Release date not recorded here (see the `v1.1.3` tag).
+
+### Added
+- Automated Windows `.exe` builds: a release workflow builds the `.exe` and attaches it to the GitHub release (run by hand for a given tag).
+
+### Changed
+- Phase page: three side-by-side cards, one per phase, each showing the You/Opp/Δ metrics, error rates and a worst-moves list (at most 12).
+
+### Fixed
+- Light-mode contrast of the selected time-range pill.
+
+## [1.1.2]
+
+Release date not recorded here (see the `v1.1.2` tag).
+
+### Added
+- Three recommendation detectors: tactic blindspot (motifs you miss unusually often, linking to the matching Lichess puzzle theme), endgame pattern (endgame types where you fail to convert a winning position) and phase vs peer (phases where you are clearly worse than your opponents).
+- The time range persists across pages.
+
+### Changed
+- Tactical Patterns colours spaced further apart; Game Review fits the viewport; the Phase page shows your CPL, the opponent's CPL and the difference per phase, with the worst moves linking into Game Review.
+
+## [1.1.1]
+
+Release date not recorded here (see the `v1.1.1` tag).
+
+### Fixed
+- Lichess tablebase evaluations were stored from the side to move's point of view instead of White's, flipping the sign in black-to-move endgames.
+- Game accuracy now follows the Lichess formula (volatility-weighted mean averaged with the harmonic mean).
+- Game Review: the eval chart fill stays on the zero line, the hover cursor snaps to whole plies, phase bands meet without gaps, and the chart and columns line up with the board.
+
 ## [1.1.0] — 2026-05-29
 
 UX-focused release: the Game Review page got a significant redesign, the openings analytics were unified into a single page with multiple views, and the win-rate model now matches the chess-world standard.

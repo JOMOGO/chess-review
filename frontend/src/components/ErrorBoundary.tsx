@@ -33,7 +33,7 @@ export default class ErrorBoundary extends Component<
     return (
       <div
         className="rounded-lg border p-5 my-4 max-w-2xl"
-        style={{ background: 'var(--bg-card)', borderColor: 'var(--danger, #b91c1c)' }}
+        style={{ background: 'var(--bg-card)', borderColor: 'var(--danger)' }}
       >
         <p className="font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>
           This page ran into a problem and could not be shown.

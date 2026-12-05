@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
 
+from PyInstaller.utils.hooks import copy_metadata
+
 block_cipher = None
 base_dir = os.path.abspath('.')
 
@@ -10,6 +12,10 @@ a = Analysis(
     binaries=[],
     datas=[
         (os.path.join(base_dir, 'frontend', 'dist'), 'static'),
+        # Package metadata, so chess_review.version can read the version in
+        # the frozen app (importlib.metadata). build.py checks that it
+        # matches backend/pyproject.toml before building.
+        *copy_metadata('chess-review'),
     ],
     hiddenimports=[
         'aiosqlite',

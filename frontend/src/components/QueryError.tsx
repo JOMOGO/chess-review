@@ -41,7 +41,7 @@ export default function QueryError({
       className="rounded-lg border p-4 my-4"
       style={{
         background: 'var(--bg-card)',
-        borderColor: 'var(--danger, #b91c1c)',
+        borderColor: 'var(--danger)',
         color: 'var(--text-primary)',
       }}
     >

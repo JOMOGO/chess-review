@@ -10,11 +10,17 @@ import time
 import httpx
 import uvicorn
 
-from chess_review.util.paths import get_app_data_dir
+from chess_review.util.paths import get_app_data_dir, get_log_path
+from chess_review.util.single_instance import (
+    InstanceLock,
+    acquire_instance_lock,
+    activate_existing_window,
+    show_already_running,
+)
 
 logger = logging.getLogger(__name__)
 
-_LOG_FILE = get_app_data_dir() / "chess_review.log"
+_LOG_FILE = get_log_path()
 
 
 def _pin_webview2_user_data_dir() -> None:
@@ -47,8 +53,8 @@ def _find_free_port() -> int:
     origin and an empty ``localStorage`` (no stored player, no theme, no
     nothing). Sticking to a fixed port keeps the origin stable across
     launches. Fall back to an OS-assigned free port if the configured one
-    is genuinely busy (another instance already running, or another app
-    holding it).
+    is genuinely busy (another program holding it, e.g. a dev server; a
+    second instance of the app never gets here, see ``main``).
     """
     from chess_review.config import settings
 
@@ -127,7 +133,21 @@ def _ensure_file_logging() -> None:
         )
 
 
+# Held for the whole run; Windows releases it when the process ends.
+_instance_lock: InstanceLock | None = None
+
+
 def main() -> None:
+    global _instance_lock
+    # Before anything touches the database or picks a port: a second start
+    # only brings the running window forward (or says it is running) and
+    # exits without starting a server.
+    _instance_lock = acquire_instance_lock()
+    if _instance_lock is None:
+        if not activate_existing_window():
+            show_already_running()
+        return
+
     try:
         from chess_review.main import app  # direct import — works in frozen exe
     except Exception:

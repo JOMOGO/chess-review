@@ -150,6 +150,16 @@ export function getImportStatus(playerId: string) {
   return request<ImportStatus | null>(`/players/${playerId}/import/status`);
 }
 
+// Stops the player's running import/analysis job. What was finished stays;
+// the games still without analysis are picked up the next time the app
+// starts. `cancelled: false` when nothing was running any more.
+export function cancelImport(playerId: string) {
+  return request<{ cancelled: boolean; job_id: string | null }>(
+    `/players/${playerId}/import/cancel`,
+    { method: 'POST' },
+  );
+}
+
 // Games
 export function listGames(playerId: string, params?: GameListParams) {
   const search = new URLSearchParams();
@@ -322,6 +332,25 @@ export function retryEngine() {
   return request<EngineRetryResult>('/engine/retry', { method: 'POST' });
 }
 
+// Settings page
+export function getSettings() {
+  return request<AppSettings>('/settings');
+}
+
+// Saves only the fields given. Rejects with ApiError 422 (readable message)
+// for a value out of bounds or one fixed by an environment variable.
+export function updateSettings(changes: SettingsUpdate) {
+  return request<AppSettings>('/settings', { method: 'PUT', body: JSON.stringify(changes) });
+}
+
+// Opens the data folder, or shows the log file, in Windows Explorer.
+export function openSettingsPath(target: 'data_dir' | 'log_file') {
+  return request<{ opened: string }>('/settings/open', {
+    method: 'POST',
+    body: JSON.stringify({ target }),
+  });
+}
+
 // Types
 export interface Player {
   id: string;
@@ -333,9 +362,18 @@ export interface Player {
   total_games_imported: number;
 }
 
+/** Final statuses are 'done', 'failed' and 'cancelled' (stopped by the user). */
+export type ImportJobStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
+
+export const FINAL_JOB_STATUSES: readonly string[] = ['done', 'failed', 'cancelled'];
+
+export function isFinalJobStatus(status: string | undefined): boolean {
+  return status !== undefined && FINAL_JOB_STATUSES.includes(status);
+}
+
 export interface ImportStatus {
   id: string;
-  status: string;
+  status: ImportJobStatus;
   total_games: number;
   imported_games: number;
   analyzed_positions: number;
@@ -562,6 +600,7 @@ export type EngineState = 'pending' | 'downloading' | 'starting' | 'ready' | 'er
 
 export interface HealthStatus {
   status: string;
+  version: string;
   db: boolean;
   engine: string;
   queue: boolean;
@@ -918,3 +957,35 @@ export interface EndgameExample {
   time_class: string;
   played_at: string;
 }
+
+export type SettingKey = 'inventory_depth' | 'deep_depth' | 'sf_workers' | 'lichess_cloud_enabled';
+
+export interface SettingItem {
+  value: number | boolean;
+  default: number | boolean;
+  /** Fixed by an environment variable (or .env): shown, not editable. */
+  locked: boolean;
+  env_var: string;
+  minimum: number | null;
+  maximum: number | null;
+}
+
+export interface AppSettings {
+  version: string;
+  data_dir: string;
+  log_file: string;
+  cpu_count: number;
+  /** Stockfish engines running in this session. */
+  workers_running: number;
+  /** What "auto" (sf_workers = 0) means on this machine. */
+  workers_auto: number;
+  settings: Record<SettingKey, SettingItem>;
+}
+
+export type SettingsUpdate = Partial<{
+  inventory_depth: number;
+  deep_depth: number;
+  /** 0 = auto. */
+  sf_workers: number;
+  lichess_cloud_enabled: boolean;
+}>;

@@ -64,6 +64,10 @@ def get_stockfish_path() -> Path:
     return sf_dir / "stockfish.exe"
 
 
+def get_log_path() -> Path:
+    return get_app_data_dir() / "chess_review.log"
+
+
 def get_db_path() -> Path:
     return get_app_data_dir() / "chess_review.db"
 

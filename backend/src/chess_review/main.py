@@ -1,7 +1,6 @@
 """FastAPI application entry point."""
 
 import logging
-import os
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,10 +12,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
-from chess_review.api.analysis import router as analysis_router
+from chess_review import app_settings
 from chess_review.api.games import router as games_router
 from chess_review.api.insights import router as insights_router
 from chess_review.api.players import router as players_router
+from chess_review.api.settings import router as settings_router
 from chess_review.config import settings
 from chess_review.db import Base, async_session, engine
 from chess_review.engine.stockfish_pool import StockfishPool
@@ -31,9 +31,10 @@ from chess_review.startup import (
     Startup,
 )
 from chess_review.taskqueue.manager import TaskManager
-from chess_review.util.paths import get_app_data_dir, get_static_dir
+from chess_review.util.paths import get_log_path, get_static_dir
+from chess_review.version import __version__
 
-_log_file = get_app_data_dir() / "chess_review.log"
+_log_file = get_log_path()
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -43,7 +44,7 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger(__name__)
-logger.info("Log file: %s", _log_file)
+logger.info("Chess Review %s, log file: %s", __version__, _log_file)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
@@ -59,13 +60,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("Database tables ensured")
 
+    # Values saved on the Settings page, on top of the defaults (an
+    # environment variable still wins). Read here, before the worker count
+    # below is decided; ``create_all`` above made sure the table exists.
+    try:
+        async with async_session() as session:
+            stored = await app_settings.load_stored(session)
+        app_settings.apply_stored(stored, settings, locked=app_settings.env_locked())
+    except Exception:
+        logger.exception("Could not read saved settings; using the defaults")
+
     # Auto-detect worker count. Leave 2 cores free for the user (browser,
     # OS, IDE) so analysis doesn't freeze the machine, then run one worker
     # per remaining core with Threads=1. That maximises parallelism on
     # multi-game imports (each game pins one engine, so more workers = more
-    # games in flight). Power users can override via CHESS_REVIEW_SF_WORKERS.
-    cpu_count = os.cpu_count() or 4
-    worker_count = settings.sf_workers or max(1, cpu_count - 2)
+    # games in flight). Set on the Settings page or CHESS_REVIEW_SF_WORKERS;
+    # a change takes effect at the next start.
+    cpu_count = app_settings.cpu_count()
+    worker_count = app_settings.resolve_worker_count(settings.sf_workers, cpu_count)
+    app.state.worker_count = worker_count
     logger.info(
         "Using %d Stockfish workers (cores: %d, threads/engine: %d)",
         worker_count, cpu_count, settings.sf_threads,
@@ -93,7 +106,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await engine.dispose()
 
 
-app = FastAPI(title="Chess Review", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Chess Review", version=__version__, lifespan=lifespan)
 
 # Paths that answer while startup is still running.
 _ALWAYS_OPEN = frozenset({"/api/health"})
@@ -144,8 +157,8 @@ if settings.dev_mode:
 # API routes
 app.include_router(players_router, prefix="/api")
 app.include_router(games_router, prefix="/api")
-app.include_router(analysis_router, prefix="/api")
 app.include_router(insights_router, prefix="/api")
+app.include_router(settings_router, prefix="/api")
 
 
 @app.get("/api/health", response_model=HealthResponse)
@@ -171,7 +184,7 @@ async def health(request: Request) -> HealthResponse:
     ready = st.phase == PHASE_READY
     status = "ok" if (db_ok and sf.available and queue_ok and ready) else "degraded"
     return HealthResponse(
-        status=status, db=db_ok, engine=engine_name, queue=queue_ok,
+        status=status, version=__version__, db=db_ok, engine=engine_name, queue=queue_ok,
         startup=st.phase, startup_error=st.error,
         engine_state=st.engine_state, engine_error=st.engine_error,
     )

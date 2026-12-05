@@ -1,4 +1,4 @@
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
@@ -13,8 +13,8 @@ import { rangeToPlayedFrom } from '../lib/timeRange'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import InfoTip from '../components/InfoTip'
+import GameRow from '../components/GameRow'
 import { CPL_EXPLANATION } from '../lib/explanations'
-import { colorIcon, resultIcon } from '../lib/format'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { gameHref, useFromHere } from '../lib/gameLinks'
@@ -114,40 +114,51 @@ export default function RatingPerformance() {
                   className="rounded-lg border overflow-hidden"
                   style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
                 >
-                  <button
-                    onClick={() => setOpenBucket(isOpen ? null : d.bucket)}
-                    className="w-full p-3 text-left"
-                  >
-                    <div className="flex items-center justify-between">
-                      <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                        {d.bucket}
+                  {/* The whole summary toggles the bucket's games. The button
+                      is laid over it (not around it) so the InfoTip inside
+                      stays a button of its own, not one nested in another. */}
+                  <div className="relative p-3">
+                    <button
+                      type="button"
+                      onClick={() => setOpenBucket(isOpen ? null : d.bucket)}
+                      aria-expanded={isOpen}
+                      aria-label={`Opponents rated ${d.bucket}: ${Math.round(d.win_rate * 100)}% won, ${d.games} games. ${isOpen ? 'Hide' : 'Show'} the games`}
+                      className="absolute inset-0 w-full h-full rounded-lg"
+                    />
+                    <div className="pointer-events-none">
+                      <div className="flex items-center justify-between">
+                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                          {d.bucket}
+                        </p>
+                        <span style={{ color: 'var(--text-muted)' }} aria-hidden>
+                          {isOpen ? '▴' : '▾'}
+                        </span>
+                      </div>
+                      <p
+                        className={`text-xl font-bold ${
+                          d.win_rate >= 0.5 ? 'text-green-400' : 'text-red-400'
+                        }`}
+                      >
+                        {Math.round(d.win_rate * 100)}%
                       </p>
-                      <span style={{ color: 'var(--text-muted)' }} aria-hidden>
-                        {isOpen ? '▴' : '▾'}
-                      </span>
+                      <div className="text-xs mt-1 space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
+                        <p className="inline-flex items-center gap-1">
+                          {d.games} games &middot; {d.avg_cpl} CPL
+                          <span className="pointer-events-auto relative">
+                            <InfoTip label="CPL in this bucket">
+                              Average centipawn loss across your moves in games against opponents in
+                              this rating range.
+                            </InfoTip>
+                          </span>
+                        </p>
+                        <p className="font-mono">
+                          <span className="text-green-400">+{d.wins}</span>{' '}
+                          <span style={{ color: 'var(--text-muted)' }}>={d.draws}</span>{' '}
+                          <span className="text-red-400">-{d.losses}</span>
+                        </p>
+                      </div>
                     </div>
-                    <p
-                      className={`text-xl font-bold ${
-                        d.win_rate >= 0.5 ? 'text-green-400' : 'text-red-400'
-                      }`}
-                    >
-                      {Math.round(d.win_rate * 100)}%
-                    </p>
-                    <div className="text-xs mt-1 space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
-                      <p className="inline-flex items-center gap-1">
-                        {d.games} games &middot; {d.avg_cpl} CPL
-                        <InfoTip label="CPL in this bucket">
-                          Average centipawn loss across your moves in games against opponents in
-                          this rating range.
-                        </InfoTip>
-                      </p>
-                      <p className="font-mono">
-                        <span className="text-green-400">+{d.wins}</span>{' '}
-                        <span style={{ color: 'var(--text-muted)' }}>={d.draws}</span>{' '}
-                        <span className="text-red-400">-{d.losses}</span>
-                      </p>
-                    </div>
-                  </button>
+                  </div>
                   {isOpen && (
                     <BucketGames playerId={id!} bucket={d} range={range} />
                   )}
@@ -223,39 +234,18 @@ function BucketGames({
         const oppRating =
           g.user_color === 'white' ? g.black_rating : g.white_rating
         return (
-          <Link
+          <GameRow
             key={g.id}
+            variant="compact"
             to={gameHref(g.id, 'first-error')}
-            state={{ from }}
+            from={from}
             title="Opens at your first error in this game"
-            className="block rounded px-2 py-1.5 text-xs flex items-center justify-between hover:bg-gray-700/50"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <span>
-              {colorIcon(g.user_color)} vs{' '}
-              {g.user_color === 'white' ? g.black_username : g.white_username}
-              {oppRating ? ` (${oppRating})` : ''}
-            </span>
-            <span className="flex items-center gap-2">
-              <span style={{ color: 'var(--text-muted)' }}>
-                {new Date(g.played_at).toLocaleDateString()}
-              </span>
-              <span
-                className={
-                  g.user_result === 'win'
-                    ? 'text-green-400'
-                    : g.user_result === 'loss'
-                      ? 'text-red-400'
-                      : ''
-                }
-                style={
-                  g.user_result === 'draw' ? { color: 'var(--text-muted)' } : undefined
-                }
-              >
-                {resultIcon(g.user_result)}
-              </span>
-            </span>
-          </Link>
+            userColor={g.user_color}
+            result={g.user_result}
+            playedAt={g.played_at}
+            players={`vs ${g.user_color === 'white' ? g.black_username : g.white_username}${
+              oppRating ? ` (${oppRating})` : ''}`}
+          />
         )
       })}
     </div>

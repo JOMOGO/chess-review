@@ -1,4 +1,4 @@
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
@@ -10,9 +10,10 @@ import {
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
+import ExampleCard from '../components/ExampleCard'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
-import { resultIcon } from '../lib/format'
+import { motifColor } from '../lib/palette'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
@@ -43,18 +44,7 @@ const MOTIF_DESCRIPTION: Record<string, string> = {
   pawn_promotion: 'Engine could have pushed a pawn to promotion. You played something else.',
 }
 
-const MOTIF_COLOR: Record<string, string> = {
-  back_rank_mate: '#dc2626',     // red
-  fork: '#f97316',               // orange
-  smothered_mate: '#eab308',     // yellow
-  removal_of_defender: '#84cc16', // lime
-  pawn_promotion: '#10b981',     // emerald
-  discovered_attack: '#06b6d4',  // cyan
-  trapped_piece: '#3b82f6',      // blue
-  deflection: '#8b5cf6',         // violet
-  pin: '#d946ef',                // fuchsia
-  skewer: '#ec4899',             // pink
-}
+// Motif colours: lib/palette.ts (motifColor), values per theme in index.css.
 
 export default function TacticalPatterns() {
   const { id } = useParams<{ id: string }>()
@@ -90,7 +80,7 @@ export default function TacticalPatterns() {
     label: MOTIF_LABEL[d.motif] ?? d.motif,
     motif: d.motif,
     count: d.count,
-    fill: MOTIF_COLOR[d.motif] ?? '#818cf8',
+    fill: motifColor(d.motif),
   }))
 
   return (
@@ -136,37 +126,53 @@ export default function TacticalPatterns() {
       ) : (
         <>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-6">
-            {data.map((d) => (
-              <button
-                key={d.motif}
-                onClick={() => setSelected(selected === d.motif ? null : d.motif)}
-                className={`text-left rounded-lg p-4 border transition-colors ${
-                  selected === d.motif ? 'border-indigo-500' : 'hover:border-indigo-500'
-                }`}
-                style={{
-                  background: 'var(--bg-card)',
-                  borderColor: selected === d.motif ? '#6366f1' : 'var(--border)',
-                }}
-              >
-                <p
-                  className="text-sm inline-flex items-center gap-1"
-                  style={{ color: 'var(--text-secondary)' }}
+            {data.map((d) => {
+              const label = MOTIF_LABEL[d.motif] ?? d.motif
+              const isSelected = selected === d.motif
+              return (
+                // The button is laid over the card (not around it) so the
+                // InfoTip stays a button of its own, not one nested in another.
+                <div
+                  key={d.motif}
+                  className={`relative text-left rounded-lg p-4 border transition-colors ${
+                    isSelected ? 'border-indigo-500' : 'hover:border-indigo-500'
+                  }`}
+                  style={{
+                    background: 'var(--bg-card)',
+                    borderColor: isSelected ? '#6366f1' : 'var(--border)',
+                  }}
                 >
-                  {MOTIF_LABEL[d.motif] ?? d.motif}
-                  <InfoTip label={`About ${MOTIF_LABEL[d.motif] ?? d.motif}`}>
-                    {MOTIF_DESCRIPTION[d.motif] ??
-                      'A tactical pattern detected on the engine’s preferred move.'}
-                  </InfoTip>
-                </p>
-                <p className="text-2xl font-bold mt-0.5" style={{ color: MOTIF_COLOR[d.motif] ?? '#818cf8' }}>
-                  {d.count}
-                </p>
-                <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                  in {d.games} game{d.games === 1 ? '' : 's'}
-                  {d.blunders > 0 && ` · ${d.blunders} blunder${d.blunders === 1 ? '' : 's'}`}
-                </p>
-              </button>
-            ))}
+                  <button
+                    type="button"
+                    onClick={() => setSelected(isSelected ? null : d.motif)}
+                    aria-pressed={isSelected}
+                    aria-label={`${label}: ${d.count} missed in ${d.games} game${d.games === 1 ? '' : 's'}. Show examples`}
+                    className="absolute inset-0 w-full h-full rounded-lg"
+                  />
+                  <div className="pointer-events-none">
+                    <p
+                      className="text-sm inline-flex items-center gap-1"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {label}
+                      <span className="pointer-events-auto relative">
+                        <InfoTip label={`About ${label}`}>
+                          {MOTIF_DESCRIPTION[d.motif] ??
+                            'A tactical pattern detected on the engine’s preferred move.'}
+                        </InfoTip>
+                      </span>
+                    </p>
+                    <p className="text-2xl font-bold mt-0.5" style={{ color: motifColor(d.motif) }}>
+                      {d.count}
+                    </p>
+                    <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                      in {d.games} game{d.games === 1 ? '' : 's'}
+                      {d.blunders > 0 && ` · ${d.blunders} blunder${d.blunders === 1 ? '' : 's'}`}
+                    </p>
+                  </div>
+                </div>
+              )
+            })}
           </div>
 
           <div
@@ -219,53 +225,12 @@ export default function TacticalPatterns() {
               ) : (
                 <div className="space-y-1.5">
                   {(examplesQuery.data ?? []).map((ex) => (
-                    <Link
+                    <ExampleCard
                       key={ex.tactic_id}
+                      ex={ex}
                       to={gameHref(ex.game_id, beforeMove(ex.ply))}
-                      state={{ from }}
-                      className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
-                      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
-                    >
-                      <div className="flex justify-between items-center">
-                        <div className="flex items-center gap-3">
-                          <span className="font-mono text-sm" style={{ color: 'var(--text-primary)' }}>
-                            {Math.floor((ex.ply + 1) / 2)}
-                            {ex.ply % 2 === 1 ? '.' : '...'} {ex.san}
-                          </span>
-                          {ex.classification && (
-                            <span
-                              className={`text-xs px-2 py-0.5 rounded ${
-                                ex.classification === 'blunder' || ex.classification === 'miss'
-                                  ? 'bg-red-500/20 text-red-400'
-                                  : 'bg-orange-500/20 text-orange-400'
-                              }`}
-                            >
-                              {ex.classification}
-                            </span>
-                          )}
-                          {ex.cp_loss != null && (
-                            <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                              -{(ex.cp_loss / 100).toFixed(1)}
-                            </span>
-                          )}
-                        </div>
-                        <span
-                          className={`text-sm ${
-                            ex.user_result === 'win'
-                              ? 'text-green-400'
-                              : ex.user_result === 'loss'
-                                ? 'text-red-400'
-                                : 'text-gray-400'
-                          }`}
-                        >
-                          {resultIcon(ex.user_result)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
-                        <span>{ex.opening_name ?? '?'}</span>
-                        <span>{new Date(ex.played_at).toLocaleDateString()}</span>
-                      </div>
-                    </Link>
+                      from={from}
+                    />
                   ))}
                 </div>
               )}

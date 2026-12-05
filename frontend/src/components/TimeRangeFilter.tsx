@@ -16,12 +16,14 @@ export default function TimeRangeFilter({
   onChange: (v: TimeRange) => void
 }) {
   return (
-    <div className="flex items-center gap-1 flex-wrap">
+    <div role="group" aria-label="Time range" className="flex items-center gap-1 flex-wrap">
       {OPTIONS.map((opt) => {
         const active = opt.value === value
         return (
           <button
             key={opt.value}
+            type="button"
+            aria-pressed={active}
             onClick={() => onChange(opt.value)}
             className={`px-2.5 py-1 text-xs rounded-md border transition-colors ${
               active

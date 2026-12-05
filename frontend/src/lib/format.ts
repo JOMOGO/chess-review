@@ -18,17 +18,30 @@ export function resultIcon(result: string): string {
   }
 }
 
-/** Tailwind text-color class for a result string. */
+/**
+ * Theme colour (a CSS variable from index.css) for a result string. Draws
+ * use the secondary text colour so they don't compete with wins/losses.
+ */
 export function resultColor(result: string): string {
   switch (result) {
     case 'win':
-      return 'text-green-400'
+      return 'var(--result-win)'
     case 'loss':
-      return 'text-red-400'
+      return 'var(--result-loss)'
     default:
-      // Draws use the muted text colour so they don't visually compete with
-      // wins/losses in long game lists.
-      return ''
+      return 'var(--result-draw)'
+  }
+}
+
+/** Tinted background behind a result pill (see ResultBadge). */
+export function resultBackground(result: string): string {
+  switch (result) {
+    case 'win':
+      return 'var(--result-win-bg)'
+    case 'loss':
+      return 'var(--result-loss-bg)'
+    default:
+      return 'var(--result-draw-bg)'
   }
 }
 
@@ -44,6 +57,18 @@ export function resultLabel(result: string): string {
       return 'Win'
     case 'loss':
       return 'Loss'
+    default:
+      return 'Draw'
+  }
+}
+
+/** The result as a short sentence from the user's side ("You won"). */
+export function resultPhrase(result: string): string {
+  switch (result) {
+    case 'win':
+      return 'You won'
+    case 'loss':
+      return 'You lost'
     default:
       return 'Draw'
   }

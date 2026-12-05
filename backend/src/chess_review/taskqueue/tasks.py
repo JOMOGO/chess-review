@@ -53,6 +53,10 @@ INTERRUPTED_MESSAGE = "The app was closed before this job finished."
 
 # Job statuses that mean "not finished yet".
 ACTIVE_JOB_STATUSES = ("pending", "running")
+# Final status of a job the user cancelled (``cancel_job``). Not an error:
+# what was finished is kept, and the games still without analysis are picked
+# up by the recovery at the next start.
+CANCELLED_STATUS = "cancelled"
 
 # An incremental import re-reads the archive months from this long before
 # the previous import on, so a game that ended just before a month boundary
@@ -155,6 +159,20 @@ async def fail_interrupted_jobs() -> int:
         )
         await session.commit()
     return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def mark_job_cancelled(jid: uuid_mod.UUID) -> bool:
+    """Set a job that is still pending or running to ``cancelled``. Only
+    changes an unfinished row, so a job that ended on its own just before
+    the cancel keeps its real outcome. Returns whether the row changed."""
+    async with async_session() as session:
+        result = await session.execute(
+            update(ImportJob)
+            .where(ImportJob.id == jid, ImportJob.status.in_(ACTIVE_JOB_STATUSES))
+            .values(status=CANCELLED_STATUS, completed_at=datetime.now(timezone.utc))
+        )
+        await session.commit()
+    return bool(result.rowcount)  # type: ignore[attr-defined]
 
 
 async def create_reanalysis_job(player_id: uuid_mod.UUID, n_games: int) -> uuid_mod.UUID:
@@ -322,9 +340,8 @@ async def _import_and_analyze_locked(
                 job.status = "done"
                 job.error = " ".join(_job_notes(stats)) or None
             else:
-                # The UI only treats "done"/"failed" as final, so a skipped
-                # analysis ends as failed with an explicit reason rather
-                # than as a plain "done".
+                # A skipped analysis ends as failed with an explicit reason
+                # rather than as a plain "done", so the UI shows why.
                 job.status = "failed"
                 job.error = " ".join([
                     ENGINE_UNAVAILABLE_MESSAGE.format(n=stats.imported),
@@ -792,15 +809,22 @@ async def _analyze_from_queue(
         # game's positions. May be None if the pool isn't started; in that
         # case the orchestrator's SF path will error as before.
         pinned_engine = await sf_pool.acquire()  # type: ignore[attr-defined]
+        interrupted = False
         try:
             await _analyze_single_game(
                 gid, jid, pinned_engine, orchestrator, stats, progress,
             )
+        except asyncio.CancelledError:
+            # Job cancelled (or app closing) mid-game: nothing of this game
+            # is classified, so analyzed_at stays NULL and a later run picks
+            # it up. The engine may be mid-search; the pool lets it settle.
+            interrupted = True
+            raise
         except Exception:
             stats.games_incomplete += 1
             logger.exception("Failed to analyze game %s, leaving it unanalyzed", gid)
         finally:
-            sf_pool.release(pinned_engine)  # type: ignore[attr-defined]
+            sf_pool.release(pinned_engine, interrupted=interrupted)  # type: ignore[attr-defined]
 
     try:
         while True:
@@ -825,6 +849,16 @@ async def _analyze_from_queue(
         # Drain
         if in_flight:
             await asyncio.gather(*in_flight, return_exceptions=True)
+    except asyncio.CancelledError:
+        # The job is being cancelled. The per-game tasks are separate tasks
+        # and don't get the cancellation by themselves: stop them and wait
+        # until they have released their engines, so no analysis outlives
+        # the job (and its player lock).
+        for task in in_flight:
+            task.cancel()
+        if in_flight:
+            await asyncio.gather(*in_flight, return_exceptions=True)
+        raise
     finally:
         await orchestrator.close()
 

@@ -2,6 +2,7 @@ import { useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
+import SegmentedControl from '../components/SegmentedControl'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
@@ -80,29 +81,16 @@ export default function Openings() {
 }
 
 function ViewTabs({ value, onChange }: { value: View; onChange: (v: View) => void }) {
-  const opts: { v: View; label: string; desc: string }[] = [
-    { v: 'list', label: 'Win Rates', desc: 'List by named opening' },
-    { v: 'tree', label: 'Move Tree', desc: 'Tree of shared lines' },
-  ]
   return (
-    <div
-      className="inline-flex rounded-lg border overflow-hidden"
-      style={{ borderColor: 'var(--border)' }}
-    >
-      {opts.map((o) => (
-        <button
-          key={o.v}
-          onClick={() => onChange(o.v)}
-          className={`px-4 py-1.5 text-sm transition-colors ${value === o.v ? 'font-semibold' : ''}`}
-          style={{
-            background: value === o.v ? 'var(--accent-bg, #4f46e5)' : 'transparent',
-            color: value === o.v ? 'white' : 'var(--text-secondary)',
-          }}
-          title={o.desc}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
+    <SegmentedControl
+      size="md"
+      label="Openings view"
+      value={value}
+      onChange={onChange}
+      options={[
+        { value: 'list', label: 'Win Rates', title: 'List by named opening' },
+        { value: 'tree', label: 'Move Tree', title: 'Tree of shared lines' },
+      ]}
+    />
   )
 }

@@ -83,6 +83,9 @@ export default function PlayerImport() {
       <div className="flex gap-3 mb-2">
         <input
           type="text"
+          aria-label="chess.com username"
+          aria-invalid={fieldError ? true : undefined}
+          aria-describedby={fieldError ? 'player-import-error' : undefined}
           placeholder="chess.com username"
           value={username}
           onChange={(e) => {
@@ -112,7 +115,7 @@ export default function PlayerImport() {
       </div>
 
       <div className="w-full max-w-md min-h-[1.5rem] text-sm text-center">
-        {fieldError && <p className="text-red-400">{fieldError}</p>}
+        {fieldError && <p id="player-import-error" role="alert" className="text-red-400">{fieldError}</p>}
 
         {unverified && (
           <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-left">

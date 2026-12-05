@@ -10,41 +10,16 @@ import { getGame, isApiError, type GameMove } from '../api/client'
 import { beforeMove, isUserError, parsePlyTarget, resolvePly } from '../lib/gameLinks'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
-
-const CLASS_COLORS: Record<string, string> = {
-  best: '#22c55e',
-  good: '#86efac',
-  inaccuracy: '#eab308',
-  mistake: '#f97316',
-  blunder: '#ef4444',
-  brilliant: '#06b6d4',
-  miss: '#a855f7',
-}
-
-const CLASS_ICONS: Record<string, string> = {
-  best: '✓',
-  good: '○',
-  inaccuracy: '?!',
-  mistake: '?',
-  blunder: '??',
-  brilliant: '!!',
-  miss: '⨯',
-}
+import ResultBadge from '../components/ResultBadge'
+import ClassificationBadge from '../components/ClassificationBadge'
+import { CLASS_DESCRIPTIONS, CLASS_ICONS, CLASS_ORDER } from '../lib/classification'
+import { classChartColor, classColor } from '../lib/palette'
+import { resultPhrase } from '../lib/format'
 
 const PHASE_COLORS: Record<string, string> = {
   opening: '#3b82f6',
   middlegame: '#a855f7',
   endgame: '#22c55e',
-}
-
-const CLASS_DESCRIPTIONS: Record<string, string> = {
-  brilliant: 'A top move that meaningfully improved your eval — finding the resource in a tactical position.',
-  best: 'Matches the engine\'s top move (CPL < 10).',
-  good: 'Reasonable move, gives up <40 centipawns.',
-  inaccuracy: 'Suboptimal move (40-100 CPL). Cost you a small edge.',
-  mistake: 'Significant error (100-300 CPL). Changed the evaluation.',
-  blunder: 'Critical error (>300 CPL). Often loses material or the game.',
-  miss: 'You had held a winning position (≥ +2.0 for at least 4 consecutive plies), played a non-top move, and the winning advantage evaporated. Same severity as a blunder, but specifically a "missed conversion."',
 }
 
 /** A board FEN from a stored fen_key (which has no move counters). */
@@ -117,16 +92,24 @@ export default function GameReview() {
   // Keyboard navigation: arrows, Home/End, N/P for the next/previous error.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return
+      // Keys typed into a form field belong to that field.
       const el = e.target as HTMLElement | null
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return
+      if (el && (
+        el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
+        || el.isContentEditable
+      )) return
       const go = (ply: number) => setChosenPly(Math.max(0, Math.min(moveCount, ply)))
+      let handled = true
       if (e.key === 'ArrowLeft') go(currentPly - 1)
       else if (e.key === 'ArrowRight') go(currentPly + 1)
       else if (e.key === 'Home') go(0)
       else if (e.key === 'End') go(moveCount)
       else if ((e.key === 'n' || e.key === 'N') && nextError !== undefined) go(nextError)
       else if ((e.key === 'p' || e.key === 'P') && prevError !== undefined) go(prevError)
+      else handled = false
+      // Home/End and the arrows would otherwise also scroll the page.
+      if (handled) e.preventDefault()
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
@@ -392,18 +375,14 @@ export default function GameReview() {
           <span style={{ color: 'var(--text-muted)' }}>&middot;</span>
           <span className="whitespace-nowrap">{new Date(game.played_at).toLocaleDateString()}</span>
         </div>
-        <span className={`px-2 py-0.5 rounded text-sm font-medium whitespace-nowrap ${
-          game.user_result === 'win' ? 'bg-green-900/50 text-green-400'
-          : game.user_result === 'loss' ? 'bg-red-900/50 text-red-400'
-          : 'bg-gray-700/50 text-gray-400'
-        }`}>
-          {game.result} &middot; {game.user_result === 'win' ? 'You won' : game.user_result === 'loss' ? 'You lost' : 'Draw'}
-        </span>
+        <ResultBadge result={game.user_result} variant="pill" className="text-sm font-medium whitespace-nowrap">
+          {game.result} &middot; {resultPhrase(game.user_result)}
+        </ResultBadge>
         {game.pgn && (
           <button
             onClick={copyPgn}
             className="px-2 py-0.5 rounded border border-gray-600 text-xs whitespace-nowrap hover:border-indigo-500 transition-colors"
-            style={{ color: copied === 'failed' ? '#f87171' : 'var(--text-secondary)' }}
+            style={{ color: copied === 'failed' ? 'var(--text-danger)' : 'var(--text-secondary)' }}
             title="Copy this game's PGN to the clipboard"
           >
             {copied === 'done' ? 'Copied ✓' : copied === 'failed' ? 'Copy failed' : 'Copy PGN'}
@@ -485,11 +464,20 @@ export default function GameReview() {
               plot area fills the row edge-to-edge (plus the chart's own 4px
               margin, which keeps the leftmost/rightmost dots from clipping). */}
           <div
-            // Suppress the black focus ring that browsers draw on the chart's
-            // internal SVG / surface after a click. The chart is purely a
-            // visual surface; we don't want a keyboard-focus indicator.
-            className="rounded-lg mt-1 relative overflow-hidden focus:outline-none [&_*]:focus:outline-none [&_*]:outline-none"
-            tabIndex={-1}
+            // Keyboard: focusable as a slider over the moves. The arrow keys,
+            // Home and End are handled by the page-wide handler above (which
+            // also serves the board), so there is no second handler here
+            // that would move two plies per key press. Focus shows a ring.
+            role="slider"
+            tabIndex={0}
+            aria-label="Evaluation graph: move through the game"
+            aria-valuemin={0}
+            aria-valuemax={moveCount}
+            aria-valuenow={currentPly}
+            aria-valuetext={currentPly === 0
+              ? 'Start position'
+              : `Move ${Math.ceil(currentPly / 2)}${currentPly % 2 === 1 ? '' : '...'} ${game.moves[currentPly - 1]?.san ?? ''}`}
+            className="rounded-lg mt-1 relative overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
             style={{
               height: 80,
               background: '#475569',
@@ -498,6 +486,9 @@ export default function GameReview() {
           >
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={evalData} margin={{ top: 4, right: 4, left: 4, bottom: 4 }}
+                // The surrounding slider is the one keyboard stop; Recharts'
+                // own keyboard layer would add a second, invisible one.
+                accessibilityLayer={false}
                 onClick={(e) => {
                   if (e?.activeLabel != null) goTo(Math.round(Number(e.activeLabel)))
                 }}
@@ -586,8 +577,8 @@ export default function GameReview() {
                     x={d.ply}
                     y={d.eval}
                     r={3.5}
-                    fill={CLASS_COLORS[d.classification]}
-                    stroke="#1f2937"
+                    fill={classChartColor(d.classification)}
+                    stroke="var(--cls-chart-outline)"
                     strokeWidth={1.5}
                     ifOverflow="visible"
                   />
@@ -645,11 +636,11 @@ export default function GameReview() {
               </span>
               <InfoTip label="Move classification definitions" wide align="right">
                 <div className="space-y-1.5">
-                  {(['best', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'] as const).map((cls) => (
+                  {CLASS_ORDER.map((cls) => (
                     <div key={cls} className="flex gap-2">
                       <span
                         className="font-bold capitalize whitespace-nowrap"
-                        style={{ color: CLASS_COLORS[cls], minWidth: 70 }}
+                        style={{ color: classColor(cls), minWidth: 70 }}
                       >
                         {CLASS_ICONS[cls]} {cls}
                       </span>
@@ -662,11 +653,9 @@ export default function GameReview() {
               </InfoTip>
             </div>
             <div className="grid grid-cols-3 gap-x-2 gap-y-1.5 text-center text-xs">
-              {(
-                ['best', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'] as const
-              ).map((cls) => (
+              {CLASS_ORDER.map((cls) => (
                 <div key={cls}>
-                  <div className="font-bold text-lg leading-tight" style={{ color: CLASS_COLORS[cls] }}>
+                  <div className="font-bold text-lg leading-tight" style={{ color: classColor(cls) }}>
                     {classCounts[cls] || 0}
                   </div>
                   <div className="capitalize" style={{ color: 'var(--text-muted)' }}>
@@ -685,10 +674,7 @@ export default function GameReview() {
                   {Math.ceil(currentMove.ply / 2)}{currentMove.ply % 2 === 1 ? '.' : '...'} {currentMove.san}
                 </span>
                 {currentMove.classification && (
-                  <span className="px-2 py-0.5 rounded text-xs font-bold"
-                    style={{ color: CLASS_COLORS[currentMove.classification], border: `1px solid ${CLASS_COLORS[currentMove.classification]}40` }}>
-                    {CLASS_ICONS[currentMove.classification]} {currentMove.classification}
-                  </span>
+                  <ClassificationBadge classification={currentMove.classification} variant="outline" />
                 )}
               </div>
               <div className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -737,7 +723,7 @@ export default function GameReview() {
                     className="font-mono"
                     style={{
                       color: nextMove.is_user_move && nextMove.classification
-                        ? CLASS_COLORS[nextMove.classification]
+                        ? classColor(nextMove.classification)
                         : 'var(--text-secondary)',
                     }}
                   >
@@ -824,7 +810,7 @@ function PlayerStrip({ name, rating, color, isUser, toMove }: {
         </span>
       )}
       {toMove && (
-        <span className="ml-auto text-xs font-medium" style={{ color: '#22c55e' }}>
+        <span className="ml-auto text-xs font-medium" style={{ color: 'var(--success)' }}>
           ● to move
         </span>
       )}
@@ -853,7 +839,7 @@ function MoveCell({ move, isActive, onClick }: {
   isActive: boolean
   onClick: () => void
 }) {
-  const color = move.is_user_move && move.classification ? CLASS_COLORS[move.classification] : undefined
+  const color = move.is_user_move && move.classification ? classColor(move.classification) : undefined
   return (
     <button onClick={onClick}
       className={`text-left px-1.5 py-0.5 rounded cursor-pointer text-sm ${isActive ? 'bg-indigo-600/30' : 'hover:bg-gray-700/50'}`}
