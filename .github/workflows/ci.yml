@@ -40,8 +40,14 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      # -rs lists skipped tests with their reason. The browser-cache test
+      # (tests/test_browser_cache.py) needs Microsoft Edge, which the
+      # windows-latest image has; CHESS_REVIEW_REQUIRE_EDGE turns a missing
+      # Edge into a failure instead of a silent skip.
       - name: Backend tests
-        run: python -m pytest backend -q
+        run: python -m pytest backend -q -rs
+        env:
+          CHESS_REVIEW_REQUIRE_EDGE: '1'
 
       - name: Frontend lint
         working-directory: frontend

@@ -54,7 +54,9 @@ jobs:
       # The checks run before anything is built; a failing step stops the
       # job, so no installer is built or uploaded. Same checks as ci.yml.
       - name: Backend tests
-        run: python -m pytest backend -q
+        run: python -m pytest backend -q -rs
+        env:
+          CHESS_REVIEW_REQUIRE_EDGE: '1'  # the browser-cache test must run, see ci.yml
 
       - name: Frontend lint
         working-directory: frontend

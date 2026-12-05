@@ -28,7 +28,14 @@ How the import uses it (:meth:`LichessClient.iter_batches`):
   ``rate_limit_wait_s`` (a minute) first. A month that still fails is
   reported as skipped and the import goes on with the next one.
 * One request at a time for the whole process (a lock per event loop), so
-  two players' imports never ask Lichess at once.
+  two players' imports never ask Lichess at once. The cloud evaluations
+  (``engine/lichess_cloud.py``) go to lichess.org as well and share this
+  lock and the 429 pause (:func:`request_slot`, :func:`requests_paused`,
+  :func:`pause_requests`).
+* While an export stream runs (:meth:`LichessClient.iter_batches`, from the
+  account lookup to the last month) the cloud asks nothing at all
+  (:func:`export_streaming`): its positions go to the local engine instead
+  of queueing behind the stream for the lock.
 * An incremental import also asks once for the player's correspondence
   games of the year before the start: the export filters on the time a
   game was *created* (assumed; the reference only says "played since"), so
@@ -46,7 +53,8 @@ import json
 import logging
 import time
 import weakref
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -120,6 +128,62 @@ def _request_lock() -> asyncio.Lock:
     if lock is None:
         lock = _locks[loop] = asyncio.Lock()
     return lock
+
+
+def request_slot() -> asyncio.Lock:
+    """The process-wide "one request at a time to lichess.org" lock. Every
+    request to lichess.org holds it while it runs: the importer's and the
+    cloud evaluations'."""
+    return _request_lock()
+
+
+def requests_paused() -> bool:
+    """Whether a 429 from lichess.org paused every request (for a minute)."""
+    return _pause_until > time.monotonic()
+
+
+def pause_requests(seconds: float) -> None:
+    """No request to lichess.org starts for ``seconds`` (after a 429)."""
+    global _pause_until
+    _pause_until = max(_pause_until, time.monotonic() + seconds)
+
+
+# Importer requests waiting for ``request_slot``. Cloud lookups waiting for
+# the slot step aside for them (``importer_waiting``), so a user check is not
+# queued behind every lookup of the games being analysed.
+_importer_waiting = 0
+
+
+def importer_waiting() -> bool:
+    """Whether a request of the importer (or a user check) waits for the
+    slot."""
+    return _importer_waiting > 0
+
+
+@asynccontextmanager
+async def _importer_slot() -> AsyncIterator[None]:
+    global _importer_waiting
+    lock = _request_lock()
+    _importer_waiting += 1
+    try:
+        await lock.acquire()
+    finally:
+        _importer_waiting -= 1
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+# Export streams running in this process (``LichessClient.iter_batches``).
+# A count, not a flag: two players' imports can run at once.
+_export_streams = 0
+
+
+def export_streaming() -> bool:
+    """Whether a Lichess export stream is running. The cloud evaluations ask
+    nothing meanwhile (see the module docstring)."""
+    return _export_streams > 0
 
 
 def _ms(ts: datetime) -> int:
@@ -231,9 +295,8 @@ class LichessClient:
             await _sleep(delay)
 
     def _rate_limited(self, resp: httpx.Response) -> float:
-        global _pause_until
         wait = max(self.rate_limit_wait_s, _retry_after(resp))
-        _pause_until = max(_pause_until, time.monotonic() + wait)
+        pause_requests(wait)
         logger.warning("Lichess answered 429 (rate limit); waiting %.0fs", wait)
         return wait
 
@@ -264,7 +327,7 @@ class LichessClient:
                     _describe(last_exc), attempt, len(delays), delay, url,
                 )
                 await _sleep(delay)
-            async with _request_lock():
+            async with _importer_slot():
                 await self._wait_for_rate_limit()
                 try:
                     async with self._client.stream(
@@ -435,7 +498,20 @@ class LichessClient:
     ) -> AsyncGenerator[GameBatch, None]:
         """The player's finished games created since ``since`` (all games
         when ``None``), newest first, one calendar month at a time (see the
-        module docstring)."""
+        module docstring). While this runs, :func:`export_streaming` is
+        true."""
+        global _export_streams
+        _export_streams += 1
+        try:
+            async with aclosing(self._iter_all(username, since)) as batches:
+                async for batch in batches:
+                    yield batch
+        finally:
+            _export_streams -= 1
+
+    async def _iter_all(
+        self, username: str, since: datetime | None,
+    ) -> AsyncGenerator[GameBatch, None]:
         user = await self.get_user(username)
         now_ms = _ms(datetime.now(timezone.utc))
         created = user.get("createdAt")
