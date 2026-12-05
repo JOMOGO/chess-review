@@ -14,6 +14,7 @@ from datetime import datetime
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import capped_cpl
 from chess_review.models import Game, GameMove
 
 
@@ -130,7 +131,7 @@ def compute_game_accuracy(moves: list[GameMove]) -> tuple[float, float, int]:
         mover_is_white = m.ply % 2 == 1
         user_accs.append((here, _move_accuracy(cb, ca, mover_is_white)))
         if m.cp_loss is not None:
-            cpl_values.append(min(m.cp_loss, 1000))
+            cpl_values.append(capped_cpl(m.cp_loss))
 
     if not user_accs:
         return 0.0, 0.0, 0

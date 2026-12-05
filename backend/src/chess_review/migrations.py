@@ -41,6 +41,8 @@ from chess_review.analysis.game_classification import (
 )
 from chess_review.config import settings
 from chess_review.engine.analysis_orchestrator import eval_to_cp, mated_cp
+from chess_review.engine.lichess_tablebase import dtm_plies_to_mate_moves
+from chess_review.engine.scores import TB_WIN_CP
 from chess_review.models import (
     EndgameReach,
     Game,
@@ -456,10 +458,126 @@ async def _games_without_deep_pass(
     return sorted(gid for gid, pids in skipped.items() if len(pids) >= _STEP3_MIN_SKIPPED)
 
 
+# --- step 4 --------------------------------------------------------------------
+
+def _corrected_tablebase_score(
+    fen_key: str, eval_mate: int,
+) -> tuple[int | None, int | None]:
+    """New white-POV ``(eval_cp, eval_mate)`` for a stored Lichess-tablebase
+    mate score, written by the old probe as ``eval_mate = dtm`` (plies, from
+    the side to move, sign flipped to white POV) or, without a dtm, as
+    ``±1`` ("mate in 1").
+
+    * The position is checkmate: the old probe got ``dtm = 0`` and stored
+      "mate in 1" for the winner; it becomes the signed ``MATED_CP``
+      sentinel, like step 2's mate-0 rows.
+    * ``±1`` where the winning side can't actually mate within one of its
+      moves: there was no dtm (7 pieces). It becomes ``±TB_WIN_CP`` cp.
+      The test looks at the winner's colour, not the side to move, because
+      a forced-move position copies the eval of the position after its
+      only move (``forced_entry``), engine name included.
+    * Otherwise the value is a dtm in plies; it becomes mate in moves.
+    """
+    board = chess.Board(fen_key + " 0 1")
+    if board.is_checkmate():
+        return mated_cp(board.turn == chess.WHITE), None
+    winner = chess.WHITE if eval_mate > 0 else chess.BLACK
+    if abs(eval_mate) == 1 and not _mates_within_one_move(board, winner):
+        return (TB_WIN_CP if eval_mate > 0 else -TB_WIN_CP), None
+    return None, dtm_plies_to_mate_moves(eval_mate)
+
+
+def _mates_within_one_move(board: chess.Board, winner: chess.Color) -> bool:
+    """``winner`` mates with its next move, whatever the opponent plays
+    first if it is the opponent's turn."""
+    def mate_now(b: chess.Board) -> bool:
+        for move in b.legal_moves:
+            b.push(move)
+            mated = b.is_checkmate()
+            b.pop()
+            if mated:
+                return True
+        return False
+
+    if board.turn == winner:
+        return mate_now(board)
+    replies = list(board.legal_moves)
+    if not replies:
+        return False
+    for move in replies:
+        board.push(move)
+        ok = mate_now(board)
+        board.pop()
+        if not ok:
+            return False
+    return True
+
+
+async def _step4_fix_tablebase_scores_and_reclassify(conn: AsyncConnection) -> str:
+    """(a) Correct stored Lichess-tablebase mate scores (see
+    ``_corrected_tablebase_score``): checkmates written as mate in 1, wins
+    without a dtm written as mate in 1, and dtm in plies where mate scores
+    count moves. "cursed-win" / "blessed-loss" rows (now stored as 0 cp)
+    can't be recognised: the category was not stored, and a dtm doesn't
+    tell, so those stay as they are.
+    (b) Re-classify every analyzed game from its stored evals with the
+    shared classifier (new move classification, phase rule and won-position
+    definition) — no engine work. Same routine as step 2.
+    """
+    tb_rows = (await conn.execute(
+        select(PositionEval.id, Position.fen_key, PositionEval.eval_mate)
+        .join(Position, Position.id == PositionEval.position_id)
+        .where(
+            PositionEval.engine == "lichess-tablebase",
+            PositionEval.eval_mate.isnot(None),
+            PositionEval.eval_mate != 0,
+        )
+    )).all()
+    tb_updates: list[dict[str, Any]] = []
+    for row_id, fen, mate in tb_rows:
+        cp, new_mate = _corrected_tablebase_score(fen, mate)
+        if (cp, new_mate) != (None, mate):
+            tb_updates.append({"b_id": row_id, "b_cp": cp, "b_mate": new_mate})
+    if tb_updates:
+        await conn.execute(
+            update(PositionEval.__table__)
+            .where(PositionEval.__table__.c.id == bindparam("b_id"))
+            .values(eval_cp=bindparam("b_cp"), eval_mate=bindparam("b_mate")),
+            tb_updates,
+        )
+
+    games = (await conn.execute(
+        select(Game.id, Game.user_color, Game.user_result)
+        .where(Game.analyzed_at.isnot(None))
+        .order_by(Game.id)
+    )).all()
+    reclassified = 0
+    moves_changed = 0
+    reset: list[uuid.UUID] = []
+    for batch in _chunks(games, _RECLASSIFY_GAMES_PER_BATCH):
+        done, changed, failed = await _reclassify_batch(conn, batch)
+        reclassified += done
+        moves_changed += changed
+        reset.extend(failed)
+    if reset:
+        await _reset_games(conn, reset)
+
+    logger.info(
+        "Migration 4: corrected %d of %d tablebase mate row(s); re-classified %d "
+        "game(s), %d move(s) changed; %d game(s) reset for missing evals",
+        len(tb_updates), len(tb_rows), reclassified, moves_changed, len(reset),
+    )
+    return (
+        f"{len(tb_updates)} tablebase eval(s) corrected, {reclassified} game(s) "
+        f"re-classified ({moves_changed} move(s) changed), {len(reset)} reset"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
     (3, "reset-games-without-deep-pass", _step3_reset_games_without_deep_pass),
+    (4, "fix-tablebase-scores-and-reclassify", _step4_fix_tablebase_scores_and_reclassify),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

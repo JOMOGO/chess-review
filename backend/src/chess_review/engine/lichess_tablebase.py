@@ -5,7 +5,60 @@ import logging
 import chess
 import httpx
 
+from chess_review.engine.scores import TB_WIN_CP, mated_cp
+
 logger = logging.getLogger(__name__)
+
+# Lichess tablebase categories (side-to-move POV). "cursed-win" and
+# "blessed-loss" are wins/losses that the 50-move rule turns into a draw,
+# so in a real game they are draws.
+_WIN = frozenset({"win", "maybe-win", "syzygy-win"})
+_LOSS = frozenset({"loss", "maybe-loss", "syzygy-loss"})
+_DRAW = frozenset({"draw", "cursed-win", "blessed-loss"})
+
+
+def dtm_plies_to_mate_moves(dtm: int) -> int:
+    """Lichess's ``dtm`` counts plies (a win is odd, a loss even); mate
+    scores everywhere else (Stockfish, ``eval_to_cp``) count moves of the
+    winning side. Sign is kept."""
+    moves = (abs(dtm) + 1) // 2
+    return moves if dtm > 0 else -moves
+
+
+def tablebase_score(
+    board: chess.Board,
+    category: str,
+    dtm: object,
+    checkmate: bool = False,
+) -> tuple[int | None, int | None] | None:
+    """White-POV ``(eval_cp, eval_mate)`` for a tablebase answer, or
+    ``None`` for a category we can't use.
+
+    ``category`` and ``dtm`` are from the side to move's point of view (the
+    Lichess API's convention); every other eval in this codebase is
+    white-POV, so the sign is flipped for black to move.
+
+    * checkmate -> the signed ``MATED_CP`` sentinel, like Stockfish's mate 0;
+    * win / loss with a ``dtm`` -> mate in ``ceil(|dtm| / 2)`` moves;
+    * win / loss without ``dtm`` (7 pieces) -> ``±TB_WIN_CP`` centipawns, a
+      forced result below every mate score (see ``engine/scores.py``), not
+      a fake mate in 1;
+    * draw, cursed-win, blessed-loss -> 0 cp.
+    """
+    stm_sign = 1 if board.turn == chess.WHITE else -1
+    if checkmate or board.is_checkmate():
+        return mated_cp(board.turn == chess.WHITE), None
+    if category in _DRAW:
+        return 0, None
+    if category in _WIN:
+        result = 1
+    elif category in _LOSS:
+        result = -1
+    else:
+        return None
+    if isinstance(dtm, int) and not isinstance(dtm, bool) and dtm != 0 and (dtm > 0) == (result > 0):
+        return None, stm_sign * dtm_plies_to_mate_moves(dtm)
+    return stm_sign * result * TB_WIN_CP, None
 
 
 class LichessTablebaseClient:
@@ -53,30 +106,15 @@ class LichessTablebaseClient:
             if not category:
                 return None
 
-            # Convert tablebase result to centipawns.
-            # category and dtm are from the SIDE-TO-MOVE's perspective per the
-            # Lichess tablebase API, but every other eval in this codebase
-            # (Stockfish via pov.white(), Lichess cloud, GameMove.eval_*_cp) is
-            # white-POV. We flip the sign here for black-to-move positions so
-            # downstream eval_to_cp and the eval bar read consistently.
-            # category: "win", "maybe-win", "cursed-win", "draw",
-            #           "blessed-loss", "maybe-loss", "loss"
-            dtm = data.get("dtm")  # distance to mate (signed, stm POV)
-            white_to_move = chess.Board(fen).turn
-
-            eval_cp: int | None
-            eval_mate: int | None
-            if category in ("win", "maybe-win", "cursed-win"):
-                eval_mate = dtm if dtm else 1
-                eval_cp = None
-            elif category in ("loss", "maybe-loss", "blessed-loss"):
-                eval_mate = dtm if dtm else -1
-                eval_cp = None
-            else:  # draw
-                eval_cp = 0
-                eval_mate = None
-            if eval_mate is not None and not white_to_move:
-                eval_mate = -eval_mate
+            score = tablebase_score(
+                chess.Board(fen),
+                str(category),
+                data.get("dtm"),
+                bool(data.get("checkmate")),
+            )
+            if score is None:
+                return None
+            eval_cp, eval_mate = score
 
             # Best move
             moves = data.get("moves", [])

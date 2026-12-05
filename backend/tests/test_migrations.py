@@ -300,3 +300,78 @@ async def test_step3_reset_game_gets_its_deep_pass_on_reanalysis(session: AsyncS
     # And afterwards the game is no longer a step-3 candidate.
     summary = await _run_step(migrations._step3_reset_games_without_deep_pass)
     assert summary.startswith("0 game(s)")
+
+
+# --- step 4 --------------------------------------------------------------------
+
+async def _tb_row(session: AsyncSession, fen: str, cp: int | None, mate: int | None, engine: str = "lichess-tablebase") -> uuid.UUID:
+    pos = Position(fen_key=fen, material=0)
+    session.add(pos)
+    await session.flush()
+    row = PositionEval(
+        position_id=pos.id, engine=engine, depth=254, eval_cp=cp, eval_mate=mate,
+        best_move_uci="", pv="", computed_at=datetime.now(timezone.utc),
+    )
+    session.add(row)
+    await session.flush()
+    return row.id
+
+
+async def test_step4_corrects_stored_tablebase_scores(session: AsyncSession) -> None:
+    rows = {
+        # 7 pieces, no dtm: the old probe stored "mate in 1" for the winner.
+        "no_dtm_white": await _tb_row(session, "8/8/4k3/8/2p5/1pP5/1P1R4/4K3 w - -", None, 1),
+        "no_dtm_black": await _tb_row(session, "8/8/4k3/8/2p5/1pP5/1P1R4/4K3 b - -", None, 1),
+        # Checkmated (dtm 0, falsy): stored as mate in 1 for the winner.
+        "checkmate": await _tb_row(session, "k7/1Q6/1K6/8/8/8/8/8 b - -", None, 1),
+        # A real dtm, in plies.
+        "dtm_plies": await _tb_row(session, "8/8/8/8/8/2k5/8/K1Q5 w - -", None, 7),
+        "dtm_loss": await _tb_row(session, "8/8/8/8/8/2k5/8/K1Q5 b - -", None, 8),
+        # A real mate in 1 (dtm 1 ply).
+        "mate_in_1": await _tb_row(session, "k7/8/1K6/8/8/8/8/2Q5 w - -", None, 1),
+        # Forced move, eval copied from the position after it, where black
+        # mates in 1: a real mate for black although white is to move.
+        "forced_copy": await _tb_row(session, "8/5k2/8/8/8/7r/4q3/2K5 w - -", None, -1),
+        "draw": await _tb_row(session, "8/8/8/8/8/2k5/8/K7 w - -", 0, None),
+        "stockfish": await _tb_row(session, "8/8/8/8/8/2k5/8/K1Q5 w - -".replace("K1Q5", "K2Q4"), None, 7, engine="stockfish-18"),
+    }
+    await session.commit()
+
+    summary = await _run_step(migrations._step4_fix_tablebase_scores_and_reclassify)
+    assert summary.startswith("5 tablebase eval(s) corrected")
+
+    async with async_session() as s:
+        got = {
+            name: tuple((await s.execute(
+                select(PositionEval.eval_cp, PositionEval.eval_mate).where(PositionEval.id == rid)
+            )).one())
+            for name, rid in rows.items()
+        }
+    assert got == {
+        "no_dtm_white": (8000, None),
+        "no_dtm_black": (8000, None),     # value is white-POV: white wins
+        "checkmate": (10000, None),
+        "dtm_plies": (None, 4),
+        "dtm_loss": (None, 4),
+        "mate_in_1": (None, 1),
+        "forced_copy": (None, -1),
+        "draw": (0, None),
+        "stockfish": (None, 7),
+    }
+
+
+async def test_step4_matches_live_classification(session: AsyncSession) -> None:
+    mate_gid = await _analyze(session, SCHOLARS_MATE)
+    other_gid = await _analyze(session, RUY_EXCHANGE)
+    expected_mate = await _snapshot(mate_gid)
+    expected_other = await _snapshot(other_gid)
+
+    async with async_session() as s:
+        await s.execute(update(GameMove).values(classification="good", cp_loss=1, phase="endgame"))
+        await s.commit()
+    async with app_engine.begin() as conn:
+        await conn.execute(text("PRAGMA user_version = 3"))
+    assert await migrations.run_migrations(app_engine) == 4
+
+    assert await _snapshot(mate_gid) == expected_mate
+    assert await _snapshot(other_gid) == expected_other

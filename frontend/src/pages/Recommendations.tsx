@@ -345,7 +345,7 @@ const CATALOGUE: CatalogueEntry[] = [
     what:
       'Games where your evaluation reached a winning advantage but you didn\'t convert. Strong signal that the win-conversion stage is leaking points.',
     when_triggered:
-      'You reached ≥ +3.0 eval in at least 5 games AND converted < 60% of those games to wins.',
+      'You held ≥ +2.0 eval for at least 4 consecutive plies in at least 5 games AND converted < 60% of those games to wins. Games without a result are left out.',
     evidence:
       'How many games reached a winning eval, how many you converted, drew, lost, conversion rate, sample game IDs.',
     actions:

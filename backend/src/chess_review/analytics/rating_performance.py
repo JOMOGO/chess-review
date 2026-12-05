@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import capped_cpl_sql, count_decided_sql
 from chess_review.models import Game, GameMove
 
 RATING_BUCKETS = [
@@ -29,10 +30,7 @@ async def get_rating_performance(
     """Win rate and accuracy bucketed by opponent rating."""
     results = []
 
-    clamped_cpl = case(
-        (GameMove.cp_loss > 1000, 1000),
-        else_=GameMove.cp_loss,
-    )
+    clamped_cpl = capped_cpl_sql()
 
     for label, low, high in RATING_BUCKETS:
         opp_rating_filter = (
@@ -53,9 +51,12 @@ async def get_rating_performance(
 
         row = (await session.execute(
             select(
-                func.count().label("n"),
+                # Only win/draw/loss games: an "unknown" result is neither,
+                # and must not end up among the losses or the denominator.
+                count_decided_sql().label("n"),
                 func.sum(case((Game.user_result == "win", 1), else_=0)).label("wins"),
                 func.sum(case((Game.user_result == "draw", 1), else_=0)).label("draws"),
+                func.sum(case((Game.user_result == "loss", 1), else_=0)).label("losses"),
             )
             .where(and_(*base_filters))
         )).one()
@@ -81,7 +82,7 @@ async def get_rating_performance(
             "games": n,
             "wins": row.wins or 0,
             "draws": row.draws or 0,
-            "losses": n - (row.wins or 0) - (row.draws or 0),
+            "losses": row.losses or 0,
             "win_rate": round((row.wins or 0) / n, 3),
             "avg_cpl": round(float(cpl or 0), 1),
         })

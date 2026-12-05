@@ -43,7 +43,7 @@ const CLASS_DESCRIPTIONS: Record<string, string> = {
   inaccuracy: 'Suboptimal move (40-100 CPL). Cost you a small edge.',
   mistake: 'Significant error (100-300 CPL). Changed the evaluation.',
   blunder: 'Critical error (>300 CPL). Often loses material or the game.',
-  miss: 'You were winning, played a non-top move, and the winning advantage evaporated. Same severity as a blunder, but specifically a "missed conversion."',
+  miss: 'You had held a winning position (≥ +2.0 for at least 4 consecutive plies), played a non-top move, and the winning advantage evaporated. Same severity as a blunder, but specifically a "missed conversion."',
 }
 
 export default function GameReview() {

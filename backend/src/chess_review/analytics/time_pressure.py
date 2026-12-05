@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import capped_cpl_sql
 from chess_review.models import Game, GameMove
 
 BUCKETS = [
@@ -27,10 +28,7 @@ async def get_time_pressure(
     """Compute CPL per time-remaining bucket for user moves."""
     results = []
 
-    clamped_cpl = case(
-        (GameMove.cp_loss > 1000, 1000),
-        else_=GameMove.cp_loss,
-    )
+    clamped_cpl = capped_cpl_sql()
 
     for label, low, high in BUCKETS:
         filters = [

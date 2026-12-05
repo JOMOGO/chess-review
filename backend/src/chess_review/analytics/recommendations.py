@@ -19,7 +19,14 @@ import chess
 from sqlalchemy import Integer, and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analysis.winning import WINNING_CP, WON_MIN_PLIES, held_won_position
 from chess_review.analytics.accuracy import compute_game_accuracy
+from chess_review.analytics.common import (
+    capped_cpl,
+    capped_cpl_sql,
+    count_decided_sql,
+    decided_sql,
+)
 from chess_review.analytics.endgames import get_endgame_summary
 from chess_review.analytics.openings_winrate import get_opening_stats
 from chess_review.analytics.phase_split import get_phase_performance
@@ -43,7 +50,7 @@ RATING_WIN_FLOOR = 0.30        # win_rate < 30% in a bucket is "they own you"
 COLOR_GAP_PCT = 15             # win rate gap >= 15% between colors
 
 # Missed wins / conversion
-MISSED_WINS_EVAL_CP = 300      # eval >= +300 cp from user POV counts as "winning"
+# "Winning" is the shared won-position definition (analysis/winning.py).
 MISSED_WINS_FLOOR = 0.60       # conversion < 60% triggers
 MISSED_WINS_MIN_GAMES = 5
 
@@ -205,7 +212,7 @@ async def _player_baseline(
             if not m.is_user_move or m.cp_loss is None:
                 continue
             user_moves += 1
-            cpls.append(min(m.cp_loss, 1000))
+            cpls.append(capped_cpl(m.cp_loss))
             if m.classification in ("blunder", "miss"):
                 blunders += 1
 
@@ -225,17 +232,16 @@ async def _color_split(
     until: datetime | None = None,
 ) -> dict[str, dict]:
     """Win rate + clamped avg CPL split by user_color."""
-    clamped_cpl = case(
-        (GameMove.cp_loss > 1000, 1000),
-        else_=GameMove.cp_loss,
-    )
+    clamped_cpl = capped_cpl_sql()
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
     filters += _window(since, until)
 
     rows = (await session.execute(
         select(
             Game.user_color,
-            func.count().label("n"),
+            # Win/draw/loss games only: "unknown" results stay out of the
+            # rates and their denominator.
+            count_decided_sql().label("n"),
             func.sum(case((Game.user_result == "win", 1), else_=0)).label("w"),
             func.sum(case((Game.user_result == "draw", 1), else_=0)).label("d"),
         )
@@ -673,8 +679,13 @@ async def _detect_missed_wins(
     since: datetime | None,
     until: datetime | None = None,
 ) -> list[dict]:
-    """Games where the user reached a winning eval and failed to convert."""
-    filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
+    """Games where the user held a won position and failed to convert.
+
+    "Held a won position" is the shared definition (``analysis/winning.py``),
+    so a one-ply spike doesn't count. Games without a result ("unknown") are
+    left out: they are neither converted nor missed.
+    """
+    filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None), decided_sql()]
     filters += _window(since, until)
 
     rows = (await session.execute(
@@ -687,31 +698,25 @@ async def _detect_missed_wins(
 
     game_ids = [r.id for r in rows]
     moves = (await session.execute(
-        select(GameMove.game_id, GameMove.eval_after_cp)
-        .where(
-            GameMove.game_id.in_(game_ids),
-            GameMove.eval_after_cp.isnot(None),
-        )
+        select(GameMove.game_id, GameMove.ply, GameMove.eval_after_cp)
+        .where(GameMove.game_id.in_(game_ids))
+        .order_by(GameMove.game_id, GameMove.ply)
     )).all()
 
     color_by_game = {r.id: r.user_color for r in rows}
-    max_fav_by_game: dict[uuid.UUID, int] = {}
-    for gid, eval_cp in moves:
-        if eval_cp is None:
-            continue
-        clamped = max(-1000, min(1000, eval_cp))
-        favourable = clamped if color_by_game[gid] == "white" else -clamped
-        prev = max_fav_by_game.get(gid)
-        if prev is None or favourable > prev:
-            max_fav_by_game[gid] = favourable
+    evals_by_game: dict[uuid.UUID, list[tuple[int, int | None]]] = {}
+    for gid, ply, eval_cp in moves:
+        sign = 1 if color_by_game[gid] == "white" else -1
+        evals_by_game.setdefault(gid, []).append(
+            (ply, None if eval_cp is None else sign * eval_cp)
+        )
 
     winning_games: list[uuid.UUID] = []
     converted = 0
     drawn = 0
     lost = 0
     for r in rows:
-        peak = max_fav_by_game.get(r.id, -10_000)
-        if peak < MISSED_WINS_EVAL_CP:
+        if not held_won_position(evals_by_game.get(r.id, [])):
             continue
         winning_games.append(r.id)
         if r.user_result == "win":
@@ -739,7 +744,7 @@ async def _detect_missed_wins(
         "title": "You're leaving winning positions on the board",
         "summary": (
             f"Converted only {int(conversion * 100)}% of {len(winning_games)} games "
-            f"where your eval reached +{MISSED_WINS_EVAL_CP / 100:.1f}: "
+            f"where you held +{WINNING_CP / 100:.1f} or more for {WON_MIN_PLIES} plies: "
             f"{converted}W / {drawn}D / {lost}L."
         ),
         "score": score,
@@ -751,7 +756,8 @@ async def _detect_missed_wins(
             "drawn": drawn,
             "lost": lost,
             "conversion_rate": round(conversion, 3),
-            "threshold_cp": MISSED_WINS_EVAL_CP,
+            "threshold_cp": WINNING_CP,
+            "min_plies": WON_MIN_PLIES,
             "sample_game_ids": samples,
         },
         "actions": [
@@ -966,10 +972,7 @@ async def _detect_time_of_day(
     until: datetime | None = None,
 ) -> list[dict]:
     """Find a UTC hour bucket where the user plays meaningfully worse."""
-    clamped_cpl = case(
-        (GameMove.cp_loss > 1000, 1000),
-        else_=GameMove.cp_loss,
-    )
+    clamped_cpl = capped_cpl_sql()
     filters = [
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
@@ -1172,7 +1175,7 @@ async def _detect_tactic_blindspot(
             MoveTactic.motif,
             func.count().label("misses"),
             func.count(func.distinct(GameMove.game_id)).label("games"),
-            func.avg(GameMove.cp_loss).label("avg_cp_loss"),
+            func.avg(capped_cpl_sql()).label("avg_cp_loss"),
         )
         .join(GameMove, GameMove.id == MoveTactic.game_move_id)
         .join(Game, Game.id == GameMove.game_id)

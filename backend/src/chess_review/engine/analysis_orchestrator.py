@@ -5,23 +5,16 @@ from datetime import datetime, timezone
 
 import chess
 
+from chess_review.analysis.winning import WINNING_CP
 from chess_review.config import settings
 from chess_review.engine.lichess_cloud import LichessCloudClient
 from chess_review.engine.lichess_tablebase import LichessTablebaseClient
+from chess_review.engine.scores import FORCED_RESULT_CP, TB_WIN_CP, win_percent
+from chess_review.engine.scores import MATED_CP as MATED_CP
+from chess_review.engine.scores import mated_cp as mated_cp
 from chess_review.engine.stockfish_pool import StockfishPool
 
 logger = logging.getLogger(__name__)
-
-
-# Centipawn value of "already checkmated" (white POV sign). Same scale as
-# ``eval_to_cp``'s mate mapping, where mate-in-1 is 9990.
-MATED_CP = 10000
-
-
-def mated_cp(white_to_move: bool) -> int:
-    """White-POV centipawn value of a checkmated position. In a checkmate
-    the side to move is the side that has been mated."""
-    return -MATED_CP if white_to_move else MATED_CP
 
 
 def score_to_cp(info: chess.engine.InfoDict) -> tuple[int | None, int | None]:
@@ -158,62 +151,189 @@ def _truncate_pv(pv: str | object, max_moves: int) -> str:
     return " ".join(parts[:max_moves])
 
 
+# --- move classification thresholds (centipawns, mover's point of view) -------
+
+# Ordinary grading of the centipawn loss.
+BEST_MAX_LOSS = 10        # loss < 10            -> best
+GOOD_MAX_LOSS = 40        # loss < 40            -> good
+INACCURACY_MAX_LOSS = 100  # loss < 100          -> inaccuracy
+MISTAKE_MAX_LOSS = 300    # loss < 300           -> mistake, else blunder
+
+# "miss": the won position is gone after the move.
+MISS_AFTER_BELOW = 100
+MISS_MIN_LOSS = 150
+
+# Damping applies in a clearly decided position: winning by at least
+# DECIDED_WIN_CP with the best move and still at least STILL_WINNING_CP after
+# the played move, or at most DECIDED_LOSS_CP whatever is played.
+DECIDED_WIN_CP = 500
+STILL_WINNING_CP = 300
+DECIDED_LOSS_CP = -300
+
+_CLASS_ORDER = ("best", "good", "inaccuracy", "mistake", "blunder")
+
+
+def _grade(loss: float) -> str:
+    """Ordinary grade of a centipawn loss (without ``best``)."""
+    if loss < GOOD_MAX_LOSS:
+        return "good"
+    if loss < INACCURACY_MAX_LOSS:
+        return "inaccuracy"
+    if loss < MISTAKE_MAX_LOSS:
+        return "mistake"
+    return "blunder"
+
+
+def _chance_drop(loss_at_equality: int) -> float:
+    """Drop in winning chances (percentage points) that a loss of
+    ``loss_at_equality`` cp costs in a level position."""
+    return win_percent(0) - win_percent(-loss_at_equality)
+
+
+def _damped_grade(best: int, actual: int) -> str:
+    """Grade a decided position's move by the winning chances it gives
+    away, with the ordinary 40/100/300 cp thresholds converted to the drop
+    in winning chances they cost in a level position (3.7 / 9.1 / 25.1
+    percentage points)."""
+    drop = win_percent(best) - win_percent(actual)
+    if drop < _chance_drop(GOOD_MAX_LOSS):
+        return "good"
+    if drop < _chance_drop(INACCURACY_MAX_LOSS):
+        return "inaccuracy"
+    if drop < _chance_drop(MISTAKE_MAX_LOSS):
+        return "mistake"
+    return "blunder"
+
+
+def _unknown_mate_distance_on_both_sides(best: int, actual: int) -> bool:
+    """Both evals are a forced result for the same side, and one of them is
+    a tablebase win without a known distance to mate (``±TB_WIN_CP``). The
+    two can't be compared: the difference is only the mate distance, and
+    one of those is unknown."""
+    same_forced = (
+        (best >= FORCED_RESULT_CP and actual >= FORCED_RESULT_CP)
+        or (best <= -FORCED_RESULT_CP and actual <= -FORCED_RESULT_CP)
+    )
+    return same_forced and TB_WIN_CP in (abs(best), abs(actual))
+
+
 def classify_move(
-    cp_before: int, cp_after_actual: int, cp_after_best: int, mover_is_white: bool
+    cp_before: int,
+    cp_after_actual: int,
+    cp_after_best: int,
+    mover_is_white: bool,
+    *,
+    won_before: bool = False,
 ) -> tuple[str, int]:
-    """Classify a move. Returns (classification, cp_loss).
+    """Classify a move. Returns ``(classification, cp_loss)``.
 
-    Possible classifications (from best to worst):
-        ``best``      — engine's top move (cp_loss < 10).
-        ``good``      — cp_loss < 40, or any move in an already-decided position.
-        ``inaccuracy``— cp_loss 40-99.
-        ``mistake``   — cp_loss 100-299.
-        ``blunder``   — cp_loss >= 300.
-        ``miss``      — you were winning, played a non-top move, and the win
-                        evaporated. Severity-wise it overrides mistake/blunder.
+    Inputs are White-POV centipawns (``eval_to_cp`` scale: mate in n is
+    ``±(10000 - 10n)``); internally everything is flipped to the mover's
+    point of view. ``best`` is the eval after the engine's move, ``actual``
+    the eval after the played move and ``loss = max(0, best - actual)``,
+    which is returned as ``cp_loss``. One exception: when both are a forced
+    result for the same side and one of them is a tablebase win without a
+    known distance to mate (``±TB_WIN_CP``), ``loss`` is 0 — only the mate
+    distance differs, and it is unknown.
 
-    All evals are White's perspective on input; internally flipped to "the
-    mover's perspective" via ``sign``. Returns ``loss >= 0`` in centipawns.
+    ``won_before`` says whether the mover held a won position (see
+    ``analysis/winning.py``: at least +200 for four consecutive plies) up to
+    this move. The caller works that out from the game's history; a single
+    move can't.
+
+    Rules, first match wins:
+
+    1. ``best`` — ``loss < 10``. Always, also in a won or lost position.
+    2. ``miss`` — ``won_before``, the best move keeps at least +200
+       (``WINNING_CP``), the played move leaves less than +100 and
+       ``loss >= 150``: a won position given away.
+    3. Damping, in a clearly decided position: either the best move keeps
+       at least +500 and the played move still leaves at least +300 (still
+       clearly winning), or the best move is at most -300 (lost whatever you
+       play). The grade comes from the drop in winning chances (Lichess's
+       win-% curve, ``engine/scores.py``) instead of raw centipawns, using
+       the ordinary thresholds converted to winning chances in a level
+       position: < 3.7 points ``good``, < 9.1 ``inaccuracy``, < 25.1
+       ``mistake``. So +900 -> +750 is ``good``, but -350 -> -1500 or
+       mate -> +600 is a ``mistake``; moving around inside a mate or a
+       tablebase win/loss is ``good``. Damping never grades harsher than
+       the ordinary rule would.
+       A move that loses a forced result (forced mate or tablebase win
+       -> no longer forced) or allows one (-> forced mate or tablebase loss
+       against you) is at least an ``inaccuracy`` here.
+    4. Ordinary grading of ``loss``: < 40 ``good``, < 100 ``inaccuracy``,
+       < 300 ``mistake``, otherwise ``blunder``. This also covers a move
+       that turns a won position (best >= +500) into one below +300, and
+       any position that isn't clearly decided.
     """
     sign = 1 if mover_is_white else -1
-    before_user = sign * cp_before
     best = sign * cp_after_best
     actual = sign * cp_after_actual
     loss = max(0, best - actual)
+    if _unknown_mate_distance_on_both_sides(best, actual):
+        loss = 0
 
-    # Miss: you were winning, gave it back. Checked before mistake/blunder so
-    # the more specific tag wins.
-    if before_user >= 200 and best >= 200 and actual < 100 and loss >= 150:
+    if loss < BEST_MAX_LOSS:
+        return "best", loss
+
+    if (
+        won_before
+        and best >= WINNING_CP
+        and actual < MISS_AFTER_BELOW
+        and loss >= MISS_MIN_LOSS
+    ):
         return "miss", loss
 
-    # Dampening: both winning/losing — don't punish you for slippage in an
-    # already-decided position.
-    if best > 500 and actual > 300:
-        cls = "good" if loss < 200 else "inaccuracy"
+    decided = (best >= DECIDED_WIN_CP and actual >= STILL_WINNING_CP) or best <= DECIDED_LOSS_CP
+    if decided:
+        cls = _damped_grade(best, actual)
+        forced_changed = (
+            best >= FORCED_RESULT_CP > actual          # forced win given up
+            or actual <= -FORCED_RESULT_CP < best      # forced loss allowed
+        )
+        if forced_changed and _CLASS_ORDER.index(cls) < _CLASS_ORDER.index("inaccuracy"):
+            cls = "inaccuracy"
+        ordinary = _grade(loss)
+        if _CLASS_ORDER.index(ordinary) < _CLASS_ORDER.index(cls):
+            cls = ordinary
         return cls, loss
-    if best < -300:
-        return "good", loss
 
-    if loss < 10:
-        return "best", loss
-    if loss < 40:
-        return "good", loss
-    if loss < 100:
-        return "inaccuracy", loss
-    if loss < 300:
-        return "mistake", loss
-    return "blunder", loss
+    return _grade(loss), loss
+
+
+# Endgame: the pieces of both sides together are worth at most this much
+# (queen 9, rook 5, bishop and knight 3; pawns and kings don't count).
+ENDGAME_MAX_PIECE_POINTS = 26
+_PIECE_POINTS = {chess.QUEEN: 9, chess.ROOK: 5, chess.BISHOP: 3, chess.KNIGHT: 3}
+
+
+def piece_points(board: chess.Board, color: chess.Color) -> int:
+    """Material of ``color``'s pieces, pawns and king not counted."""
+    return sum(
+        points * len(board.pieces(piece_type, color))
+        for piece_type, points in _PIECE_POINTS.items()
+    )
 
 
 def classify_phase(board: chess.Board, ply: int) -> str:
-    """Classify the game phase for a position."""
-    total_non_king = sum(
-        1 for sq in chess.SQUARES
-        if (p := board.piece_at(sq)) and p.piece_type != chess.KING
-    )
+    """Classify the game phase of a position.
+
+    * ``opening`` — ply <= 20 and at least 24 non-king units (pieces and
+      pawns) still on the board.
+    * ``endgame`` — the pieces of both sides together are worth at most
+      ``ENDGAME_MAX_PIECE_POINTS`` (26) points (Q 9, R 5, B/N 3), whatever
+      the number of pawns. Pawns don't decide the phase: rook + five pawns
+      against rook + five pawns is a rook endgame. 26 points is two rooks
+      and a minor piece each, or a queen and a minor piece each, so all
+      textbook endings count, and so does a lopsided position with few
+      pieces (two queens against a bare king); queen + rook against queen +
+      rook (28) is still a middlegame.
+    * ``middlegame`` — everything else.
+    """
+    total_non_king = chess.popcount(board.occupied & ~board.kings)
     if ply <= 20 and total_non_king >= 24:
         return "opening"
-    if total_non_king <= 8:
+    if piece_points(board, chess.WHITE) + piece_points(board, chess.BLACK) <= ENDGAME_MAX_PIECE_POINTS:
         return "endgame"
     return "middlegame"
 

@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import decided_sql
 from chess_review.models import EndgameReach, Game
 
 
@@ -28,6 +29,9 @@ async def get_endgame_summary(
     filters = [
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
+        # A game without a result ("unknown") was neither converted nor
+        # thrown away; keep it out of the conversion rate.
+        decided_sql(),
     ]
     if since:
         filters.append(Game.played_at >= since)

@@ -28,6 +28,7 @@ from sqlalchemy import delete, insert
 
 from chess_review.analysis.endgames import detect_won_endgame
 from chess_review.analysis.motifs import detect_motifs
+from chess_review.analysis.winning import won_run_starts
 from chess_review.engine.analysis_orchestrator import (
     classify_move,
     classify_phase,
@@ -141,12 +142,29 @@ def classify_game_moves(
         raise ValueError(f"{len(missing)} position(s) without evaluation")
 
     out = GameClassification()
-    board = chess.Board()
+    scores: list[tuple[int, int]] = []
     for move in moves:
         be = move_evals[str(move.position_before_id)]
         ae = move_evals[str(move.position_after_id)]
-        cp_before = eval_to_cp(be.get("eval_cp"), be.get("eval_mate"))  # type: ignore[arg-type]
-        cp_after = eval_to_cp(ae.get("eval_cp"), ae.get("eval_mate"))  # type: ignore[arg-type]
+        scores.append((
+            eval_to_cp(be.get("eval_cp"), be.get("eval_mate")),  # type: ignore[arg-type]
+            eval_to_cp(ae.get("eval_cp"), ae.get("eval_mate")),  # type: ignore[arg-type]
+        ))
+
+    # Won-position runs per colour (shared definition, analysis/winning.py),
+    # over the evals after each ply.
+    won_from: dict[bool, list[int | None]] = {
+        white: won_run_starts([
+            (m.ply, cp_after if white else -cp_after)
+            for m, (_, cp_after) in zip(moves, scores)
+        ])
+        for white in (True, False)
+    }
+
+    board = chess.Board()
+    for i, move in enumerate(moves):
+        be = move_evals[str(move.position_before_id)]
+        cp_before, cp_after = scores[i]
         best_uci = be.get("best_move_uci") or ""
 
         if not best_uci:
@@ -157,7 +175,15 @@ def classify_game_moves(
             cp_after_best = cp_before
 
         mover_is_white = move.ply % 2 == 1
-        classification, cp_loss = classify_move(cp_before, cp_after, cp_after_best, mover_is_white)
+        # The position before this move is the one after the previous ply.
+        won_before = (
+            i > 0
+            and moves[i - 1].ply == move.ply - 1
+            and won_from[mover_is_white][i - 1] is not None
+        )
+        classification, cp_loss = classify_move(
+            cp_before, cp_after, cp_after_best, mover_is_white, won_before=won_before,
+        )
 
         move.eval_before_cp = cp_before
         move.eval_after_cp = cp_after
@@ -196,8 +222,8 @@ def classify_game_moves(
         except Exception:
             pass
 
-    # Endgame reach: first ply where the user has a sustained >=+200cp
-    # advantage in the endgame phase. At most one per game.
+    # Endgame reach: first ply where the user holds a won position
+    # (analysis/winning.py) within the endgame phase. At most one per game.
     out.endgame_reach = detect_won_endgame(list(moves), user_color)
     return out
 

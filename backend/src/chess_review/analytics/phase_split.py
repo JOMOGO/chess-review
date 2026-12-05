@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import capped_cpl_sql
 from chess_review.models import Game, GameMove
 
 
@@ -37,10 +38,7 @@ async def get_phase_performance(
     if until is not None:
         filters.append(Game.played_at < until)
 
-    clamped_cpl = case(
-        (GameMove.cp_loss > 1000, 1000),
-        else_=GameMove.cp_loss,
-    )
+    clamped_cpl = capped_cpl_sql()
     user_cpl = case((GameMove.is_user_move.is_(True), clamped_cpl), else_=None)
     opp_cpl = case((GameMove.is_user_move.is_(False), clamped_cpl), else_=None)
 

@@ -1,0 +1,64 @@
+"""The one definition of "a won position", shared by every consumer.
+
+Used by the ``miss`` move classification (``game_classification.py``), the
+won-endgame detection (``analysis/endgames.py``) and the missed-wins
+recommendation (``analytics/recommendations.py``).
+
+A player *holds a won position* once their eval (from their own point of
+view) has been at least ``WINNING_CP`` after each of ``WON_MIN_PLIES``
+consecutive plies. With alternating moves that is two of the player's own
+moves and the opponent's two replies: the advantage survived the player's
+own play and the opponent's best attempts, twice. An advantage that exists
+for a single ply (the opponent blunders and the player doesn't take it, or
+one engine search that the next one contradicts) is not a won position.
+
+Why these numbers: +200 cp is already a large edge on Stockfish's
+normalised scale (100 cp = 50 % win chance) and was the threshold of both
+the won-endgame detection and the ``miss`` label; four plies was the
+won-endgame detection's blip filter. The missed-wins recommendation used to
+count any single ply at +300.
+
+This module only works on plain numbers so the engine layer can use it
+without import cycles.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+WINNING_CP = 200
+WON_MIN_PLIES = 4
+
+
+def won_run_starts(evals: Sequence[tuple[int, int | None]]) -> list[int | None]:
+    """For each ``(ply, user_eval)`` entry, the ply at which the player's
+    current won position began, or ``None`` if they don't hold one there.
+
+    ``evals`` are the positions *after* each ply, ordered by ply, with the
+    eval from the player's point of view. ``None`` (no eval, or a ply the
+    caller wants to exclude) and a gap in the ply numbers both break a run.
+
+    Entry ``i`` is not ``None`` when the run of consecutive plies at or above
+    ``WINNING_CP`` that ends at entry ``i`` is at least ``WON_MIN_PLIES``
+    long; the value is that run's first ply.
+    """
+    out: list[int | None] = []
+    run_start: int | None = None
+    run_len = 0
+    prev_ply: int | None = None
+    for ply, value in evals:
+        consecutive = prev_ply is not None and ply == prev_ply + 1
+        if value is not None and value >= WINNING_CP:
+            if run_start is None or not consecutive:
+                run_start, run_len = ply, 0
+            run_len += 1
+        else:
+            run_start, run_len = None, 0
+        prev_ply = ply
+        out.append(run_start if run_start is not None and run_len >= WON_MIN_PLIES else None)
+    return out
+
+
+def held_won_position(evals: Sequence[tuple[int, int | None]]) -> bool:
+    """True if the player held a won position at any point."""
+    return any(start is not None for start in won_run_starts(evals))

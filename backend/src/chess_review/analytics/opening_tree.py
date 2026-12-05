@@ -9,6 +9,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from chess_review.analytics.common import capped_cpl
 from chess_review.models import Game, GameMove
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,9 @@ class TreeNode:
     user_move_count: int = 0
     total_cp_loss: int = 0
     # Outcomes of every game that visited this node. ``score_rate`` is
-    # (wins + 0.5*draws) / visits — the chess-standard performance score.
+    # (wins + 0.5*draws) / (wins + draws + losses) — the chess-standard
+    # performance score. Games without a result ("unknown") count as a
+    # visit but not as an outcome.
     wins: int = 0
     draws: int = 0
     losses: int = 0
@@ -41,9 +44,10 @@ class TreeNode:
 
     @property
     def score_rate(self) -> float:
-        if self.visits <= 0:
+        decided = self.wins + self.draws + self.losses
+        if decided <= 0:
             return 0.0
-        return (self.wins + 0.5 * self.draws) / self.visits
+        return (self.wins + 0.5 * self.draws) / decided
 
     def to_dict(self, min_visits: int = 5) -> dict | None:
         if self.visits < min_visits and self.san != "root":
@@ -130,7 +134,7 @@ async def build_opening_tree(
                 node.losses += 1
             if move.is_user_move:
                 node.user_move_count += 1
-                node.total_cp_loss += move.cp_loss or 0
+                node.total_cp_loss += capped_cpl(move.cp_loss or 0)
             current = node
 
     # Flatten root's children as the top-level nodes

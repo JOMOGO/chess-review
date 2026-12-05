@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import capped_cpl_sql, count_decided_sql
 from chess_review.models import Game, GameMove
 
 
@@ -39,12 +40,15 @@ async def get_opening_stats(
     if until is not None:
         filters.append(Game.played_at < until)
 
+    # Games without a result ("unknown") are not part of the W/D/L split, so
+    # they don't count towards ``games`` (the rates' denominator) either.
+    decided = count_decided_sql()
     rows = (await session.execute(
         select(
             Game.eco,
             Game.opening_name,
             Game.user_color,
-            func.count().label("games"),
+            decided.label("games"),
             func.sum(case((Game.user_result == "win", 1), else_=0)).label("wins"),
             func.sum(case((Game.user_result == "draw", 1), else_=0)).label("draws"),
             func.sum(case((Game.user_result == "loss", 1), else_=0)).label("losses"),
@@ -52,33 +56,34 @@ async def get_opening_stats(
         )
         .where(and_(*filters))
         .group_by(Game.eco, Game.opening_name, Game.user_color)
-        .having(func.count() >= min_games)
-        .order_by(func.count().desc())
+        .having(decided >= max(min_games, 1))
+        .order_by(decided.desc())
     )).all()
+
+    # Average capped CPL per (eco, opening, colour) group, in one query. A
+    # separate query because joining the moves into the W/D/L aggregate
+    # would count each game once per move.
+    cpl_rows = (await session.execute(
+        select(
+            Game.eco,
+            Game.opening_name,
+            Game.user_color,
+            func.avg(capped_cpl_sql()).label("avg_cpl"),
+        )
+        .join(GameMove, GameMove.game_id == Game.id)
+        .where(and_(
+            *filters,
+            GameMove.is_user_move.is_(True),
+            GameMove.cp_loss.isnot(None),
+        ))
+        .group_by(Game.eco, Game.opening_name, Game.user_color)
+    )).all()
+    cpl_by_group = {(c.eco, c.opening_name, c.user_color): c.avg_cpl for c in cpl_rows}
 
     results = []
     for r in rows:
         n = r.games
-        cpl_filters = [
-            Game.player_id == player_id,
-            Game.opening_name == r.opening_name,
-            Game.user_color == r.user_color,
-            GameMove.is_user_move.is_(True),
-            GameMove.cp_loss.isnot(None),
-        ]
-        if since is not None:
-            cpl_filters.append(Game.played_at >= since)
-        if until is not None:
-            cpl_filters.append(Game.played_at < until)
-        clamped_cpl = case(
-            (GameMove.cp_loss > 1000, 1000),
-            else_=GameMove.cp_loss,
-        )
-        cpl_row = (await session.execute(
-            select(func.avg(clamped_cpl))
-            .join(Game, GameMove.game_id == Game.id)
-            .where(and_(*cpl_filters))
-        )).scalar()
+        cpl_row = cpl_by_group.get((r.eco, r.opening_name, r.user_color))
 
         results.append({
             "eco": r.eco,
