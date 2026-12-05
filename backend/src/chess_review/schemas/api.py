@@ -11,6 +11,21 @@ class HealthResponse(BaseModel):
     db: bool
     engine: str
     queue: bool
+    # Background startup (see startup.py): starting | migrating |
+    # downloading_engine | starting_engine | ready | error. Other API calls
+    # answer 503 until it is "ready".
+    startup: str
+    startup_error: str | None = None
+    # pending | downloading | starting | ready | error, with a readable
+    # reason when the engine is unavailable.
+    engine_state: str
+    engine_error: str | None = None
+
+
+class EngineRetryResponse(BaseModel):
+    started: bool
+    engine_state: str
+    engine_error: str | None = None
 
 
 class CreatePlayerRequest(BaseModel):

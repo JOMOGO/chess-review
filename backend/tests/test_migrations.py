@@ -11,6 +11,7 @@ from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 
 from chess_review import migrations
+from chess_review.config import settings
 from chess_review.db import Base, async_session, engine as app_engine
 from chess_review.models import (
     EndgameReach,
@@ -228,3 +229,74 @@ async def test_step2_resets_game_that_still_lacks_evals(session: AsyncSession) -
     assert "1 reset" in summary
     async with async_session() as s:
         assert (await s.get(Game, game.id)).analyzed_at is None  # type: ignore[union-attr]
+
+
+# --- step 3 --------------------------------------------------------------------
+
+# Bishop takes knight, queen takes back: two >100cp swings, three positions.
+_BISHOP_TRADE = ["d4", "Nf6", "Bg5", "e6", "Bxf6", "Qxf6"]
+# One >100cp swing at the end: two positions.
+_ONE_CAPTURE = ["Nf3", "d5", "Ne5", "f6", "Nd3", "e5", "Nc5", "Bxc5"]
+
+
+async def _drop_deep_evals(gid: uuid.UUID, plies: set[int] | None = None) -> None:
+    """Delete the deep-pass rows of a game's positions (all, or only the
+    after-positions of ``plies`` and their before-positions)."""
+    async with async_session() as s:
+        moves = (await s.execute(select(GameMove).where(GameMove.game_id == gid))).scalars().all()
+        pos_ids: set[uuid.UUID] = set()
+        for m in moves:
+            if plies is None or m.ply in plies:
+                pos_ids |= {m.position_before_id, m.position_after_id}
+        await s.execute(
+            PositionEval.__table__.delete().where(
+                PositionEval.position_id.in_(pos_ids),
+                PositionEval.depth > settings.inventory_depth,
+            )
+        )
+        await s.commit()
+
+
+async def test_step3_resets_only_games_whose_deep_pass_did_not_run(session: AsyncSession) -> None:
+    broken = await _analyze(session, RUY_EXCHANGE)     # 3 swing positions, deep rows removed
+    healthy = await _analyze(session, _BISHOP_TRADE)   # 3 swing positions, deep rows kept
+    mate = await _analyze(session, SCHOLARS_MATE)      # mated position is never searched deep
+    small = await _analyze(session, _ONE_CAPTURE)      # only 2 swing positions without deep rows
+    await _drop_deep_evals(broken)
+    await _drop_deep_evals(small)
+    healthy_before = await _snapshot(healthy)
+
+    summary = await _run_step(migrations._step3_reset_games_without_deep_pass)
+    assert summary.startswith("1 game(s)")
+
+    async with async_session() as s:
+        assert (await s.get(Game, broken)).analyzed_at is None  # type: ignore[union-attr]
+        for gid in (healthy, mate, small):
+            assert (await s.get(Game, gid)).analyzed_at is not None  # type: ignore[union-attr]
+        moves = (await s.execute(select(GameMove).where(GameMove.game_id == broken))).scalars().all()
+        assert all(m.classification is None for m in moves)
+        # The inventory evals stay as cache for the re-run.
+        n_inventory = (await s.execute(
+            select(func.count()).select_from(PositionEval)
+            .where(PositionEval.position_id.in_([m.position_after_id for m in moves]))
+        )).scalar_one()
+        assert n_inventory >= len(moves)
+    assert await _snapshot(healthy) == healthy_before
+
+
+async def test_step3_reset_game_gets_its_deep_pass_on_reanalysis(session: AsyncSession) -> None:
+    gid = await _analyze(session, RUY_EXCHANGE)
+    await _drop_deep_evals(gid)
+    await _run_step(migrations._step3_reset_games_without_deep_pass)
+
+    orch = FakeOrchestrator()
+    async with async_session() as s:
+        job = ImportJob(player_id=(await s.get(Game, gid)).player_id, status="running")  # type: ignore[union-attr]
+        s.add(job)
+        await s.commit()
+    assert await tasks._analyze_single_game(gid, job.id, None, orch, tasks._Stats(), JobState())
+    # Only the deep pass ran: every inventory eval was a cache hit.
+    assert orch.calls and all(depth == settings.deep_depth for _, depth in orch.calls)
+    # And afterwards the game is no longer a step-3 candidate.
+    summary = await _run_step(migrations._step3_reset_games_without_deep_pass)
+    assert summary.startswith("0 game(s)")

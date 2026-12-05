@@ -1,14 +1,16 @@
 """FastAPI application entry point."""
 
 import logging
+import os
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, select, text
+from sqlalchemy import text
 
 from chess_review.api.analysis import router as analysis_router
 from chess_review.api.games import router as games_router
@@ -16,19 +18,19 @@ from chess_review.api.insights import router as insights_router
 from chess_review.api.players import router as players_router
 from chess_review.config import settings
 from chess_review.db import Base, async_session, engine
-from chess_review.engine.stockfish_pool import StockfishPool, auto_hash_mb
-from chess_review.migrations import run_migrations
-from chess_review.models import Game
-from chess_review.schemas import HealthResponse
-from chess_review.taskqueue.manager import TaskManager
-from chess_review.taskqueue.tasks import (
-    create_reanalysis_job,
-    fail_interrupted_jobs,
-    reanalyze_player,
+from chess_review.engine.stockfish_pool import StockfishPool
+from chess_review.schemas import EngineRetryResponse, HealthResponse
+from chess_review.startup import (
+    PHASE_DOWNLOADING_ENGINE,
+    PHASE_ERROR,
+    PHASE_MIGRATING,
+    PHASE_READY,
+    PHASE_STARTING,
+    PHASE_STARTING_ENGINE,
+    Startup,
 )
-from chess_review.util.paths import get_static_dir
-
-from chess_review.util.paths import get_app_data_dir
+from chess_review.taskqueue.manager import TaskManager
+from chess_review.util.paths import get_app_data_dir, get_static_dir
 
 _log_file = get_app_data_dir() / "chess_review.log"
 logging.basicConfig(
@@ -47,29 +49,20 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    # Create tables
+    """Only fast work happens before ``yield``, so ``/api/health`` answers
+    right away and the window always opens. Migrations, the Stockfish
+    download and engine start run afterwards in ``Startup`` (see
+    ``startup.py``); until that is done every other ``/api/...`` request
+    gets a 503 (``require_ready`` below)."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("Database tables ensured")
-
-    # Run-once data migrations (PRAGMA user_version), before anything reads
-    # or analyzes games.
-    db_version = await run_migrations(engine)
-    logger.info("Database at migration version %d", db_version)
-
-    # Nothing runs yet, so any job still marked pending/running was cut off
-    # when the app last closed. Close those rows before recovery is planned
-    # (and before the API can report them as active).
-    n_interrupted = await fail_interrupted_jobs()
-    if n_interrupted:
-        logger.info("Marked %d interrupted import job(s) as failed", n_interrupted)
 
     # Auto-detect worker count. Leave 2 cores free for the user (browser,
     # OS, IDE) so analysis doesn't freeze the machine, then run one worker
     # per remaining core with Threads=1. That maximises parallelism on
     # multi-game imports (each game pins one engine, so more workers = more
     # games in flight). Power users can override via CHESS_REVIEW_SF_WORKERS.
-    import os
     cpu_count = os.cpu_count() or 4
     worker_count = settings.sf_workers or max(1, cpu_count - 2)
     logger.info(
@@ -77,63 +70,68 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         worker_count, cpu_count, settings.sf_threads,
     )
 
-    # Start task manager
     tm = TaskManager(max_concurrent=worker_count)
     await tm.start()
     app.state.task_manager = tm
 
-    # Ensure Stockfish binary exists (auto-download if needed)
-    from chess_review.engine.sf_download import ensure_stockfish
+    # Placeholder until startup has a working engine: never started, so
+    # ``available`` is false. Startup replaces it on app.state.sf_pool.
+    app.state.sf_pool = StockfishPool("", pool_size=worker_count)
 
-    sf_path = settings.stockfish_path  # explicit override from env
-    if not sf_path:
-        resolved = await ensure_stockfish()
-        sf_path = str(resolved) if resolved else ""
-
-    # Pick Hash size: explicit override wins, otherwise auto-size by pool + RAM.
-    hash_mb = settings.sf_hash_mb if settings.sf_hash_mb > 0 else auto_hash_mb(worker_count)
-    logger.info("Stockfish Hash: %d MB per engine (%d engines)", hash_mb, worker_count)
-
-    # Start Stockfish pool
-    sf = StockfishPool(
-        sf_path,
-        pool_size=worker_count,
-        hash_mb=hash_mb,
-    )
-    await sf.start()
-    app.state.sf_pool = sf
-
-    # Recover analysis for any games whose previous session was interrupted —
-    # app killed mid-analysis, Stockfish crashed, etc. One reanalysis task
-    # per affected player so the toast shows progress. The job row is created
-    # before the API serves requests, so the on-open import from the frontend
-    # gets this job back instead of starting a second one (see start_import);
-    # the per-player lock in tasks.py keeps them apart regardless.
-    if sf.available:
-        async with async_session() as session:
-            rows = (await session.execute(
-                select(Game.player_id, func.count(Game.id))
-                .where(Game.analyzed_at.is_(None))
-                .group_by(Game.player_id)
-            )).all()
-        for player_id, count in rows:
-            logger.info(
-                "Recovering %d unanalyzed game(s) for player %s",
-                count, player_id,
-            )
-            job_id = await create_reanalysis_job(player_id, count)
-            await tm.enqueue(reanalyze_player, str(player_id), sf_pool=sf, job_id=str(job_id))
+    startup = Startup(app.state, worker_count)
+    app.state.startup = startup
+    startup.start()
 
     yield
 
+    # Cancel startup first (it may be about to start engines), then the
+    # queue, then the engines that are actually running.
+    await startup.stop()
     await tm.stop()
-    await sf.stop()
+    await app.state.sf_pool.stop()
     await engine.dispose()
 
 
 app = FastAPI(title="Chess Review", version="0.1.0", lifespan=lifespan)
 
-# CORS for dev mode (Vite on :5173)
+# Paths that answer while startup is still running.
+_ALWAYS_OPEN = frozenset({"/api/health"})
+
+_PHASE_LABELS = {
+    PHASE_STARTING: "starting",
+    PHASE_MIGRATING: "updating the database",
+    PHASE_DOWNLOADING_ENGINE: "downloading Stockfish",
+    PHASE_STARTING_ENGINE: "starting Stockfish",
+}
+
+
+@app.middleware("http")
+async def require_ready(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Until startup is ``ready`` the database may be half-migrated and the
+    engine not set up, so every API call except the health check gets a 503
+    with a readable reason (the frontend shows a waiting screen meanwhile)."""
+    path = request.url.path
+    if path.startswith("/api/") and path not in _ALWAYS_OPEN:
+        startup: Startup | None = getattr(request.app.state, "startup", None)
+        phase = startup.state.phase if startup else PHASE_STARTING
+        if phase != PHASE_READY:
+            if phase == PHASE_ERROR and startup and startup.state.error:
+                detail = startup.state.error
+            else:
+                label = _PHASE_LABELS.get(phase, "starting")
+                detail = f"Chess Review is still starting up ({label}). Try again in a moment."
+            return JSONResponse(
+                status_code=503,
+                content={"detail": detail, "startup": phase},
+                headers={"Retry-After": "1"},
+            )
+    return await call_next(request)
+
+
+# CORS for dev mode (Vite on :5173). Added after require_ready so it wraps
+# it: the 503s get CORS headers too.
 if settings.dev_mode:
     app.add_middleware(
         CORSMiddleware,
@@ -150,7 +148,7 @@ app.include_router(insights_router, prefix="/api")
 
 
 @app.get("/api/health", response_model=HealthResponse)
-async def health() -> HealthResponse:
+async def health(request: Request) -> HealthResponse:
     # Check DB
     db_ok = False
     try:
@@ -161,15 +159,38 @@ async def health() -> HealthResponse:
         logger.exception("DB health check failed")
 
     # Check engine
-    sf: StockfishPool = app.state.sf_pool
+    sf: StockfishPool = request.app.state.sf_pool
     engine_name = sf.engine_name if sf.available else "unavailable"
 
     # Check queue
-    tm: TaskManager = app.state.task_manager
+    tm: TaskManager = request.app.state.task_manager
     queue_ok = tm._worker_task is not None and not tm._worker_task.done()
 
-    status = "ok" if (db_ok and sf.available and queue_ok) else "degraded"
-    return HealthResponse(status=status, db=db_ok, engine=engine_name, queue=queue_ok)
+    st = request.app.state.startup.state
+    ready = st.phase == PHASE_READY
+    status = "ok" if (db_ok and sf.available and queue_ok and ready) else "degraded"
+    return HealthResponse(
+        status=status, db=db_ok, engine=engine_name, queue=queue_ok,
+        startup=st.phase, startup_error=st.error,
+        engine_state=st.engine_state, engine_error=st.engine_error,
+    )
+
+
+@app.post("/api/engine/retry", response_model=EngineRetryResponse)
+async def retry_engine(request: Request) -> EngineRetryResponse:
+    """Try again to download and start Stockfish without restarting the app.
+
+    Does nothing (``started: false``) when the engine is already running or
+    an attempt is still in progress. The attempt runs in the background;
+    follow it through ``engine_state`` in ``/api/health``. On success the
+    games that still need analysis are queued.
+    """
+    startup: Startup = request.app.state.startup
+    started = startup.retry_engine()
+    st = startup.state
+    return EngineRetryResponse(
+        started=started, engine_state=st.engine_state, engine_error=st.engine_error,
+    )
 
 
 # Serve React SPA (static files)

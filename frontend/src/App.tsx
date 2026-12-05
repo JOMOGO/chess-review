@@ -14,9 +14,11 @@ import Recommendations from './pages/Recommendations'
 import TacticalPatterns from './pages/TacticalPatterns'
 import EndgameConversion from './pages/EndgameConversion'
 import ImportToast from './components/ImportToast'
-import { startImport } from './api/client'
+import StartupScreen from './components/StartupScreen'
+import { useQuery } from '@tanstack/react-query'
+import { getHealth, startImport } from './api/client'
 import { getStoredPlayer, getStoredImport, setStoredImport, isToastVisible, setToastVisible, onImportChanged } from './lib/storage'
-import { useTheme } from './lib/theme'
+import { useTheme } from './lib/useTheme'
 
 // Set once we've kicked off the on-open import for this window. Lives in
 // sessionStorage (not localStorage) so it resets every time the pywebview
@@ -39,8 +41,11 @@ let autoImportAfterJob = false
 // that keeps failing analysis can't block new games forever. A leftover
 // stored import from an earlier session must not block this either. The
 // ImportToast reacts to setStoredImport() and shows progress on its own.
-function useAutoImportOnOpen() {
+// Waits until the backend has finished starting up (`ready`): before that
+// every API call is answered with 503.
+function useAutoImportOnOpen(ready: boolean) {
   useEffect(() => {
+    if (!ready) return
     const attempt = () => {
       if (autoImportInFlight || sessionStorage.getItem(AUTO_IMPORT_FLAG)) return
       const saved = getStoredPlayer()
@@ -66,7 +71,23 @@ function useAutoImportOnOpen() {
         attempt()
       }
     })
-  }, [])
+  }, [ready])
+}
+
+// Polls /api/health quickly until the backend reports `ready`, then stops
+// (the ImportToast keeps its own slow health poll on the same query).
+function useBackendReady() {
+  const query = useQuery({
+    queryKey: ['health'],
+    queryFn: getHealth,
+    refetchInterval: (q) => (q.state.data?.startup === 'ready' ? false : 1000),
+    retry: false,
+  })
+  return {
+    ready: query.data?.startup === 'ready',
+    health: query.data,
+    unreachable: query.isError,
+  }
 }
 
 function AppRoutes() {
@@ -101,7 +122,8 @@ function AppRoutes() {
 
 function App() {
   const { theme } = useTheme()
-  useAutoImportOnOpen()
+  const { ready, health, unreachable } = useBackendReady()
+  useAutoImportOnOpen(ready)
   const bg = theme === 'dark' ? 'bg-[#1a1a2e]' : 'bg-gray-100'
   const navBg = theme === 'dark' ? 'bg-[#16162a] border-gray-700' : 'bg-white border-gray-200'
 
@@ -114,14 +136,14 @@ function App() {
         </Link>
         <div className="flex items-center gap-3">
           <PlayerNav />
-          <ToastToggle />
+          {ready && <ToastToggle />}
           <ThemeToggle />
         </div>
       </nav>
       <main className="max-w-7xl mx-auto px-4 py-6">
-        <AppRoutes />
+        {ready ? <AppRoutes /> : <StartupScreen health={health} unreachable={unreachable} />}
       </main>
-      <ImportToast />
+      {ready && <ImportToast />}
     </div>
   )
 }

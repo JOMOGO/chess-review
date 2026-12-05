@@ -1,7 +1,8 @@
 """Run-once data/schema migrations, tracked in SQLite ``PRAGMA user_version``.
 
-``run_migrations`` runs in the app lifespan right after
-``Base.metadata.create_all``. Each numbered step runs at most once, inside
+``run_migrations`` runs at startup, in the background after the lifespan's
+``Base.metadata.create_all`` (see ``startup.py``; the API answers 503 until
+it is done). Each numbered step runs at most once, inside
 its own transaction, and bumps ``user_version`` in that same transaction —
 a step that raises leaves both the data and the version untouched, and is
 retried on the next start.
@@ -23,6 +24,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, TypeVar
 
+import chess
 from sqlalchemy import bindparam, delete, exists, insert, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.orm import aliased
@@ -37,7 +39,8 @@ from chess_review.analysis.game_classification import (
     is_forced,
     missing_positions,
 )
-from chess_review.engine.analysis_orchestrator import mated_cp
+from chess_review.config import settings
+from chess_review.engine.analysis_orchestrator import eval_to_cp, mated_cp
 from chess_review.models import (
     EndgameReach,
     Game,
@@ -342,9 +345,121 @@ async def _reclassify_batch(
     return len(classified_game_ids), changed, failed
 
 
+# --- step 3 --------------------------------------------------------------------
+
+# A game is reset when at least this many positions were certainly skipped by
+# its deep pass. A broken deep pass leaves a run of them (the engine died and
+# every later position failed: 9 to 52 per game on real data); a healthy game
+# has none, or at most an odd one where Stockfish stopped short of the target
+# depth on a mate.
+_STEP3_MIN_SKIPPED = 3
+
+
+async def _step3_reset_games_without_deep_pass(conn: AsyncConnection) -> str:
+    """Reset analyzed games whose deep pass demonstrably did not run.
+
+    The analysis re-evaluates both positions of every move whose eval swings
+    by more than ``swing_threshold_cp`` at a deeper depth (the deep pass).
+    Before the fix the deep pass swallowed engine errors, and games that
+    were analyzed on fake 0.00 evals had their deep pass aimed at the wrong
+    moves; both kinds were classified anyway. Step 1 doesn't see them (every
+    position has an eval row by now), so they keep inventory-depth evals at
+    exactly the moves that matter.
+
+    A position counts as *skipped* when:
+
+    * it is part of a move that swings by more than the threshold for every
+      combination of the stored evals (depth >= ``inventory_depth``) of its
+      two positions — so the deep pass must have picked it, whichever of
+      those evals it saw at the time;
+    * it has no eval deeper than ``inventory_depth`` (any deeper row means
+      the deep pass, or a deeper source, did evaluate it); and
+    * it is not checkmate or stalemate (nothing to search there).
+
+    Games with at least ``_STEP3_MIN_SKIPPED`` such positions are reset with
+    ``_reset_games``. The recovery then re-runs them: the inventory evals
+    are cache hits and only the deep pass costs engine time.
+    """
+    game_ids = list((await conn.execute(
+        select(Game.id).where(Game.analyzed_at.isnot(None)).order_by(Game.id)
+    )).scalars().all())
+
+    flagged: list[uuid.UUID] = []
+    for batch in _chunks(game_ids, _RECLASSIFY_GAMES_PER_BATCH):
+        flagged.extend(await _games_without_deep_pass(conn, batch))
+    if flagged:
+        await _reset_games(conn, flagged)
+
+    logger.info(
+        "Migration 3: reset %d of %d analyzed game(s) whose deep pass did not run",
+        len(flagged), len(game_ids),
+    )
+    return f"{len(flagged)} game(s) reset to unanalyzed"
+
+
+async def _games_without_deep_pass(
+    conn: AsyncConnection, game_ids: Sequence[uuid.UUID],
+) -> list[uuid.UUID]:
+    pos_before = aliased(Position)
+    pos_after = aliased(Position)
+    move_rows = (await conn.execute(
+        select(
+            GameMove.game_id, GameMove.position_before_id, GameMove.position_after_id,
+            pos_before.fen_key.label("before_fen"), pos_after.fen_key.label("after_fen"),
+        )
+        .join(pos_before, pos_before.id == GameMove.position_before_id)
+        .join(pos_after, pos_after.id == GameMove.position_after_id)
+        .where(GameMove.game_id.in_(game_ids))
+    )).all()
+
+    position_ids = sorted(
+        {r.position_before_id for r in move_rows} | {r.position_after_id for r in move_rows}
+    )
+    scores: dict[uuid.UUID, list[int]] = {}
+    deeper: set[uuid.UUID] = set()
+    for chunk in _chunks(position_ids):
+        eval_rows = (await conn.execute(
+            select(
+                PositionEval.position_id, PositionEval.depth,
+                PositionEval.eval_cp, PositionEval.eval_mate,
+            ).where(
+                PositionEval.position_id.in_(chunk),
+                PositionEval.depth >= settings.inventory_depth,
+                or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
+            )
+        )).all()
+        for e in eval_rows:
+            scores.setdefault(e.position_id, []).append(eval_to_cp(e.eval_cp, e.eval_mate))
+            if e.depth > settings.inventory_depth:
+                deeper.add(e.position_id)
+
+    terminal: dict[str, bool] = {}
+
+    def is_terminal(fen: str) -> bool:
+        if fen not in terminal:
+            terminal[fen] = not any(chess.Board(fen + " 0 1").legal_moves)
+        return terminal[fen]
+
+    skipped: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for r in move_rows:
+        before = scores.get(r.position_before_id)
+        after = scores.get(r.position_after_id)
+        if not before or not after:
+            continue
+        smallest_swing = min(abs(b - a) for b in before for a in after)
+        if smallest_swing <= settings.swing_threshold_cp:
+            continue
+        for pid, fen in ((r.position_before_id, r.before_fen), (r.position_after_id, r.after_fen)):
+            if pid not in deeper and not is_terminal(fen):
+                skipped.setdefault(r.game_id, set()).add(pid)
+
+    return sorted(gid for gid, pids in skipped.items() if len(pids) >= _STEP3_MIN_SKIPPED)
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
+    (3, "reset-games-without-deep-pass", _step3_reset_games_without_deep_pass),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

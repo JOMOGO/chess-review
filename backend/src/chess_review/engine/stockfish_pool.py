@@ -93,16 +93,23 @@ class StockfishPool:
         return "not started"
 
     async def start(self) -> None:
-        if not Path(self._path).exists():
-            logger.warning("Stockfish binary not found at %s", self._path)
+        # ``Path("")`` is the current directory, so check for a file.
+        if not self._path or not Path(self._path).is_file():
+            logger.warning("Stockfish binary not found at %r", self._path)
             return
 
-        for i in range(self._pool_size):
-            engine = await self._spawn_one()
-            if engine is not None:
-                self._engines.append(engine)
-                await self._available.put(engine)
-                logger.info("Started Stockfish instance %d/%d", i + 1, self._pool_size)
+        try:
+            for i in range(self._pool_size):
+                engine = await self._spawn_one()
+                if engine is not None:
+                    self._engines.append(engine)
+                    await self._available.put(engine)
+                    logger.info("Started Stockfish instance %d/%d", i + 1, self._pool_size)
+        except BaseException:
+            # Cancelled (app closing) or failed half-way: don't leave the
+            # engines that did start running without an owner.
+            await self.stop()
+            raise
 
         self._started = True
         if self._engines:
@@ -116,7 +123,7 @@ class StockfishPool:
         failure so the caller can leave that slot empty.
         """
         try:
-            _, engine = await chess.engine.popen_uci(self._path, **_POPEN_FLAGS)
+            transport, engine = await chess.engine.popen_uci(self._path, **_POPEN_FLAGS)
             uci_options: dict[str, object] = {
                 "Threads": settings.sf_threads,
                 "Hash": self._hash_mb,
@@ -124,7 +131,11 @@ class StockfishPool:
             if settings.syzygy_path and Path(settings.syzygy_path).is_dir():
                 uci_options["SyzygyPath"] = settings.syzygy_path
                 uci_options["SyzygyProbeLimit"] = 7
-            await engine.configure(uci_options)
+            try:
+                await engine.configure(uci_options)
+            except BaseException:
+                transport.close()  # ends the process; it isn't in the pool yet
+                raise
             return engine
         except Exception:
             logger.exception("Failed to spawn Stockfish")

@@ -1,8 +1,8 @@
 import { useEffect, useState, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { getImportStatus, getHealth, startImport } from '../api/client'
+import { getImportStatus, getHealth, retryEngine, startImport } from '../api/client'
 import type { ImportStatus } from '../api/client'
-import { getStoredImport, setStoredImport, onImportChanged, isToastVisible, setToastVisible } from '../lib/storage'
+import { getStoredImport, getStoredPlayer, setStoredImport, onImportChanged, isToastVisible, setToastVisible } from '../lib/storage'
 import type { StoredImport } from '../lib/storage'
 
 // A job that reached done/failed. Kept in component state so the result
@@ -67,24 +67,61 @@ export default function ImportToast() {
     },
   })
 
+  // The one ongoing health poll of the app: every 10 s, every second while
+  // an engine retry is downloading/starting Stockfish.
   const healthQuery = useQuery({
     queryKey: ['health'],
     queryFn: getHealth,
-    refetchInterval: 10000,
+    refetchInterval: (q) => {
+      const e = q.state.data?.engine_state
+      return e === 'downloading' || e === 'starting' ? 1000 : 10000
+    },
   })
+  const [engineRetryError, setEngineRetryError] = useState<string | null>(null)
+  const engineRetried = useRef(false)
+  const retryEngineNow = () => {
+    setEngineRetryError(null)
+    engineRetried.current = true
+    retryEngine()
+      .then(() => queryClient.invalidateQueries({ queryKey: ['health'] }))
+      .catch((e: unknown) => setEngineRetryError(e instanceof Error ? e.message : 'Could not retry'))
+  }
 
   const status = query.data
   const health = healthQuery.data
+
+  // Once a retry got the engine running, the backend queues analysis of the
+  // games that were waiting for it. Show that job like any other.
+  const engineState = health?.engine_state
+  useEffect(() => {
+    if (!engineRetried.current || engineState !== 'ready') return
+    engineRetried.current = false
+    const saved = getStoredPlayer()
+    if (!saved || getStoredImport()) return
+    getImportStatus(saved.id)
+      .then((s) => {
+        if (s && (s.status === 'pending' || s.status === 'running') && !getStoredImport()) {
+          setStoredImport({ playerId: saved.id, jobId: s.id })
+        }
+      })
+      .catch(() => { /* the next import shows it anyway */ })
+  }, [engineState])
 
   const isDone = status?.status === 'done'
   const isFailed = status?.status === 'failed'
   const isActive = stored && status && !isDone && !isFailed
 
+  const storedPlayerId = stored?.playerId
+  const storedJobId = stored?.jobId
+  const hasStatus = !!status
+  const importedGames = status?.imported_games
+  const analyzedPositions = status?.analyzed_positions
+
   useEffect(() => {
-    if (!stored || !status) return
-    queryClient.invalidateQueries({ queryKey: ['player', stored.playerId] })
-    queryClient.invalidateQueries({ queryKey: ['games', stored.playerId] })
-  }, [status?.imported_games, status?.analyzed_positions, stored?.playerId, queryClient])
+    if (!storedPlayerId || !hasStatus) return
+    queryClient.invalidateQueries({ queryKey: ['player', storedPlayerId] })
+    queryClient.invalidateQueries({ queryKey: ['games', storedPlayerId] })
+  }, [importedGames, analyzedPositions, storedPlayerId, hasStatus, queryClient])
 
   // A clean "done" disappears by itself; failures and warnings stay until
   // dismissed.
@@ -113,23 +150,23 @@ export default function ImportToast() {
   // before the import was kicked off.
   const [speed, setSpeed] = useState(0)
   useEffect(() => {
-    if (!status || !status.analyzed_positions) return
+    if (!analyzedPositions) return
     const now = Date.now()
-    const jobId = stored?.jobId ?? null
+    const jobId = storedJobId ?? null
     if (trackedJobId.current !== jobId) {
       trackedJobId.current = jobId
       prevTime.current = now
-      prevPositions.current = status.analyzed_positions
+      prevPositions.current = analyzedPositions
       return
     }
     const dt = (now - prevTime.current) / 1000
-    const dp = status.analyzed_positions - prevPositions.current
+    const dp = analyzedPositions - prevPositions.current
     if (dt > 0 && dp > 0) {
       setSpeed(Math.round(dp / dt * 10) / 10)
     }
-    prevPositions.current = status.analyzed_positions
+    prevPositions.current = analyzedPositions
     prevTime.current = now
-  }, [status?.analyzed_positions, stored?.jobId])
+  }, [analyzedPositions, storedJobId])
 
   const importing = status && status.total_games > 0 && status.imported_games < status.total_games
   const analyzing = status && status.analyzed_positions > 0 || (status && status.analyzed_games > 0)
@@ -158,6 +195,14 @@ export default function ImportToast() {
     : ''
 
   const engineOk = health?.engine && health.engine !== 'unavailable'
+  const engineBusy = health?.engine_state === 'downloading' || health?.engine_state === 'starting'
+  const engineLabel = engineOk
+    ? health!.engine
+    : health?.engine_state === 'downloading'
+      ? 'Downloading Stockfish…'
+      : health?.engine_state === 'starting'
+        ? 'Starting Stockfish…'
+        : 'Engine unavailable'
 
   // Nothing to show
   if (!stored && !finished && engineOk) return null
@@ -173,10 +218,9 @@ export default function ImportToast() {
       {/* Engine status */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2 text-xs">
-          <span className={`w-2 h-2 rounded-full ${engineOk ? 'bg-green-500' : 'bg-red-500'}`} />
-          <span className="text-gray-400">
-            {engineOk ? health!.engine : 'Engine unavailable'}
-          </span>
+          <span className={`w-2 h-2 rounded-full ${
+            engineOk ? 'bg-green-500' : engineBusy ? 'bg-amber-400 animate-pulse' : 'bg-red-500'}`} />
+          <span className="text-gray-400">{engineLabel}</span>
         </div>
         {stored && (
           <button onClick={() => setToastVisible(false)}
@@ -187,6 +231,24 @@ export default function ImportToast() {
             className="text-gray-500 hover:text-white text-xs" title="Dismiss">✕</button>
         )}
       </div>
+
+      {/* Engine missing: why, and a way to try again without restarting */}
+      {health && !engineOk && !engineBusy && (
+        <div>
+          <p className="text-red-400 text-xs">
+            {health.engine_error || 'The Stockfish engine is not running.'}
+          </p>
+          <p className="text-gray-500 text-[11px] mt-0.5">
+            Games can still be imported; they are analyzed once the engine works.
+          </p>
+          <button onClick={retryEngineNow}
+            className="mt-1.5 px-2 py-1 border border-gray-600 rounded text-xs text-gray-300
+                       hover:border-indigo-500 hover:text-white transition-colors">
+            ↻ Try again
+          </button>
+          {engineRetryError && <p className="text-red-400/70 text-[10px] mt-1">{engineRetryError}</p>}
+        </div>
+      )}
 
       {/* Pending */}
       {stored && !status && (

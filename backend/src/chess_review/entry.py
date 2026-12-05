@@ -1,5 +1,7 @@
 """Application entry point. Launches native window with embedded backend."""
 
+import html
+import logging
 import os
 import socket
 import threading
@@ -8,12 +10,11 @@ import time
 import httpx
 import uvicorn
 
-from chess_review.main import app  # direct import — works in frozen exe
 from chess_review.util.paths import get_app_data_dir
 
-import logging
-
 logger = logging.getLogger(__name__)
+
+_LOG_FILE = get_app_data_dir() / "chess_review.log"
 
 
 def _pin_webview2_user_data_dir() -> None:
@@ -60,11 +61,17 @@ def _find_free_port() -> int:
         pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        return int(s.getsockname()[1])
 
 
-def _wait_for_server(url: str, timeout: float = 30.0) -> bool:
-    """Poll the health endpoint until the server is up."""
+def _wait_for_server(url: str, thread: threading.Thread, timeout: float = 30.0) -> bool:
+    """Poll the health endpoint until the server is up.
+
+    The API answers as soon as the tables exist (migrations, the Stockfish
+    download etc. run afterwards and the page shows their progress), so
+    this normally takes a second or two. Gives up early when the server
+    thread has died (port taken, lifespan failed).
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -73,11 +80,62 @@ def _wait_for_server(url: str, timeout: float = 30.0) -> bool:
                 return True
         except Exception:
             pass
+        if not thread.is_alive():
+            return False
         time.sleep(0.3)
     return False
 
 
+def _error_page(message: str) -> str:
+    """A small self-contained page for when the app can't start."""
+    return f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Chess Review</title>
+<style>
+  body {{ background:#1a1a2e; color:#e5e7eb; font-family:system-ui,sans-serif;
+         display:flex; align-items:center; justify-content:center; height:100vh; margin:0; }}
+  .card {{ background:#16162a; border:1px solid #374151; border-radius:8px;
+          padding:24px 28px; max-width:560px; }}
+  h1 {{ font-size:18px; margin:0 0 8px; color:#f87171; }}
+  p {{ font-size:14px; line-height:1.5; color:#9ca3af; margin:8px 0; }}
+  code {{ background:#0f0f1f; padding:2px 6px; border-radius:4px; color:#e5e7eb;
+          word-break:break-all; user-select:all; }}
+</style></head>
+<body><div class="card">
+  <h1>Chess Review could not start</h1>
+  <p>{html.escape(message)}</p>
+  <p>Details are in the log file:<br><code>{html.escape(str(_LOG_FILE))}</code></p>
+  <p>Close this window and start Chess Review again. If it keeps happening,
+     the log file shows what went wrong.</p>
+</div></body></html>"""
+
+
+def _show_error_window(message: str) -> None:
+    webview.create_window(
+        "Chess Review", html=_error_page(message), width=720, height=420,
+    )
+    webview.start(private_mode=False)
+
+
+def _ensure_file_logging() -> None:
+    """Log to the app's log file even when ``chess_review.main`` (which
+    normally configures logging) failed to import."""
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            handlers=[logging.FileHandler(str(_LOG_FILE), encoding="utf-8")],
+        )
+
+
 def main() -> None:
+    try:
+        from chess_review.main import app  # direct import — works in frozen exe
+    except Exception:
+        _ensure_file_logging()
+        logger.exception("Could not load the application")
+        _show_error_window("The application could not be loaded.")
+        return
+
     port = _find_free_port()
     url = f"http://127.0.0.1:{port}"
 
@@ -89,18 +147,34 @@ def main() -> None:
             log_level="info",
         )
     )
+    # uvicorn logs its own errors (port in use, lifespan failure) to stderr
+    # only, which the windowed .exe doesn't have; send them to the log file.
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.FileHandler):
+            logging.getLogger("uvicorn.error").addHandler(handler)
 
     # Run uvicorn in a background thread
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
 
-    # Wait for server to be fully ready (DB, Stockfish pool, etc.)
-    if not _wait_for_server(url):
-        logger.error("Server failed to start within 30 seconds")
+    if not _wait_for_server(url, thread):
+        if thread.is_alive():
+            logger.error("Server did not answer on %s within 30 seconds", url)
+            message = f"The built-in server did not respond (port {port})."
+        else:
+            logger.error("Server stopped during startup (port %d)", port)
+            message = (
+                f"The built-in server stopped while starting (port {port}). "
+                "Another program may be using the port, or the database could "
+                "not be opened."
+            )
+        server.should_exit = True
+        _show_error_window(message)
+        thread.join(timeout=5)
         return
 
     # Open native window
-    window = webview.create_window(
+    webview.create_window(
         "Chess Review",
         url,
         width=1280,

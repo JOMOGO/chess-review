@@ -158,12 +158,11 @@ export default function OpeningStats({ playerId, range }: { playerId: string; ra
     return m
   }, [trendQuery.data])
 
-  const data = query.data ?? []
   const sorted = useMemo(
-    () => [...data]
+    () => [...(query.data ?? [])]
       .filter((o) => o.opening_name && o.opening_name.toLowerCase() !== 'undefined')
       .sort((a, b) => b.games - a.games),
-    [data],
+    [query.data],
   )
 
   const groups = useMemo(() => {

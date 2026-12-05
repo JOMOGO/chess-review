@@ -1,5 +1,6 @@
 from chess_review.schemas.api import (
     CreatePlayerRequest,
+    EngineRetryResponse,
     GameDetail,
     GameListItem,
     GameMoveOut,
@@ -13,6 +14,7 @@ from chess_review.schemas.api import (
 
 __all__ = [
     "CreatePlayerRequest",
+    "EngineRetryResponse",
     "GameDetail",
     "GameListItem",
     "GameMoveOut",

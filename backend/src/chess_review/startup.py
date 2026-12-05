@@ -1,0 +1,275 @@
+"""Slow startup work, run in the background after the API is already up.
+
+The lifespan in ``main.py`` only creates the tables and starts the task
+manager, so ``/api/health`` answers within a second and the window always
+opens. Everything that can take long or fail runs here, in order:
+
+1. data migrations (``migrations.py``) — in a separate thread with its own
+   event loop and DB engine, so CPU-heavy steps never stall the API;
+2. closing import jobs left over from the previous session;
+3. making sure a Stockfish binary exists (download on first run);
+4. starting the Stockfish pool and planning recovery jobs for games that
+   still need analysis.
+
+``StartupState`` tracks where this is; ``/api/health`` reports it and the
+``require_ready`` middleware in ``main.py`` answers every other ``/api/...``
+request with 503 until ``phase`` is ``ready``. A missing engine does not
+stop the app from becoming ready: the data is still readable, the engine
+error is reported separately and ``retry_engine`` tries again without a
+restart.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import event, func, select
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from chess_review.config import settings
+from chess_review.db import _set_sqlite_pragma, async_session
+from chess_review.engine import sf_download
+from chess_review.engine.stockfish_pool import StockfishPool, auto_hash_mb
+from chess_review.migrations import run_migrations
+from chess_review.models import Game, ImportJob
+from chess_review.taskqueue.manager import TaskManager
+from chess_review.taskqueue.tasks import (
+    ACTIVE_JOB_STATUSES,
+    create_reanalysis_job,
+    fail_interrupted_jobs,
+    reanalyze_player,
+)
+from chess_review.util.threads import run_in_daemon_thread
+
+logger = logging.getLogger(__name__)
+
+# Startup phases, in order. ``error`` is final: the database could not be
+# prepared, so the app stays blocked until it is restarted.
+PHASE_STARTING = "starting"
+PHASE_MIGRATING = "migrating"
+PHASE_DOWNLOADING_ENGINE = "downloading_engine"
+PHASE_STARTING_ENGINE = "starting_engine"
+PHASE_READY = "ready"
+PHASE_ERROR = "error"
+
+# Engine states. Independent of the phase once the app is ready, because a
+# retry can run (and fail) later.
+ENGINE_PENDING = "pending"
+ENGINE_DOWNLOADING = "downloading"
+ENGINE_STARTING = "starting"
+ENGINE_READY = "ready"
+ENGINE_ERROR = "error"
+
+LOG_HINT = "Details are in chess_review.log in %LOCALAPPDATA%\\ChessReview."
+
+
+@dataclass
+class StartupState:
+    phase: str = PHASE_STARTING
+    error: str | None = None
+    engine_state: str = ENGINE_PENDING
+    engine_error: str | None = None
+
+
+def _migrate_blocking() -> int:
+    """Run the migrations on a private engine in this (worker) thread."""
+
+    async def _run() -> int:
+        eng = create_async_engine(
+            settings.get_database_url(), connect_args={"check_same_thread": False},
+        )
+        event.listen(eng.sync_engine, "connect", _set_sqlite_pragma)
+        try:
+            return await run_migrations(eng)
+        finally:
+            await eng.dispose()
+
+    return asyncio.run(_run())
+
+
+async def migrate_database() -> int:
+    """Apply pending migrations without blocking the API's event loop: the
+    steps re-classify games in Python, which takes seconds per thousand
+    games, so they run in their own thread with their own event loop and
+    DB engine (SQLite is in WAL mode; nothing else writes meanwhile, since
+    the API answers 503 until startup is done)."""
+    return await run_in_daemon_thread(_migrate_blocking, "db-migrations")
+
+
+async def schedule_recovery(tm: TaskManager, pool: object) -> int:
+    """Plan one reanalysis job per player with unanalyzed games — app killed
+    mid-analysis, Stockfish crashed, engine missing earlier, etc. — so the
+    toast shows progress. Players that already have an active job are left
+    alone (one job per player; the next import picks their games up).
+    Returns the number of jobs planned."""
+    async with async_session() as session:
+        rows = (await session.execute(
+            select(Game.player_id, func.count(Game.id))
+            .where(Game.analyzed_at.is_(None))
+            .group_by(Game.player_id)
+        )).all()
+        busy = set((await session.execute(
+            select(ImportJob.player_id).where(ImportJob.status.in_(ACTIVE_JOB_STATUSES))
+        )).scalars().all())
+    planned = 0
+    for player_id, count in rows:
+        if player_id in busy:
+            continue
+        logger.info("Recovering %d unanalyzed game(s) for player %s", count, player_id)
+        job_id = await create_reanalysis_job(player_id, count)
+        await tm.enqueue(reanalyze_player, str(player_id), sf_pool=pool, job_id=str(job_id))
+        planned += 1
+    return planned
+
+
+class Startup:
+    """Owns the background startup task, the engine (re)start and their
+    state. One instance per app run, on ``app.state.startup``."""
+
+    def __init__(self, app_state: Any, worker_count: int) -> None:
+        self._app_state = app_state
+        self._worker_count = worker_count
+        self.state = StartupState()
+        self._task: asyncio.Task[None] | None = None
+        self._engine_task: asyncio.Task[None] | None = None
+
+    # --- lifecycle -------------------------------------------------------------
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._run(), name="startup")
+
+    async def stop(self) -> None:
+        """Cancel whatever is still running (app closing)."""
+        for task in (self._task, self._engine_task):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (self._task, self._engine_task):
+            if task is not None:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("Startup task failed during shutdown")
+
+    async def wait(self) -> None:
+        """Wait for the startup task and any engine retry to end."""
+        for task in (self._task, self._engine_task):
+            if task is not None:
+                await task
+
+    async def _run(self) -> None:
+        try:
+            self.state.phase = PHASE_MIGRATING
+            version = await migrate_database()
+            logger.info("Database at migration version %d", version)
+            # Nothing runs yet (every other API call gets 503), so any job
+            # still marked pending/running was cut off when the app last
+            # closed. Close those rows before recovery is planned.
+            n_interrupted = await fail_interrupted_jobs()
+            if n_interrupted:
+                logger.info("Marked %d interrupted import job(s) as failed", n_interrupted)
+        except Exception as e:
+            logger.exception("Startup failed while preparing the database")
+            self.state.error = f"The database could not be updated: {e}. {LOG_HINT}"
+            self.state.phase = PHASE_ERROR
+            return
+
+        await self._setup_engine(initial=True)
+        self.state.phase = PHASE_READY
+        logger.info("Startup complete")
+
+    # --- engine ----------------------------------------------------------------
+
+    def retry_engine(self) -> bool:
+        """Start another attempt to download/start Stockfish in the
+        background. Returns ``False`` (and does nothing) when the app isn't
+        ready yet, the engine is already running, or an attempt is still in
+        progress."""
+        if self.state.phase != PHASE_READY:
+            return False
+        if getattr(self._app_state.sf_pool, "available", False):
+            return False
+        if self._engine_task is not None and not self._engine_task.done():
+            return False
+        # No await between the checks and creating the task: atomic on the loop.
+        self.state.engine_state = ENGINE_STARTING
+        self.state.engine_error = None
+        self._engine_task = asyncio.create_task(
+            self._setup_engine(initial=False), name="engine-retry",
+        )
+        return True
+
+    async def _setup_engine(self, *, initial: bool) -> None:
+        """Get a binary, start a pool, put it on ``app.state.sf_pool`` and
+        plan recovery. Failures end in ``engine_state = error`` with a
+        readable ``engine_error``; they never raise."""
+        st = self.state
+
+        def downloading() -> None:  # called from the download thread
+            st.engine_state = ENGINE_DOWNLOADING
+            if initial:
+                st.phase = PHASE_DOWNLOADING_ENGINE
+
+        st.engine_state = ENGINE_STARTING
+        st.engine_error = None
+        if initial:
+            st.phase = PHASE_STARTING_ENGINE
+        try:
+            sf_path = settings.stockfish_path  # explicit override from env
+            if not sf_path:
+                sf_path = str(await sf_download.ensure_stockfish(on_download=downloading))
+            elif not Path(sf_path).is_file():
+                raise sf_download.StockfishDownloadError(
+                    f"No Stockfish program found at {sf_path} (CHESS_REVIEW_STOCKFISH_PATH)."
+                )
+
+            st.engine_state = ENGINE_STARTING
+            if initial:
+                st.phase = PHASE_STARTING_ENGINE
+            hash_mb = (
+                settings.sf_hash_mb if settings.sf_hash_mb > 0
+                else auto_hash_mb(self._worker_count)
+            )
+            logger.info(
+                "Stockfish Hash: %d MB per engine (%d engines)", hash_mb, self._worker_count,
+            )
+            pool = StockfishPool(sf_path, pool_size=self._worker_count, hash_mb=hash_mb)
+            await pool.start()
+            if not pool.available:
+                await pool.stop()
+                raise sf_download.StockfishDownloadError(
+                    f"Stockfish was found but could not be started. {LOG_HINT}"
+                )
+
+            # New jobs read app.state.sf_pool, so from here on they get the
+            # working pool. The old one was never started (no engine), so
+            # no job holds one of its engines.
+            old = self._app_state.sf_pool
+            self._app_state.sf_pool = pool
+            await old.stop()
+        except sf_download.StockfishDownloadError as e:
+            st.engine_state = ENGINE_ERROR
+            st.engine_error = str(e)
+            logger.error("Stockfish unavailable: %s", e)
+            return
+        except Exception as e:
+            logger.exception("Stockfish setup failed")
+            st.engine_state = ENGINE_ERROR
+            st.engine_error = f"Stockfish could not be set up: {e}. {LOG_HINT}"
+            return
+
+        # Plan recovery before reporting the engine as ready, so a client that
+        # reacts to "ready" (the toast after a retry) finds the job.
+        try:
+            n = await schedule_recovery(self._app_state.task_manager, self._app_state.sf_pool)
+            if n:
+                logger.info("Planned %d recovery job(s)", n)
+        except Exception:
+            logger.exception("Could not plan recovery jobs")
+        st.engine_state = ENGINE_READY
+        st.engine_error = None

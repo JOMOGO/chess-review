@@ -175,6 +175,12 @@ export function getHealth() {
   return request<HealthStatus>('/health');
 }
 
+// Try again to download/start Stockfish. Runs in the background; follow
+// `engine_state` in the health status.
+export function retryEngine() {
+  return request<EngineRetryResult>('/engine/retry', { method: 'POST' });
+}
+
 // Types
 export interface Player {
   id: string;
@@ -365,11 +371,33 @@ export interface RatingBucket {
   avg_cpl: number;
 }
 
+// Background startup (migrations, Stockfish download/start). Every other
+// API call answers 503 until `startup` is 'ready'.
+export type StartupPhase =
+  | 'starting'
+  | 'migrating'
+  | 'downloading_engine'
+  | 'starting_engine'
+  | 'ready'
+  | 'error';
+
+export type EngineState = 'pending' | 'downloading' | 'starting' | 'ready' | 'error';
+
 export interface HealthStatus {
   status: string;
   db: boolean;
   engine: string;
   queue: boolean;
+  startup: StartupPhase;
+  startup_error: string | null;
+  engine_state: EngineState;
+  engine_error: string | null;
+}
+
+export interface EngineRetryResult {
+  started: boolean;
+  engine_state: EngineState;
+  engine_error: string | null;
 }
 
 export interface RecommendationAction {
