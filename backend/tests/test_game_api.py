@@ -235,3 +235,39 @@ def test_line_san_stops_at_garbage() -> None:
     assert games_api._line_san(start, "e2e4 zz e7e5") == ["e4"]
     assert games_api._line_san(start, "") == []
     assert games_api._line_san("not a fen", "e2e4") == []
+
+
+async def test_castling_stored_as_king_takes_rook_is_served_in_standard_uci(
+    session: AsyncSession, http: httpx.AsyncClient,
+) -> None:
+    """The Lichess cloud stores castling as king-takes-rook ("e1h1"); the
+    review gets the standard "e1g1" for its arrow, and the line goes on
+    through the castling move."""
+    player = await make_player(session)
+    game = await make_game(session, player, ITALIAN + ["O-O"])
+    await session.commit()
+    castle = (await session.execute(
+        select(GameMove).where(GameMove.game_id == game.id, GameMove.ply == 7)
+    )).scalar_one()
+    session.add(PositionEval(
+        position_id=castle.position_before_id, engine="lichess-cloud", depth=30, eval_cp=20,
+        eval_mate=None, best_move_uci="e1h1", pv="e1h1 g8f6 d2d3 e8h8", nodes=1,
+        computed_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    ))
+    await session.commit()
+    moves = (await http.get(f"/api/games/{game.id}")).json()["moves"]
+    assert moves[6]["uci"] == moves[6]["best_move_uci"] == "e1g1"
+    assert moves[6]["best_line_san"] == ["O-O", "Nf6", "d3", "O-O"]
+
+
+def test_standard_uci_and_line_take_both_castling_notations() -> None:
+    board = chess.Board()
+    for san in ITALIAN:
+        board.push_san(san)
+    key = fen_key(board)
+    assert games_api._standard_uci(key, "e1h1") == games_api._standard_uci(key, "e1g1") == "e1g1"
+    assert games_api._line_san(key, "e1h1 g8f6") == games_api._line_san(key, "e1g1 g8f6") == ["O-O", "Nf6"]
+    # Not legal there, or no position: returned unchanged.
+    assert games_api._standard_uci(key, "e1e8") == "e1e8"
+    assert games_api._standard_uci(None, "e1h1") == "e1h1"
+    assert games_api._line_san(key, "0000 e1g1") == []

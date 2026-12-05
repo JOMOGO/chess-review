@@ -1,14 +1,15 @@
-import { useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
 import type { PieceDropHandlerArgs, SquareHandlerArgs } from 'react-chessboard'
 import { Chess } from 'chess.js'
 import type { Move, Square } from 'chess.js'
 import {
-  checkPracticeMove, getPractice, getPracticeProgress, recordPracticeAttempt,
-  type PracticeAttemptInput, type PracticeCheck, type PracticeItem, type PracticeQueue,
-  type PracticeTally,
+  checkPracticeMove, getPractice, getPracticeDaily, getPracticeProgress, recordPracticeAttempt,
+  recordPracticeDailyOutcome, startPracticeDaily,
+  type PracticeAttemptInput, type PracticeCheck, type PracticeDaily, type PracticeDailyItem,
+  type PracticeDailyOutcome, type PracticeItem, type PracticeQueue, type PracticeTally,
 } from '../api/client'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
@@ -18,20 +19,26 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import ClassificationBadge from '../components/ClassificationBadge'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
-import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
+import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLinks'
 import { MOTIFS, isMotif, motifLabel } from '../lib/motifs'
-import { motifColor, tint } from '../lib/palette'
-import { formatDate, formatUserEval } from '../lib/format'
+import { boardColor, motifColor, tint } from '../lib/palette'
+import { formatDate, formatDueIn, formatUserEval, streakText } from '../lib/format'
 
 // Practice: your own errors as puzzles. The rules (which positions, the
 // repetition schedule, when a move counts as right) are in the backend's
-// analytics/practice.py.
+// analytics/practice.py; Today's 10 (the fixed daily set and the streak) in
+// analytics/practice_daily.py.
 //
-// Structure: Practice (URL filters, the queue and progress queries) ->
-// PracticeSession (one fetched batch, walked through with an index; keyed on
-// the filters and a batch counter, so a background refetch of the queue
-// never swaps the puzzle you are solving) -> Puzzle (one position; keyed on
-// game and ply, so its state starts fresh for every position).
+// Two modes, in the URL (?mode=today|free; without it Today's 10, or free
+// practice when a filter is given, as "Practice these" links do):
+// - Today's 10: DailyPractice (the day's set from the backend) ->
+//   DailySession (walks through it, then a summary) -> Puzzle.
+// - Free practice: Practice (URL filters, the queue and progress queries) ->
+//   PracticeSession (one fetched batch, walked through with an index; keyed
+//   on the filters and a batch counter, so a background refetch of the queue
+//   never swaps the puzzle you are solving) -> Puzzle.
+// Puzzle is one position; keyed on the position, so its state starts fresh
+// for every one.
 
 const PHASES = ['opening', 'middlegame', 'endgame'] as const
 type Phase = (typeof PHASES)[number]
@@ -41,16 +48,19 @@ const PHASE_LABEL: Record<string, string> = {
   endgame: 'Endgame',
 }
 
+type Mode = 'today' | 'free'
+
 const BATCH_SIZE = 10
 
-// The best move's arrow (hex: it ends up in an SVG attribute; same green as
-// the game review's first engine arrow).
-const BEST_ARROW_COLOR = '#22c55e'
 // Board tints, as in the game review.
 const LAST_MOVE_TINT = 'rgba(234, 179, 8, 0.22)'
 const SELECTED_TINT = 'rgba(129, 140, 248, 0.45)'
 const TARGET_RING = 'inset 0 0 0 4px rgba(129, 140, 248, 0.55)'
 const TARGET_DOT = 'radial-gradient(circle, rgba(129,140,248,0.55) 20%, transparent 22%)'
+// Your own answer, and the move played in the game when it has the same
+// squares as the best move (so it can't be a second arrow).
+const ANSWER_RING = 'inset 0 0 0 4px var(--board-answer-ring)'
+const PLAYED_RING = 'inset 0 0 0 4px var(--board-arrow-played)'
 
 // cp_loss at or beyond this is a mate or tablebase score, not pawns.
 const MATE_SCALE_CP = 5000
@@ -59,7 +69,7 @@ const FOCUS =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]'
 const BUTTON = `px-3 py-1.5 rounded border text-sm transition-colors hover:border-indigo-500 disabled:opacity-50 disabled:hover:border-[var(--border)] ${FOCUS}`
 const BUTTON_STYLE = { borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }
-const PRIMARY = `px-4 py-1.5 rounded text-sm font-semibold transition-opacity hover:opacity-90 ${FOCUS}`
+const PRIMARY = `px-4 py-1.5 rounded text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-50 ${FOCUS}`
 const PRIMARY_STYLE = { background: 'var(--accent-bg)', color: 'var(--on-accent)' }
 const CARD_STYLE = { background: 'var(--bg-card)', borderColor: 'var(--border)' }
 
@@ -83,39 +93,38 @@ function linePrefix(ply: number, index: number): string {
   return index === 0 ? `${num}...` : ''
 }
 
-/** When the next position comes up: "in 8 minutes (5 Dec 2026, 14:32)".
- * `now` is when the queue was fetched (the counts are from then too). */
-function dueText(iso: string, now: number): string {
-  const due = new Date(iso)
-  const minutes = Math.round((due.getTime() - now) / 60_000)
-  const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
-  let rel: string
-  if (minutes < 1) rel = 'any moment now'
-  else if (minutes < 60) rel = rtf.format(minutes, 'minute')
-  else if (minutes < 48 * 60) rel = rtf.format(Math.round(minutes / 60), 'hour')
-  else rel = rtf.format(Math.round(minutes / 1440), 'day')
-  const abs = due.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
-  return `${rel} (${abs})`
-}
-
 /** A move on the board, auto-queening a pawn that reaches the last rank
- * unless `promo` names the piece; null when it is not legal. */
+ * unless `promo` names the piece; null when it is not legal. Castling can
+ * also be given as the king taking its own rook ("e1h1"), as the Lichess
+ * cloud writes it and as some boards let you drag it. */
 function makeMove(fen: string, from: string, to: string, promo?: string): Move | null {
   try {
     const c = new Chess(fen)
-    let promotion = promo
-    if (!promotion) {
-      const piece = c.get(from as Square)
-      if (piece?.type === 'p' && (to.endsWith('8') || to.endsWith('1'))) promotion = 'q'
+    const piece = c.get(from as Square)
+    const target = c.get(to as Square)
+    if (piece?.type === 'k' && target?.type === 'r' && target.color === piece.color) {
+      const flag = to.charCodeAt(0) > from.charCodeAt(0) ? 'k' : 'q'
+      const castle = c.moves({ square: from as Square, verbose: true }).find((m) => m.flags.includes(flag))
+      return castle ? c.move(castle.san) : null
     }
+    let promotion = promo
+    if (!promotion && piece?.type === 'p' && (to.endsWith('8') || to.endsWith('1'))) promotion = 'q'
     return c.move({ from, to, promotion })
   } catch {
     return null
   }
 }
 
+/** The legal move a UCI string stands for in `fen` (castling in either
+ * notation); null when it is not legal there. */
+function uciMove(fen: string, uci: string): Move | null {
+  const m = /^([a-h][1-8])([a-h][1-8])([qrbn])?$/.exec(uci)
+  return m ? makeMove(fen, m[1], m[2], m[3]) : null
+}
+
 /** A typed move, in SAN ("Nf3", "exd5", "O-O", "e8=Q") or UCI ("g1f3",
- * "e7e8q"); null when it can't be read or is not legal. */
+ * "e7e8q", also "e1h1" for castling); null when it can't be read or is not
+ * legal. */
 function parseTypedMove(fen: string, raw: string): Move | null {
   const text = raw.trim().replace(/[!?]+$/, '').replace(/^0-0-0/, 'O-O-O').replace(/^0-0/, 'O-O')
   if (!text) return null
@@ -150,6 +159,26 @@ function buildLine(fen: string, sans: string[]): LineStep[] {
   return steps
 }
 
+interface Arrow {
+  startSquare: string
+  endSquare: string
+  color: string
+}
+
+/** Length of an arrow in squares. */
+function arrowLength(a: Arrow): number {
+  const dx = a.endSquare.charCodeAt(0) - a.startSquare.charCodeAt(0)
+  const dy = Number(a.endSquare[1]) - Number(a.startSquare[1])
+  return Math.hypot(dx, dy)
+}
+
+const focusLabel = (f: { kind: string; key: string } | string | null): string | null => {
+  if (!f) return null
+  const [kind, key] = typeof f === 'string' ? f.split(':', 2) : [f.kind, f.key]
+  if (kind === 'motif') return motifLabel(key)
+  return `the ${(PHASE_LABEL[key] ?? key).toLowerCase()}`
+}
+
 export default function Practice() {
   const { id } = useParams<{ id: string }>()
   const playerId = id!
@@ -168,6 +197,10 @@ export default function Practice() {
   const colorParam = params.get('color')
   // The colour only narrows an opening (you can meet an opening from both sides).
   const color = opening && (colorParam === 'white' || colorParam === 'black') ? colorParam : undefined
+  const modeParam = params.get('mode')
+  const mode: Mode = modeParam === 'today' || modeParam === 'free'
+    ? modeParam
+    : (phaseParam || motifParam || opening ? 'free' : 'today')
 
   const setParam = (changes: Record<string, string | null>) => {
     const next = new URLSearchParams(params)
@@ -186,7 +219,7 @@ export default function Practice() {
   const queueQuery = useQuery({
     queryKey: ['practice', playerId, range, timeClass, phase, motif, opening, color],
     queryFn: () => getPractice(playerId, { range, timeClass, phase, motif, opening, color }, BATCH_SIZE),
-    enabled: !!id,
+    enabled: !!id && mode === 'free',
     // Returning to filters you used before must not serve a batch you
     // already went through; and the batch on screen is the session's own
     // copy, so focus refetches would only shift the counts.
@@ -206,98 +239,472 @@ export default function Practice() {
         Positions from your own games where you went wrong. Find the move you missed.
       </p>
 
-      <div className="flex items-center gap-3 mb-3 flex-wrap">
-        <RangeTempoFilters
-          range={range}
-          onRangeChange={setRange}
-          timeClass={timeClass}
-          onTimeClassChange={setTimeClass}
-        />
-      </div>
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Phase
-        </span>
-        <SegmentedControl<Phase | 'all'>
-          label="Phase"
-          value={phase ?? 'all'}
-          onChange={(v) => setParam({ phase: v === 'all' ? null : v })}
+      <div className="flex items-center gap-3 mb-2 flex-wrap">
+        <SegmentedControl<Mode>
+          label="Practice mode"
+          size="md"
+          value={mode}
+          onChange={(v) => { setAnnouncement(''); setParam({ mode: v }) }}
           options={[
-            { value: 'all', label: 'All' },
-            ...PHASES.map((p) => ({ value: p, label: PHASE_LABEL[p] })),
+            { value: 'today', label: "Today's 10", title: 'A fixed set of positions for today' },
+            { value: 'free', label: 'Free practice', title: 'Pick positions with filters, as many as you like' },
           ]}
         />
-        <label
-          htmlFor="practice-motif"
-          className="text-xs uppercase tracking-wide ml-2"
-          style={{ color: 'var(--text-muted)' }}
-        >
-          Motif
-        </label>
-        <select
-          id="practice-motif"
-          value={motif ?? ''}
-          onChange={(e) => setParam({ motif: e.target.value || null })}
-          className={`px-2 py-1 text-sm rounded-md border ${FOCUS}`}
-          style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-        >
-          <option value="">All motifs</option>
-          {MOTIFS.map((m) => (
-            <option key={m} value={m}>{motifLabel(m)}</option>
-          ))}
-        </select>
-        {opening && (
-          <span
-            className="inline-flex items-center gap-1 text-xs pl-2.5 pr-1 py-0.5 rounded-full border"
-            style={{ ...CARD_STYLE, color: 'var(--text-secondary)' }}
-          >
-            Opening: <span style={{ color: 'var(--text-primary)' }}>{opening}</span>
-            {color && ` (as ${color})`}
-            <button
-              type="button"
-              onClick={() => setParam({ opening: null, color: null })}
-              aria-label="Remove the opening filter"
-              title="Remove the opening filter"
-              className={`ml-0.5 w-5 h-5 rounded-full inline-flex items-center justify-center hover:text-indigo-400 ${FOCUS}`}
-            >
-              <span aria-hidden>×</span>
-            </button>
-          </span>
-        )}
       </div>
+      <p className="text-sm mb-4" style={{ color: 'var(--text-muted)' }}>
+        {mode === 'today'
+          ? "Today's 10 is picked from all your analysed games: the range, tempo, phase and motif filters of free practice don't apply to it."
+          : "Free practice: pick positions with the filters. It doesn't change today's set; your answers do count for when a position comes back."}
+      </p>
 
       {/* The one live region of the page: results of a move are announced here. */}
       <div role="status" aria-live="polite" className="sr-only">{announcement}</div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
-        <div className="min-w-0">
-          {queueQuery.isLoading ? (
-            <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-          ) : !queue ? (
-            queueQuery.isError ? (
-              <QueryError
-                message="Couldn't load the practice positions."
-                error={queueQuery.error}
-                onRetry={() => queueQuery.refetch()}
-              />
-            ) : null
-          ) : (
-            <PracticeSession
-              key={sessionKey}
-              playerId={playerId}
-              queue={queue}
-              fetchedAt={queueQuery.dataUpdatedAt}
-              refetch={() => queueQuery.refetch()}
-              onFresh={() => setBatchNo((n) => n + 1)}
-              announce={setAnnouncement}
-            />
-          )}
+      {mode === 'today' ? (
+        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
+          <div className="min-w-0">
+            <DailyPractice playerId={playerId} announce={setAnnouncement} />
+          </div>
+          <ProgressPanel playerId={playerId} queue={undefined} />
         </div>
-        <ProgressPanel playerId={playerId} queue={queue} />
-      </div>
+      ) : (
+        <>
+          <div className="flex items-center gap-3 mb-3 flex-wrap">
+            <RangeTempoFilters
+              range={range}
+              onRangeChange={setRange}
+              timeClass={timeClass}
+              onTimeClassChange={setTimeClass}
+            />
+          </div>
+          <div className="flex items-center gap-3 mb-5 flex-wrap">
+            <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+              Phase
+            </span>
+            <SegmentedControl<Phase | 'all'>
+              label="Phase"
+              value={phase ?? 'all'}
+              onChange={(v) => setParam({ phase: v === 'all' ? null : v })}
+              options={[
+                { value: 'all', label: 'All' },
+                ...PHASES.map((p) => ({ value: p, label: PHASE_LABEL[p] })),
+              ]}
+            />
+            <label
+              htmlFor="practice-motif"
+              className="text-xs uppercase tracking-wide ml-2"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Motif
+            </label>
+            <select
+              id="practice-motif"
+              value={motif ?? ''}
+              onChange={(e) => setParam({ motif: e.target.value || null })}
+              className={`px-2 py-1 text-sm rounded-md border ${FOCUS}`}
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+            >
+              <option value="">All motifs</option>
+              {MOTIFS.map((m) => (
+                <option key={m} value={m}>{motifLabel(m)}</option>
+              ))}
+            </select>
+            {opening && (
+              <span
+                className="inline-flex items-center gap-1 text-xs pl-2.5 pr-1 py-0.5 rounded-full border"
+                style={{ ...CARD_STYLE, color: 'var(--text-secondary)' }}
+              >
+                Opening: <span style={{ color: 'var(--text-primary)' }}>{opening}</span>
+                {color && ` (as ${color})`}
+                <button
+                  type="button"
+                  onClick={() => setParam({ opening: null, color: null })}
+                  aria-label="Remove the opening filter"
+                  title="Remove the opening filter"
+                  className={`ml-0.5 w-5 h-5 rounded-full inline-flex items-center justify-center hover:text-indigo-400 ${FOCUS}`}
+                >
+                  <span aria-hidden>×</span>
+                </button>
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
+            <div className="min-w-0">
+              {queueQuery.isLoading ? (
+                <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+              ) : !queue ? (
+                queueQuery.isError ? (
+                  <QueryError
+                    message="Couldn't load the practice positions."
+                    error={queueQuery.error}
+                    onRetry={() => queueQuery.refetch()}
+                  />
+                ) : null
+              ) : (
+                <PracticeSession
+                  key={sessionKey}
+                  playerId={playerId}
+                  queue={queue}
+                  fetchedAt={queueQuery.dataUpdatedAt}
+                  refetch={() => queueQuery.refetch()}
+                  onFresh={() => setBatchNo((n) => n + 1)}
+                  announce={setAnnouncement}
+                />
+              )}
+            </div>
+            <ProgressPanel playerId={playerId} queue={queue} />
+          </div>
+        </>
+      )}
     </div>
   )
 }
+
+// --- Today's 10 ------------------------------------------------------------------
+
+const OUTCOME_LABEL: Record<PracticeDailyOutcome, string> = {
+  correct: 'Right at once',
+  solved: 'Found on a later try',
+  revealed: 'Solution shown',
+  skipped: 'Skipped',
+}
+
+const SOURCE_LABEL: Record<PracticeDailyItem['source'], string> = {
+  again: 'Missed last time',
+  review: 'Review: right last time',
+  focus: 'New',
+  new: 'New',
+}
+
+function DailyHeader({ daily }: { daily: PracticeDaily }) {
+  const { streak } = daily
+  return (
+    <div className="flex items-baseline justify-between gap-2 flex-wrap mb-3">
+      <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+        Today&apos;s {daily.started ? daily.items.length : daily.size}
+      </h2>
+      <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+        Streak: <b style={{ color: 'var(--text-primary)' }}>{streakText(streak)}</b>
+        {streak.current > 0 && !streak.today_done && ' · do today\'s set to keep it'}
+      </p>
+    </div>
+  )
+}
+
+function DailyPractice({ playerId, announce }: { playerId: string; announce: (text: string) => void }) {
+  const queryClient = useQueryClient()
+  const query = useQuery({
+    queryKey: ['practiceDaily', playerId],
+    queryFn: () => getPracticeDaily(playerId),
+    // The set on screen must not change under you (it doesn't, but a
+    // refetch after midnight would bring the next day's).
+    refetchOnWindowFocus: false,
+  })
+  const start = useMutation({
+    mutationFn: () => startPracticeDaily(playerId),
+    onSuccess: (data) => queryClient.setQueryData(['practiceDaily', playerId], data),
+  })
+
+  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+  // A failed background refetch keeps the set on screen (and the puzzle in it).
+  if (!query.data) {
+    return query.isError ? (
+      <QueryError
+        message="Couldn't load today's practice set."
+        error={query.error}
+        onRetry={() => query.refetch()}
+      />
+    ) : null
+  }
+  const daily = query.data
+
+  if (daily.started && daily.items.length > 0) {
+    return (
+      <div>
+        <DailyHeader daily={daily} />
+        <DailySession key={daily.day} playerId={playerId} daily={daily} announce={announce} />
+      </div>
+    )
+  }
+
+  const available = daily.available ?? 0
+  const focus = focusLabel(daily.focus)
+  return (
+    <div>
+      <DailyHeader daily={daily} />
+      {available === 0 && (daily.total ?? 0) === 0 ? (
+        <AnalysisEmpty playerId={playerId}>
+          No practice positions yet. They come from your mistakes, blunders
+          and misses in analysed games.
+        </AnalysisEmpty>
+      ) : available === 0 ? (
+        <div className="rounded-lg border p-4" style={CARD_STYLE}>
+          <p className="font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>All caught up</p>
+          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+            You have practised every position and none is due again yet, so
+            there is no set for today.
+            {daily.next_due_at
+              ? ` The next one comes up ${formatDueIn(daily.next_due_at, query.dataUpdatedAt)}.`
+              : ''}
+          </p>
+          <button type="button" onClick={() => query.refetch()} disabled={query.isFetching}
+            className={`${BUTTON} mt-3`} style={BUTTON_STYLE}>
+            {query.isFetching ? 'Checking…' : 'Check again'}
+          </button>
+        </div>
+      ) : (
+        <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
+          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+            {available === daily.size ? 'Ten positions' : `${available} position${available === 1 ? '' : 's'}`}{' '}
+            for today: first the ones due again (the ones you missed last time
+            first), then new ones: up to half of the remaining places
+            {focus ? <> from <b style={{ color: 'var(--text-primary)' }}>{focus}</b></> : null}
+            {daily.focus?.basis === 'practice'
+              ? ' (where you score lowest in practice)'
+              : daily.focus?.basis === 'games' ? ' (where most of your errors are)' : ''},
+            the others spread over phases and motifs. At most two come from
+            the same game.
+          </p>
+          {available < daily.size && (
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+              Only {available} position{available === 1 ? ' is' : 's are'} available
+              today, so the set is shorter.
+            </p>
+          )}
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            The set stays the same all day, also when you leave this page or
+            restart the app. It counts for your streak once every position is
+            done and you played a move on at least half of them.
+          </p>
+          <button type="button" onClick={() => start.mutate()} disabled={start.isPending}
+            className={PRIMARY} style={PRIMARY_STYLE}>
+            {start.isPending ? 'Picking positions…' : `Start today's ${available === daily.size ? '10' : available}`}
+          </button>
+          {start.isError && (
+            <div className="-mx-3 -mb-3">
+              <QueryError compact message="Couldn't start today's set." error={start.error} onRetry={() => start.mutate()} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** The position after `index` that has no outcome yet; the set's length
+ * when there is none (the summary). */
+function nextOpen(items: PracticeDailyItem[], index: number): number {
+  const k = items.findIndex((it, i) => i > index && it.outcome === null)
+  return k === -1 ? items.length : k
+}
+
+function DailySession({
+  playerId,
+  daily,
+  announce,
+}: {
+  playerId: string
+  daily: PracticeDaily
+  announce: (text: string) => void
+}) {
+  const queryClient = useQueryClient()
+  const from = useFromHere()
+  const items = daily.items
+  // Starts at the first position without an outcome (coming back later).
+  const [index, setIndex] = useState(() => nextOpen(items, -1))
+  // A position tried again from the summary; `counts`: it had no outcome
+  // yet (skipped), so this try is its result for the day. Fixed when the
+  // replay starts, so the note doesn't change once the try is saved.
+  const [replay, setReplay] = useState<{ id: string; counts: boolean } | null>(null)
+  const [skip, setSkip] = useState<{ busy: boolean; error: unknown }>({ busy: false, error: null })
+
+  const store = (data: PracticeDaily) => {
+    queryClient.setQueryData(['practiceDaily', playerId], data)
+    void queryClient.invalidateQueries({ queryKey: ['practice', playerId] })
+  }
+  // The daily outcome, and with it the practice attempt (one request).
+  const saveOutcome = (itemId: string, attempt: PracticeAttemptInput) =>
+    recordPracticeDailyOutcome(playerId, itemId, {
+      outcome: attempt.correct ? 'correct' : attempt.solved ? 'solved' : 'revealed',
+      tries: attempt.tries,
+      hint_used: attempt.hint_used,
+    }).then(store)
+
+  const goTo = (next: number) => {
+    announce('')
+    setIndex(next)
+    if (next >= items.length) {
+      const first = items.filter((it) => it.outcome === 'correct').length
+      announce(`Today's set is done: ${first} of ${items.length} right at the first move.`)
+    }
+  }
+
+  const skipItem = (item: PracticeDailyItem, tries: number, hintUsed: boolean) => {
+    setSkip({ busy: true, error: null })
+    recordPracticeDailyOutcome(playerId, item.id, { outcome: 'skipped', tries, hint_used: hintUsed })
+      .then((data) => {
+        store(data)
+        setSkip({ busy: false, error: null })
+        goTo(nextOpen(data.items, index))
+      })
+      .catch((error: unknown) => setSkip({ busy: false, error }))
+  }
+
+  const replayed = replay ? items.find((it) => it.id === replay.id) : undefined
+  if (replay && replayed) {
+    const { counts } = replay
+    return (
+      <div>
+        <p className="text-xs mb-2" style={{ color: 'var(--text-muted)' }}>
+          Position {replayed.position} of {items.length} again.{' '}
+          {counts
+            ? "This one wasn't done yet, so this try counts for today's set."
+            : "Today's result stays as it was; this try counts for when the position comes back."}
+        </p>
+        <Puzzle
+          key={`replay:${replayed.id}`}
+          item={replayed.item}
+          playerId={playerId}
+          engineCheck={daily.engine_check}
+          engineNote={daily.engine_note}
+          announce={announce}
+          onRecord={counts ? (a) => saveOutcome(replayed.id, a) : undefined}
+          onNext={() => { announce(''); setReplay(null) }}
+          onSkip={() => { announce(''); setReplay(null) }}
+          skipTitle="Back to the summary without recording anything"
+          skipLabel="Back"
+          nextLabel="Back to the summary"
+        />
+      </div>
+    )
+  }
+
+  if (index >= items.length) {
+    return (
+      <DailySummary
+        playerId={playerId}
+        daily={daily}
+        from={from}
+        onReplay={(it) => setReplay({ id: it.id, counts: it.outcome === null || it.outcome === 'skipped' })}
+      />
+    )
+  }
+
+  const current = items[index]
+  return (
+    <div>
+      <p className="text-sm mb-2" style={{ color: 'var(--text-secondary)' }}>
+        <b style={{ color: 'var(--text-primary)' }}>{index + 1} of {items.length}</b>
+        <span style={{ color: 'var(--text-muted)' }}>
+          {' · '}{daily.done} done{current.source === 'focus' && current.focus
+            ? ` · from ${focusLabel(current.focus)}` : ''}
+        </span>
+      </p>
+      {skip.error != null && (
+        <div className="-mx-3">
+          <QueryError compact message="Couldn't skip this position." error={skip.error} />
+        </div>
+      )}
+      <Puzzle
+        key={current.id}
+        item={current.item}
+        statusLabel={SOURCE_LABEL[current.source]}
+        playerId={playerId}
+        engineCheck={daily.engine_check}
+        engineNote={daily.engine_note}
+        announce={announce}
+        onRecord={(a) => saveOutcome(current.id, a)}
+        onNext={() => goTo(nextOpen(items, index))}
+        onSkip={(tries, hintUsed) => skipItem(current, tries, hintUsed)}
+        skipBusy={skip.busy}
+        skipTitle="Go to the next position; counts as not solved in today's set"
+        nextLabel={index + 1 >= items.length ? "See today's result" : 'Next'}
+      />
+    </div>
+  )
+}
+
+function DailySummary({
+  playerId,
+  daily,
+  from,
+  onReplay,
+}: {
+  playerId: string
+  daily: PracticeDaily
+  from: string
+  onReplay: (item: PracticeDailyItem) => void
+}) {
+  const items = daily.items
+  const notFirst = items.filter((it) => it.outcome !== 'correct')
+  return (
+    <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
+      <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+        Today&apos;s set is done
+      </p>
+      <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+        <b style={{ color: 'var(--text-primary)' }}>{daily.first_try} of {items.length}</b>{' '}
+        right at the first move.
+      </p>
+      <p className="text-sm" style={{ color: daily.completed ? 'var(--success)' : 'var(--text-secondary)' }}>
+        {daily.completed
+          ? `Today counts for your streak: ${streakText(daily.streak)}.`
+          : `Today doesn't count for your streak yet: play a move on at least ${daily.min_tried} of the ${items.length} positions (now ${daily.tried}). Try the skipped ones below.`}
+      </p>
+
+      {notFirst.length > 0 && (
+        <div>
+          <p className="text-xs uppercase tracking-wide mb-1" style={{ color: 'var(--text-muted)' }}>
+            Not right at once
+          </p>
+          <ul className="space-y-1.5">
+            {notFirst.map((it) => (
+              <li key={it.id} className="flex items-center gap-x-3 gap-y-1 flex-wrap text-sm">
+                <span className="font-mono w-6" style={{ color: 'var(--text-muted)' }}>{it.position}.</span>
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  {it.item.user_color === 'white' ? 'White' : 'Black'} to move · you played{' '}
+                  <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
+                    {moveText(it.item.ply, it.item.played.san)}
+                  </span>
+                  {' · '}
+                  <span style={{ color: it.outcome === 'solved' ? 'var(--text-secondary)' : 'var(--text-danger)' }}>
+                    {it.outcome ? OUTCOME_LABEL[it.outcome] : 'Not saved'}
+                  </span>
+                </span>
+                <span className="flex items-center gap-3 ml-auto">
+                  <button type="button" onClick={() => onReplay(it)} className={BUTTON} style={BUTTON_STYLE}>
+                    Try again
+                  </button>
+                  <Link
+                    to={gameHref(it.item.game_id, beforeMove(it.item.ply))}
+                    state={{ from }}
+                    className={`text-sm text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}
+                  >
+                    Open the game →
+                  </Link>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+        A new set comes tomorrow. Want more today?{' '}
+        <Link to={practiceHref(playerId, { mode: 'free' })} className={`text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}>
+          Free practice
+        </Link>
+        {' · '}
+        <Link to={`/players/${playerId}`} className={`text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}>
+          Back to the dashboard
+        </Link>
+      </p>
+    </div>
+  )
+}
+
+// --- Free practice ------------------------------------------------------------------
 
 // One batch of positions, walked through in order. `queue` is the latest
 // answer of the queue query (its counts and engine status may move on in the
@@ -361,7 +768,7 @@ function PracticeSession({
               Nothing is due right now for these filters
               ({queue.total.toLocaleString()} position{queue.total === 1 ? '' : 's'} in all).
               {queue.next_due_at
-                ? ` The next one comes up ${dueText(queue.next_due_at, fetchedAt)}.`
+                ? ` The next one comes up ${formatDueIn(queue.next_due_at, fetchedAt)}.`
                 : ''}
             </p>
           </>
@@ -420,10 +827,13 @@ function PracticeSession({
         engineNote={queue.engine_note}
         announce={announce}
         onNext={advance}
+        onSkip={advance}
       />
     </div>
   )
 }
+
+// --- one position ---------------------------------------------------------------------
 
 type Status = 'solving' | 'checking' | 'solved' | 'revealed'
 type Tone = 'good' | 'bad' | 'info'
@@ -442,18 +852,35 @@ const STATUS_LABEL: Record<string, string> = {
 
 function Puzzle({
   item,
+  statusLabel,
   playerId,
   engineCheck,
   engineNote,
   announce,
   onNext,
+  onSkip,
+  onRecord,
+  skipBusy = false,
+  skipTitle = 'Go to the next position without recording anything',
+  skipLabel = 'Skip',
+  nextLabel = 'Next',
 }: {
   item: PracticeItem
+  /** Overrides the line under "White to move" (default: from the item's status). */
+  statusLabel?: string
   playerId: string
   engineCheck: boolean
   engineNote: string | null
   announce: (text: string) => void
   onNext: () => void
+  /** Skip while solving, after `tries` wrong moves. */
+  onSkip: (tries: number, hintUsed: boolean) => void
+  /** Stores the finished attempt (default: a free-practice attempt). */
+  onRecord?: (attempt: PracticeAttemptInput) => Promise<unknown>
+  skipBusy?: boolean
+  skipTitle?: string
+  skipLabel?: string
+  nextLabel?: string
 }) {
   const queryClient = useQueryClient()
   const from = useFromHere()
@@ -486,19 +913,21 @@ function Puzzle({
 
   const sendRecord = (attempt: PracticeAttemptInput) => {
     setRecord({ attempt, error: null })
-    recordPracticeAttempt(playerId, attempt)
+    const save = onRecord ?? ((a: PracticeAttemptInput) => recordPracticeAttempt(playerId, a))
+    save(attempt)
       .then(() => queryClient.invalidateQueries({ queryKey: ['practiceProgress', playerId] }))
       .catch((error: unknown) => setRecord({ attempt, error }))
   }
 
-  // The puzzle is over: show the line and store the attempt (once).
+  // The puzzle is over: show the answer on the board and store the attempt
+  // (once). The board goes back to the puzzle position, with the best move,
+  // your move in the game and your own answer marked (see the legend); the
+  // buttons under it play the engine's line from there.
   const end = (outcome: 'solved' | 'revealed', movesPlayed: number, hint: boolean, check: PracticeCheck | null) => {
     setStatus(outcome)
     setPending(null)
     setSelected(null)
-    // Found the stored best move: leave it on the board (the line's first
-    // move); otherwise start the line from the puzzle position.
-    setLineIndex(outcome === 'solved' && check?.move_uci === item.best.uci && line.length > 0 ? 1 : 0)
+    setLineIndex(0)
     setTypedError(null)
     if (outcome === 'solved' && check) {
       const text = check.verdict === 'mate'
@@ -599,11 +1028,15 @@ function Puzzle({
   }
 
   // What the board shows.
+  const atStart = done && lineIndex === 0
   const boardFen = done
     ? (lineIndex === 0 ? item.fen : line[lineIndex - 1].fen)
     : (pending?.fen ?? item.fen)
 
   const squareStyles: Record<string, CSSProperties> = {}
+  const addStyle = (square: string, style: CSSProperties) => {
+    squareStyles[square] = { ...squareStyles[square], ...style }
+  }
   let lastFrom: string | null = null
   let lastTo: string | null = null
   if (done && lineIndex > 0) {
@@ -616,34 +1049,50 @@ function Puzzle({
     lastFrom = item.last_move.uci.slice(0, 2)
     lastTo = item.last_move.uci.slice(2, 4)
   }
-  if (lastFrom) squareStyles[lastFrom] = { background: LAST_MOVE_TINT }
-  if (lastTo) squareStyles[lastTo] = { background: LAST_MOVE_TINT }
+  if (lastFrom) addStyle(lastFrom, { background: LAST_MOVE_TINT })
+  if (lastTo) addStyle(lastTo, { background: LAST_MOVE_TINT })
   if (!done && hintUsed) {
-    squareStyles[item.best.from_square] = {
-      background: 'color-mix(in srgb, var(--warning) 50%, transparent)',
-    }
+    addStyle(item.best.from_square, { background: 'color-mix(in srgb, var(--warning) 50%, transparent)' })
   }
   if (status === 'solving' && selected) {
-    squareStyles[selected] = { background: SELECTED_TINT }
+    addStyle(selected, { background: SELECTED_TINT })
     try {
       const c = new Chess(item.fen)
       for (const m of c.moves({ square: selected as Square, verbose: true })) {
-        squareStyles[m.to] = c.get(m.to as Square) ? { boxShadow: TARGET_RING } : { background: TARGET_DOT }
+        addStyle(m.to, c.get(m.to as Square) ? { boxShadow: TARGET_RING } : { background: TARGET_DOT })
       }
     } catch {
       // ignore an impossible selection
     }
   }
-  if (status === 'solved' && lineIndex === 0 && lastCheck) {
-    const to = lastCheck.move_uci.slice(2, 4)
-    squareStyles[to] = { background: 'color-mix(in srgb, var(--success) 45%, transparent)' }
+
+  // After the end, on the puzzle position: the best move (green arrow), the
+  // move played in the game (red arrow) and, when it was another right move,
+  // your answer (ringed squares). Further along the line: its next move.
+  const best = atStart ? uciMove(item.fen, item.best.uci) : null
+  const played = atStart ? uciMove(item.fen, item.played.uci) : null
+  const samePath = !!best && !!played && best.from === played.from && best.to === played.to
+  const answer = atStart && status === 'solved' && lastCheck && lastCheck.verdict !== 'best'
+    ? uciMove(item.fen, lastCheck.move_uci)
+    : null
+  let arrows: Arrow[] = []
+  if (atStart) {
+    if (best) arrows.push({ startSquare: best.from, endSquare: best.to, color: boardColor('arrow-best') })
+    if (played && !samePath) {
+      arrows.push({ startSquare: played.from, endSquare: played.to, color: boardColor('arrow-played') })
+    }
+    // The longer arrow first, so a shorter one along the same line is drawn
+    // on top of it and stays visible.
+    arrows.sort((a, b) => arrowLength(b) - arrowLength(a))
+    if (played && samePath) addStyle(played.to, { boxShadow: PLAYED_RING })
+    if (answer) {
+      addStyle(answer.from, { boxShadow: ANSWER_RING })
+      addStyle(answer.to, { boxShadow: ANSWER_RING })
+    }
+  } else if (done && line[lineIndex]) {
+    const next = line[lineIndex]
+    arrows = [{ startSquare: next.from, endSquare: next.to, color: boardColor('arrow-best') }]
   }
-  // After the end, the next move of the engine's line as an arrow (the best
-  // move on the starting position).
-  const nextStep = done ? line[lineIndex] : undefined
-  const arrows = nextStep
-    ? [{ startSquare: nextStep.from, endSquare: nextStep.to, color: BEST_ARROW_COLOR }]
-    : []
 
   // Why only the stored best move counts: the queue's note before the first
   // move, then the note of the last wrong answer (also once that ended it).
@@ -694,6 +1143,45 @@ function Puzzle({
             </button>
           </div>
         )}
+        {done && (
+          <BoardLegend>
+            {atStart ? (
+              <>
+                {best && (
+                  <LegendRow swatch={<ArrowSwatch color="var(--board-arrow-best)" />}>
+                    Green arrow: the best move, <span className="font-mono">{item.best.san}</span>
+                    {lastCheck?.verdict === 'best' && status === 'solved' ? ' (your answer)' : ''}
+                  </LegendRow>
+                )}
+                {played && (
+                  <LegendRow swatch={samePath
+                    ? <RingSwatch color="var(--board-arrow-played)" />
+                    : <ArrowSwatch color="var(--board-arrow-played)" />}>
+                    {samePath ? 'Red outline' : 'Red arrow'}: what you played in the game,{' '}
+                    <span className="font-mono">{moveText(item.ply, item.played.san)}</span>
+                    {samePath ? ' (same squares as the best move)' : ''}
+                  </LegendRow>
+                )}
+                {answer && lastCheck && (
+                  <LegendRow swatch={<RingSwatch color="var(--board-answer-ring)" />}>
+                    Ringed squares: your answer, <span className="font-mono">{lastCheck.move_san}</span>
+                  </LegendRow>
+                )}
+                <li style={{ color: 'var(--text-muted)' }}>
+                  The board shows the position before the move.
+                  {line.length > 0 ? ' ▶ plays the engine line from here.' : ''}
+                </li>
+              </>
+            ) : line[lineIndex] ? (
+              <LegendRow swatch={<ArrowSwatch color="var(--board-arrow-best)" />}>
+                Green arrow: the next move of the engine line,{' '}
+                <span className="font-mono">{line[lineIndex].san}</span>
+              </LegendRow>
+            ) : (
+              <li style={{ color: 'var(--text-muted)' }}>End of the engine line.</li>
+            )}
+          </BoardLegend>
+        )}
       </div>
 
       <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
@@ -702,7 +1190,7 @@ function Puzzle({
             {sideToMove} to move
           </p>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            {STATUS_LABEL[item.status] ?? item.status}
+            {statusLabel ?? STATUS_LABEL[item.status] ?? item.status}
             {item.attempts > 0 && ` · practised ${item.attempts} time${item.attempts === 1 ? '' : 's'}`}
           </p>
         </div>
@@ -771,7 +1259,7 @@ function Puzzle({
               <button
                 type="button"
                 onClick={() => end('revealed', tries, hintUsed, null)}
-                disabled={status !== 'solving'}
+                disabled={status !== 'solving' || skipBusy}
                 className={BUTTON}
                 style={BUTTON_STYLE}
                 title="Gives up on this position: it counts as not solved"
@@ -780,13 +1268,13 @@ function Puzzle({
               </button>
               <button
                 type="button"
-                onClick={onNext}
-                disabled={status !== 'solving'}
+                onClick={() => onSkip(tries, hintUsed)}
+                disabled={status !== 'solving' || skipBusy}
                 className={BUTTON}
                 style={BUTTON_STYLE}
-                title="Go to the next position without recording anything"
+                title={skipTitle}
               >
-                Skip
+                {skipBusy ? 'Skipping…' : skipLabel}
               </button>
             </div>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -820,12 +1308,40 @@ function Puzzle({
 
         {done && (
           <button type="button" onClick={onNext} autoFocus className={PRIMARY} style={PRIMARY_STYLE}>
-            Next
+            {nextLabel}
           </button>
         )}
       </div>
     </div>
   )
+}
+
+// The key under the board once a puzzle is over. Every entry names its move
+// in words, so it reads without telling the colours apart.
+function BoardLegend({ children }: { children: ReactNode }) {
+  return (
+    <ul className="mt-2 max-w-[520px] space-y-1 text-xs" style={{ color: 'var(--text-secondary)' }}
+      aria-label="What the board shows">
+      {children}
+    </ul>
+  )
+}
+
+function LegendRow({ swatch, children }: { swatch: ReactNode; children: ReactNode }) {
+  return (
+    <li className="flex items-center gap-2">
+      <span aria-hidden className="inline-flex w-5 justify-center shrink-0">{swatch}</span>
+      <span>{children}</span>
+    </li>
+  )
+}
+
+function ArrowSwatch({ color }: { color: string }) {
+  return <span className="inline-block w-5 h-1.5 rounded-full" style={{ background: color }} />
+}
+
+function RingSwatch({ color }: { color: string }) {
+  return <span className="inline-block w-3.5 h-3.5 rounded-sm" style={{ boxShadow: `inset 0 0 0 2px ${color}` }} />
 }
 
 // What the puzzle was about, shown only once it is over: the engine's line,

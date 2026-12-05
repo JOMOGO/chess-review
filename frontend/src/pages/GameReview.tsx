@@ -21,7 +21,7 @@ import ResultBadge from '../components/ResultBadge'
 import SourceLink from '../components/SourceLink'
 import ClassificationBadge from '../components/ClassificationBadge'
 import { CLASS_DESCRIPTIONS, CLASS_ICONS, CLASS_ORDER } from '../lib/classification'
-import { classChartColor, classColor } from '../lib/palette'
+import { boardColor, classChartColor, classColor, type BoardColor } from '../lib/palette'
 import { resultPhrase } from '../lib/format'
 
 const PHASE_COLORS: Record<string, string> = {
@@ -33,17 +33,11 @@ const PHASE_COLORS: Record<string, string> = {
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
 
 // Arrows for the engine's top moves. Rank 1 is green (the move), 2/3 are
-// indigo shades that read as weaker alternatives. Colors are SOLID (no alpha):
-// react-chessboard draws the shaft and arrowhead as two shapes painted with
-// this color, so a translucent color doubles up where they overlap and shows
-// an ugly darker band. Opaque colors render as one flat arrow; the board still
-// shows through because the library applies its own uniform arrow opacity.
-// (Hex, not CSS variables: they end up in SVG attributes.)
-const ENGINE_ARROW_COLORS = [
-  '#22c55e',
-  '#6366f1',
-  '#818cf8',
-]
+// indigo shades that read as weaker alternatives (the same green as the best
+// move on the Practice board). The colours are the --board-arrow-* variables
+// in index.css; see boardColor() for why they are read as literal values.
+const ENGINE_ARROWS: BoardColor[] = ['arrow-best', 'arrow-alt', 'arrow-alt2']
+const engineArrowColor = (rank: number) => boardColor(ENGINE_ARROWS[Math.min(rank, ENGINE_ARROWS.length - 1)])
 
 const ENGINE_PREF_KEY = 'chess_review_engine_on'
 
@@ -589,7 +583,7 @@ export default function GameReview() {
   const nextMove: GameMove | null = currentPly < game.moves.length ? game.moves[currentPly] : null
   const bestUci = nextMove?.best_move_uci ?? null
   const storedArrow = bestUci && bestUci.length >= 4
-    ? [{ startSquare: bestUci.slice(0, 2), endSquare: bestUci.slice(2, 4), color: ENGINE_ARROW_COLORS[0] }]
+    ? [{ startSquare: bestUci.slice(0, 2), endSquare: bestUci.slice(2, 4), color: engineArrowColor(0) }]
     : []
   // The engine's line from this position, converted to SAN by the backend.
   const bestLine = nextMove?.best_line_san ?? []
@@ -603,7 +597,7 @@ export default function GameReview() {
     .map((l, i) => ({
       startSquare: l.best_move_uci!.slice(0, 2),
       endSquare: l.best_move_uci!.slice(2, 4),
-      color: ENGINE_ARROW_COLORS[i] ?? ENGINE_ARROW_COLORS[ENGINE_ARROW_COLORS.length - 1],
+      color: engineArrowColor(i),
     }))
   const boardArrows = engineArrows.length > 0 ? engineArrows : (variation ? [] : storedArrow)
 
@@ -1075,7 +1069,7 @@ export default function GameReview() {
                 <div className="flex items-center gap-2">
                   <span
                     className="inline-block rounded-sm"
-                    style={{ width: 10, height: 10, background: ENGINE_ARROW_COLORS[0] }}
+                    style={{ width: 10, height: 10, background: 'var(--board-arrow-best)' }}
                     aria-hidden
                   />
                   <span className="text-xs" style={{ color: 'var(--text-muted)' }}>

@@ -70,8 +70,10 @@ export function withScope(href: string, range: TimeRange, timeClass: TimeClassFi
   return qs ? `${path}?${qs}` : path
 }
 
-/** What the Practice page filters on (its URL parameters). */
+/** What the Practice page filters on (its URL parameters). Without `mode`
+ * it opens on Today's 10, or on free practice when a filter is given. */
 export interface PracticeSelection {
+  mode?: 'today' | 'free'
   motif?: string
   phase?: string
   /** Exact opening name, with the colour you played it with. */
@@ -79,7 +81,7 @@ export interface PracticeSelection {
   color?: string
 }
 
-/** The Practice page with a filter: "Practice these" links. */
+/** The Practice page, on Today's 10 or with a filter ("Practice these"). */
 export function practiceHref(playerId: string, selection: PracticeSelection = {}): string {
   const params = new URLSearchParams()
   for (const [key, value] of Object.entries(selection)) {

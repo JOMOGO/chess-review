@@ -60,6 +60,18 @@
   --cls-chart-miss: #d8b4fe;
   --cls-chart-outline: #0f172a;
 
+  /* On the chessboard, which looks the same in both themes, so these are
+     not redefined below. Arrows are solid (react-chessboard applies its own
+     opacity; a translucent colour shows a darker band where shaft and head
+     overlap) and are read through boardColor() in lib/palette.ts. Best move
+     green, the engine's second and third moves indigo, the move played in
+     the game red; the ring marks your own answer on the Practice board. */
+  --board-arrow-best: #22c55e;
+  --board-arrow-alt: #6366f1;
+  --board-arrow-alt2: #818cf8;
+  --board-arrow-played: #ef4444;
+  --board-answer-ring: #38bdf8;
+
   /* Tactical motifs (Tactical Patterns). */
   --motif-back_rank_mate: #f87171;
   --motif-fork: #f97316;

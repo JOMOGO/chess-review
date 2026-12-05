@@ -280,6 +280,29 @@ export function recordPracticeAttempt(playerId: string, attempt: PracticeAttempt
   });
 }
 
+// Today's 10 (backend analytics/practice_daily.py has the rules). The GET
+// never composes a set; the POST composes today's once and returns it.
+export function getPracticeDaily(playerId: string) {
+  return request<PracticeDaily>(`/players/${playerId}/practice/daily`);
+}
+
+export function startPracticeDaily(playerId: string) {
+  return request<PracticeDaily>(`/players/${playerId}/practice/daily`, { method: 'POST' });
+}
+
+/** How one position of a daily set went; also stores the practice attempt
+ * (not for a skip). Answers with that day's set. */
+export function recordPracticeDailyOutcome(
+  playerId: string,
+  itemId: string,
+  result: { outcome: PracticeDailyOutcome; tries: number; hint_used: boolean },
+) {
+  return request<PracticeDaily>(`/players/${playerId}/practice/daily/items/${itemId}`, {
+    method: 'PUT',
+    body: JSON.stringify(result),
+  });
+}
+
 // Live engine analysis of an arbitrary position (powers the interactive
 // board's variation explorer). Unlike the per-game evals, this hits Stockfish
 // directly, so it can take a second or two. `signal` lets TanStack Query abort
@@ -785,6 +808,63 @@ export interface PracticeProgress extends PracticeTally {
   solved: number;
   by_motif: (PracticeTally & { motif: string })[];
   by_phase: (PracticeTally & { phase: string })[];
+}
+
+/** correct: right with the first move; solved: on a later try or after the
+ * hint; revealed: solution shown; skipped. */
+export type PracticeDailyOutcome = 'correct' | 'solved' | 'revealed' | 'skipped';
+
+export interface PracticeDailyItem {
+  id: string;
+  /** 1-based place in the set. */
+  position: number;
+  /** Why it is in the set: due for repetition (again, review), new from the
+   * focus group, or other new. */
+  source: 'again' | 'review' | 'focus' | 'new';
+  /** "motif:fork" / "phase:endgame" for a focus position. */
+  focus: string | null;
+  outcome: PracticeDailyOutcome | null;
+  /** Moves played on it. */
+  tries: number | null;
+  /** The puzzle as it was served when the set was composed. */
+  item: PracticeItem;
+}
+
+export interface PracticeDailyFocus {
+  kind: 'motif' | 'phase';
+  key: string;
+  /** practice: lowest share right at once in practice; games: most errors
+   * in your games; null for a set already composed. */
+  basis: 'practice' | 'games' | null;
+  attempts?: number;
+  correct?: number;
+  positions?: number;
+}
+
+export interface PracticeDaily {
+  /** The local day (YYYY-MM-DD) of the PC. */
+  day: string;
+  /** Target size (10); a set can be shorter. */
+  size: number;
+  started: boolean;
+  items: PracticeDailyItem[];
+  /** Not started: how many positions a set would hold now, of how many in all. */
+  available: number | null;
+  total: number | null;
+  /** Not started and nothing available: when the next position comes up. */
+  next_due_at: string | null;
+  focus: PracticeDailyFocus | null;
+  done: number;
+  /** Positions with at least one move played. */
+  tried: number;
+  first_try: number;
+  /** Positions that must have had a move played for the day to count. */
+  min_tried: number;
+  /** The day counts for the streak. */
+  completed: boolean;
+  streak: { current: number; longest: number; today_done: boolean };
+  engine_check: boolean;
+  engine_note: string | null;
 }
 
 export interface AnalyzeLine {

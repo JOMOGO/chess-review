@@ -376,3 +376,59 @@ def test_decided_is_from_the_users_side() -> None:
     assert practice.decided(400, 700, user_white=False)       # Black lost before
     assert practice.decided(-600, -350, user_white=False)     # Black still winning after
     assert not practice.decided(0, -150, user_white=True)
+
+
+# --- castling in both notations ---------------------------------------------------------
+# The Lichess cloud stores castling as king-takes-rook ("e1h1"); the
+# engine and the game moves use "e1g1". Both must mean the same move.
+
+ITALIAN_BOTH = ["e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"]   # White may castle at ply 7
+BLACK_CASTLE = ["e4", "e5", "Nf3", "Nf6", "Bc4", "Be7", "d3"]  # Black may castle at ply 8
+
+
+@pytest.mark.parametrize("stored", ["e1h1", "e1g1"])
+async def test_stored_castling_best_move_in_either_notation(session: AsyncSession, stored: str) -> None:
+    player = await make_player(session)
+    game = await _error_game(session, player, ITALIAN_BOTH + ["d3"], ply=7, best=stored,
+                             pv=f"{stored} g8f6 d2d3 e8h8")
+    # Castling that was itself played is no puzzle, whichever notation the best move has.
+    await _error_game(session, player, ["d4", "d5", "Nf3", "Nf6", "e3", "e6", "Be2", "Be7", "O-O"],
+                      ply=9, best="e1h1" if stored == "e1g1" else "e1g1")
+    await session.commit()
+    (item,) = (await practice_queue(session, player.id, Filters(), now=NOW))["items"]
+    assert item["game_id"] == str(game.id)
+    assert item["best"]["uci"] == "e1g1" and item["best"]["san"] == "O-O"
+    assert item["best"]["from_square"] == "e1" and item["best"]["piece"] == "king"
+    assert item["best"]["line_san"] == ["O-O", "Nf6", "d3", "O-O"]
+    # The move played in the game, in UCI, for the board's arrow.
+    assert item["played"]["uci"] == "d2d3" and item["played"]["san"] == "d3"
+
+
+async def test_played_castling_stored_as_king_takes_rook(session: AsyncSession) -> None:
+    player = await make_player(session)
+    game = await _error_game(session, player, BLACK_CASTLE + ["O-O"], ply=8, best="h7h6",
+                             user_color="black")
+    move = (await session.execute(
+        select(GameMove).where(GameMove.game_id == game.id, GameMove.ply == 8)
+    )).scalar_one()
+    move.uci = "e8h8"
+    await session.commit()
+    (item,) = (await practice_queue(session, player.id, Filters(), now=NOW))["items"]
+    assert item["played"]["uci"] == "e8g8" and item["user_color"] == "black"
+
+
+@pytest.mark.parametrize("stored", ["e1h1", "e1g1"])
+@pytest.mark.parametrize("answer", ["e1h1", "e1g1"])
+async def test_check_takes_castling_in_either_notation(app_db: None, stored: str, answer: str) -> None:
+    from chess_review.db import async_session
+    async with async_session() as s:
+        player = await make_player(s)
+        game = await _error_game(s, player, ITALIAN_BOTH + ["d3"], ply=7, best=stored)
+        await s.commit()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_app(None)), base_url="http://t") as c:
+        resp = await c.post("/api/practice/check", json={"game_id": str(game.id), "ply": 7, "move": answer})
+    body = resp.json()
+    assert (body["correct"], body["verdict"], body["move_uci"], body["move_san"]) == (
+        True, "best", "e1g1", "O-O",
+    )
+    assert body["best_uci"] == "e1g1"

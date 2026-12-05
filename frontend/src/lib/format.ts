@@ -148,3 +148,25 @@ export function formatSpent(ms: number): string {
 export function formatDate(iso: string | null | undefined): string {
   return iso ? new Date(iso).toLocaleDateString() : ''
 }
+
+/** When something comes up: "in 8 minutes (5 Dec 2026, 14:32)". `now` is
+ * when the answer it comes from was fetched (Practice). */
+export function formatDueIn(iso: string, now: number): string {
+  const due = new Date(iso)
+  const minutes = Math.round((due.getTime() - now) / 60_000)
+  const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
+  let rel: string
+  if (minutes < 1) rel = 'any moment now'
+  else if (minutes < 60) rel = rtf.format(minutes, 'minute')
+  else if (minutes < 48 * 60) rel = rtf.format(Math.round(minutes / 60), 'hour')
+  else rel = rtf.format(Math.round(minutes / 1440), 'day')
+  const abs = due.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+  return `${rel} (${abs})`
+}
+
+/** The practice streak in words: "3 days in a row (best 7)". */
+export function streakText(streak: { current: number; longest: number }): string {
+  if (streak.longest === 0) return 'No streak yet'
+  const days = `${streak.current} day${streak.current === 1 ? '' : 's'} in a row`
+  return streak.longest > streak.current ? `${days} (best ${streak.longest})` : days
+}

@@ -210,8 +210,6 @@ function PlayerNav() {
   const saved = useStoredPlayer()
   const { pathname } = useLocation()
   if (!saved) return null
-  const practicePath = `/players/${saved.id}/practice`
-  const onPractice = pathname === practicePath
   return (
     <span className="flex items-center gap-3 text-sm">
       <Link to={`/players/${saved.id}`} style={{ color: 'var(--text-secondary)' }}
@@ -220,15 +218,6 @@ function PlayerNav() {
         <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
           <span className="sr-only">on </span>{providerName(saved.provider)}
         </span>
-      </Link>
-      <Link
-        to={practicePath}
-        aria-current={onPractice ? 'page' : undefined}
-        className="text-xs hover:text-indigo-400"
-        style={{ color: onPractice ? 'var(--text-primary)' : 'var(--text-muted)' }}
-        title="Practise the positions where you went wrong"
-      >
-        Practice
       </Link>
       {pathname !== '/import' && (
         <Link to="/import" style={{ color: 'var(--text-muted)' }}

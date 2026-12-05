@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.2] - 2026-12-05
+
+### Added
+- **Today's 10** on the Practice page and the dashboard card: a start button composes a set of ten positions for the day from all your analysed games (no range, tempo, phase or motif filter): first the positions due by the repetition rule (the ones missed last time first), then new positions from a focus group, at most half of the places left (the phase or motif where you score lowest at the first move in practice, among groups with at least 5 attempts; without that much practice, the phase with the most errors in your games), then the other new positions spread over phases and motifs (the phase least in the set so far, positions with a motif first); the focus group fills up only if the set would otherwise be short. At most two per game unless the set would otherwise be short. The set is stored when composed (migration 16, table `practice_daily_items`, with the puzzle as served), so leaving the page or restarting the app gives the same positions with the progress so far, and a game reset for re-analysis does not break it; "today" is the local day of the PC. "3 of 10" while you go, skip counts as not solved, and a summary at the end with the positions not right at once ("Try again", "Open the game"). Fewer positions make a shorter set, and the page says so; with nothing due it says when the next position comes back. Endpoints `GET`/`POST /api/players/{id}/practice/daily` and `PUT /api/players/{id}/practice/daily/items/{item_id}`.
+- **Streak**: consecutive local days on which the daily set was finished (every position done, and a move played on at least half of them), with the longest run, on the Practice page and the dashboard card. One missed day breaks it; today not yet done does not.
+- After a puzzle the board shows, on the puzzle position, the best move as a green arrow, the move you played in the game as a red arrow and, when you found another right move, your answer as ringed squares, with a legend in words under the board. The board arrow colours are theme variables (`--board-arrow-*` in `index.css`), shared with the game review.
+
+### Changed
+- Practice is no longer in the navigation bar; the dashboard card is the way in (with "Start today's 10" and "Free practice"), next to the "Practice these" links. The Practice page has two modes, Today's 10 and Free practice (the filters), and opens on Today's 10 unless a link brings a filter.
+- After a puzzle the board always goes back to the puzzle position (it used to stay on the stored best move when you found it); the buttons under it play the engine line from there.
+
+### Fixed
+- Practice: castling can be entered as the king onto its own rook (drag or typed `e1h1`), as well as `e1g1`/`O-O`; it used to be refused as illegal.
+- Game review: a stored best move in king-takes-rook notation (Lichess cloud evals store castling as `e1h1`) is served as `e1g1`, so the arrow points at the castling square and "you played the best move" is recognised, and the engine line no longer stops at such a castling move.
+- Lichess: the app makes one request at a time to lichess.org. No cloud evaluations are requested while a Lichess import is streaming games (those positions go to the local engine), cloud and import share one request slot, and a 429 switches the cloud off for the job and pauses requests for a minute. The cloud used to make three requests at a time.
+- Tests: a test with a real browser cache (headless Edge) loads the previous version's start page, swaps in the current app and checks that the new page shows; `build.py --smoke` starts the packaged app against an empty database and checks health, version, start page and bundle.
+
 ## [2.2.1] - 2026-12-05
 
 ### Fixed

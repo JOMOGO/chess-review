@@ -316,6 +316,53 @@ class PracticeAttempt(Base):
     )
 
 
+class PracticeDailyItem(Base):
+    """One position of a day's practice set ("Today's 10") and how it went.
+
+    A set is the rows of one player and one local calendar day (``day``,
+    ``YYYY-MM-DD`` on the PC's clock), in the order of ``position``. It is
+    fixed once composed: the unique index makes a second composition of the
+    same day fail instead of adding rows. ``item`` is the puzzle as it was
+    served (JSON), so a set still shows its positions when a game is later
+    reset for re-analysis and drops out of the practice candidates; like
+    ``PracticeAttempt``, a row also names the game, ply and position. The
+    rules are in ``analytics/practice_daily.py``. Created by migration 16 on
+    existing databases.
+    """
+
+    __tablename__ = "practice_daily_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_new_uuid)
+    player_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("players.id"), nullable=False
+    )
+    day: Mapped[str] = mapped_column(Text, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    game_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("games.id"), nullable=False
+    )
+    ply: Mapped[int] = mapped_column(Integer, nullable=False)
+    fen_key: Mapped[str] = mapped_column(Text, nullable=False)
+    # Why it is in the set: again | review (due for repetition), focus (new,
+    # from the weakest group, named in ``focus`` as "motif:fork" or
+    # "phase:endgame"), new.
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    focus: Mapped[str | None] = mapped_column(Text, nullable=True)
+    item: Mapped[str] = mapped_column(Text, nullable=False)
+    # correct (first move) | solved (later) | revealed | skipped; NULL while open.
+    outcome: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Moves played on it (0: given up or skipped without a move).
+    tries: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+    __table_args__ = (
+        Index("ux_practice_daily_player_day_pos", "player_id", "day", "position", unique=True),
+    )
+
+
 class ImportJob(Base):
     __tablename__ = "import_jobs"
 

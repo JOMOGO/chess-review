@@ -1070,6 +1070,49 @@ async def _step15_unique_games_per_player(conn: AsyncConnection) -> str:
     return "per-player unique index ensured" + (", global index dropped" if had_old else "")
 
 
+# --- step 16 -------------------------------------------------------------------
+
+# Same definition ``Base.metadata.create_all`` gives ``PracticeDailyItem``.
+_STEP16_TABLE = """
+CREATE TABLE IF NOT EXISTS practice_daily_items (
+    id CHAR(32) NOT NULL,
+    player_id CHAR(32) NOT NULL,
+    day TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    game_id CHAR(32) NOT NULL,
+    ply INTEGER NOT NULL,
+    fen_key TEXT NOT NULL,
+    source TEXT NOT NULL,
+    focus TEXT,
+    item TEXT NOT NULL,
+    outcome TEXT,
+    tries INTEGER,
+    finished_at DATETIME,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
+    FOREIGN KEY(player_id) REFERENCES players (id),
+    FOREIGN KEY(game_id) REFERENCES games (id)
+)
+"""
+_STEP16_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_practice_daily_player_day_pos "
+    "ON practice_daily_items (player_id, day, position)"
+)
+
+
+async def _step16_add_practice_daily_items_table(conn: AsyncConnection) -> str:
+    """Create ``practice_daily_items`` (the daily practice set, "Today's
+    10") with its unique index. Like step 14: the lifespan's ``create_all``
+    normally created it already, and the step is a no-op then."""
+    existed = bool((await conn.execute(text("PRAGMA table_info(practice_daily_items)"))).all())
+    await conn.execute(text(_STEP16_TABLE))
+    await conn.execute(text(_STEP16_INDEX))
+    logger.info(
+        "Migration 16: practice_daily_items %s", "already present" if existed else "created",
+    )
+    return "table already present" if existed else "table created"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1086,6 +1129,7 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (13, "add-game-notes-and-bookmarks", _step13_add_game_notes_and_bookmarks),
     (14, "add-practice-attempts-table", _step14_add_practice_attempts_table),
     (15, "unique-games-per-player", _step15_unique_games_per_player),
+    (16, "add-practice-daily-items-table", _step16_add_practice_daily_items_table),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

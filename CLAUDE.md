@@ -63,6 +63,7 @@ Tablebase scores (`engine/lichess_tablebase.py`, `engine/scores.py`): distance t
 - Columns that sit after `pgn` in a `games` row are expensive to read; list queries defer the PGN.
 - `best_stored_evals` in `analytics/common.py` is the one place that picks the stored eval of a position (deepest row, newest on a tie).
 - Per game the app stores how it ended (`games.termination`, from `ingestion/termination.py`) and per move the time spent (`game_moves.time_spent_ms`, from `util/time_control.move_times`). `analysis/winning.py` also defines a single lost or won eval (`is_clearly_lost`, `eval_outlook`). Insight modules: `endings.py`, `move_times.py`, `rating_history.py`, `punishment.py`.
+- Today's 10 (`analytics/practice_daily.py`): a fixed daily set in `practice_daily_items` with a JSON copy of each puzzle, so a reset game cannot break it; the day is the PC's local day; the rules for composing the set and for the streak are in the module docstring.
 - Practice (`analytics/practice.py`, `api/practice.py`): the user's own mistakes as puzzles with spaced repetition; a move is right when it is the stored best move or the interactive engine rates it best or good. Attempts are tied to game, ply and `fen_key`, which survive a re-analysis.
 - `games.notes` and `games.is_bookmarked` are written only by `PATCH /api/games/{id}` and must survive re-analysis and resets.
 - Annotated PGN (`analysis/annotated_pgn.py`, `api/export.py`) is saved by the backend into the user's Downloads folder, never to a path from the request; tests replace `api/export.py::downloads_dir`.
@@ -83,6 +84,8 @@ An engine interrupted by a cancel only returns to the pool after it has answered
 - One import or reanalysis job per player (per-player lock in `taskqueue/tasks.py`; the `ImportJob` row is the source of truth; `start_import` returns the running job with `started: false`).
 - An import only fetches archive months since `Player.last_imported_at` (`full=true` re-reads everything), retries network errors per month and reports months it had to skip.
 - Only standard chess from the normal starting position is imported; variants, set-up positions, aborted and unreadable games are skipped and reported per reason, never fatal. Games are unique per player (`player_id`, `provider`, `provider_game_id`), so a game between two followed players belongs to both.
+- All requests to lichess.org go through `request_slot()` in `ingestion/lichess.py`; the cloud eval sends nothing while `export_streaming()` is true.
+- Stored moves from the Lichess cloud write castling as king-takes-rook (`e1h1`). Read a stored UCI move with `board.parse_uci` before comparing or drawing it.
 - Lichess: one request at a time, a minute's wait after a 429, a `User-Agent` with the app name and no contact details. `classical` exists as a tempo only for Lichess games.
 - `POST /api/players/{id}/import/cancel` cancels the job: the game in flight stays unanalyzed, finished work stays, the job ends as `cancelled`.
 - Progress counters are written every few seconds, including the deep pass (`deep_analyzed_positions` / `deep_total_positions`).
@@ -100,7 +103,7 @@ Conventions:
 - Query keys are `[name, playerId, ...]`; `lib/refresh.ts::invalidatePlayerData` refreshes them when a job ends.
 - Link to a game through `lib/gameLinks.ts` (`?ply=` also takes `first-error` and `opening`; pass `state.from` so Back returns). Selections on list pages live in the URL.
 - App-wide range and tempo: `components/RangeTempoFilters.tsx`.
-- Colours come from CSS variables in `index.css` via `lib/palette.ts`, not inline hex; both themes must keep 4.5:1 for text.
+- Colours come from CSS variables in `index.css` via `lib/palette.ts`, not inline hex; both themes must keep 4.5:1 for text. Board arrows and rings use the `--board-*` variables through `boardColor()`.
 - Never put an `InfoTip` inside a button or link.
 - The source of a player or game goes through `lib/provider.ts` and `usePlayerProvider`; the link to the game at its source through `components/SourceLink.tsx`. Texts name the source, not "chess.com".
 - The `evidence` of a recommendation is typed per kind in `client.ts` and pinned by `backend/tests/test_recommendation_evidence.py`; change both together.
@@ -154,7 +157,7 @@ python build.py                 # add --skip-checks to skip the checks
 ```
 The spec file (`chess_review.spec`) bundles `frontend/dist/` as `static/`, the package metadata (for the version) and lists hidden imports for `aiosqlite`, `chess.engine`, `webview.platforms.edgechromium`, etc. PyInstaller is in the `[build]` extras: `pip install -e "backend[dev,build]"`. `build.py` refuses to build when the installed package metadata does not match `pyproject.toml`; reinstall with that command after a version bump.
 
-`.github/workflows/ci.yml` runs the same checks on every push and pull request; `release.yml` runs them before building.
+`.github/workflows/ci.yml` runs the same checks on every push and pull request; `release.yml` runs them before building. The test run includes `test_browser_cache.py`, which needs Microsoft Edge (CI sets `CHESS_REVIEW_REQUIRE_EDGE=1` so a missing Edge fails instead of skipping). `python build.py --smoke` starts the packaged app against an empty database; it skips when the app is already running.
 
 ### Env overrides
 Anything in `config.py::Settings` accepts the `CHESS_REVIEW_` prefix, e.g.:

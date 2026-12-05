@@ -315,8 +315,8 @@ async def get_game(
     moves_out = []
     for m in game.moves:
         row = stored.get(m.position_before_id)
-        best_uci = row.best_move_uci if row else None
         fen_before = m.position_before.fen_key if m.position_before else None
+        best_uci = _standard_uci(fen_before, row.best_move_uci) if row else None
         line = (
             _line_san(fen_before, row.pv or row.best_move_uci)
             if row is not None and fen_before else []
@@ -415,11 +415,25 @@ def _line_san(fen: str, pv: str, max_plies: int = PV_MAX_PLIES) -> list[str]:
     out: list[str] = []
     for uci in pv.split()[:max_plies]:
         try:
-            move = chess.Move.from_uci(uci)
+            # parse_uci also reads castling as king-takes-rook ("e1h1"), the
+            # notation of the Lichess cloud evals.
+            move = board.parse_uci(uci)
         except ValueError:
             break
-        if move not in board.legal_moves:
+        if not move:  # a null move ("0000") is no move of the line
             break
         out.append(board.san(move))
         board.push(move)
     return out
+
+
+def _standard_uci(fen: str | None, uci: str | None) -> str | None:
+    """A stored move in standard UCI: castling stored as king-takes-rook
+    ("e1h1", from the Lichess cloud) becomes "e1g1"; anything that is not
+    legal in ``fen`` is returned as it is."""
+    if not fen or not uci:
+        return uci
+    try:
+        return chess.Board(fen + " 0 1").parse_uci(uci).uci()
+    except ValueError:
+        return uci

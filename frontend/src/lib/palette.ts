@@ -43,3 +43,27 @@ export function motifColor(motif: string): string {
 export function kindColor(kind: string): string {
   return `var(--kind-${kind}, var(--kind-unknown))`
 }
+
+/** Colours drawn on the chessboard (index.css, `--board-*`). */
+export type BoardColor = 'arrow-best' | 'arrow-alt' | 'arrow-alt2' | 'arrow-played' | 'answer-ring'
+
+const boardColors = new Map<BoardColor, string>()
+
+/**
+ * A board colour as its literal value. react-chessboard puts arrow colours
+ * in SVG attributes, where a `var(...)` reference is not dependable, so the
+ * variable is read from the stylesheet (once; the board looks the same in
+ * both themes). Falls back to the `var(...)` reference if it can't be read.
+ */
+export function boardColor(name: BoardColor): string {
+  const known = boardColors.get(name)
+  if (known) return known
+  let value: string
+  try {
+    value = getComputedStyle(document.documentElement).getPropertyValue(`--board-${name}`).trim()
+  } catch {
+    value = ''
+  }
+  if (value) boardColors.set(name, value)
+  return value || `var(--board-${name})`
+}

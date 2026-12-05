@@ -1,10 +1,10 @@
 import { useEffect, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { useQuery, useMutation } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, Clock, Crown, Dumbbell, Flag, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
 import {
   listGames, startImport, isApiError,
-  getAccuracyTrend, saveBookmarkedPgn,
+  getAccuracyTrend, saveBookmarkedPgn, getPracticeDaily, startPracticeDaily,
 } from '../api/client'
 import { practiceHref } from '../lib/gameLinks'
 import { setStoredPlayer, setStoredImport, getStoredImport, getStoredPlayer, clearStoredPlayer } from '../lib/storage'
@@ -17,6 +17,7 @@ import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { providerName, toProvider } from '../lib/provider'
+import { formatDueIn, streakText } from '../lib/format'
 
 export default function PlayerDashboard() {
   const { id } = useParams<{ id: string }>()
@@ -302,23 +303,7 @@ export default function PlayerDashboard() {
         </div>
       </Link>
 
-      <Link
-        to={practiceHref(id!)}
-        className="block rounded-lg p-4 border mb-3 transition-colors hover:border-indigo-500"
-        style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
-      >
-        <div className="flex items-center gap-3">
-          <Dumbbell className="w-6 h-6 text-indigo-400" strokeWidth={1.75} />
-          <div>
-            <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Practice your own mistakes
-            </p>
-            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-              Positions from your games where you went wrong, as puzzles.
-            </p>
-          </div>
-        </div>
-      </Link>
+      <PracticeCard playerId={id!} />
 
       <div className="grid grid-cols-3 gap-3 mb-8">
         <NavCard to={`/players/${id}/games`} Icon={List} label="Games" desc={`${totalGames} games`} />
@@ -482,3 +467,93 @@ function NavCard({ to, Icon, label, desc }: { to: string; Icon: LucideIcon; labe
     </Link>
   )
 }
+
+// Practice: the way in (it is not in the navigation bar). Today's 10 starts
+// from here (the set is composed on the click, then the page opens on it);
+// free practice is the link next to it.
+function PracticeCard({ playerId }: { playerId: string }) {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const daily = useQuery({
+    queryKey: ['practiceDaily', playerId],
+    queryFn: () => getPracticeDaily(playerId),
+  })
+  const start = useMutation({
+    mutationFn: () => startPracticeDaily(playerId),
+    onSuccess: (data) => {
+      queryClient.setQueryData(['practiceDaily', playerId], data)
+      navigate(practiceHref(playerId, { mode: 'today' }))
+    },
+  })
+  const d = daily.data
+  const todayHref = practiceHref(playerId, { mode: 'today' })
+  const n = d?.started ? d.items.length : (d?.available ?? 0)
+  const allDone = !!d?.started && d.done >= d.items.length
+
+  let status: ReactNode = null
+  let action: ReactNode = null
+  if (d) {
+    const streak = d.streak.longest > 0
+      ? <>Streak: <b style={{ color: 'var(--text-primary)' }}>{streakText(d.streak)}</b>{d.streak.current > 0 && !d.streak.today_done ? " · do today's set to keep it" : ''}</>
+      : "No streak yet: finish today's set to start one."
+    if (d.started && allDone) {
+      status = <>Today&apos;s set is done: {d.first_try} of {n} right at once. {streak}</>
+      action = <Link to={todayHref} className={CARD_BUTTON} style={CARD_BUTTON_STYLE}>See today&apos;s result</Link>
+    } else if (d.started) {
+      status = <>{d.done} of {n} done today. {streak}</>
+      action = <Link to={todayHref} className={CARD_PRIMARY} style={CARD_PRIMARY_STYLE}>Continue today&apos;s {n === 10 ? '10' : n}</Link>
+    } else if (n > 0) {
+      status = <>{n === 10 ? 'Ten positions' : `${n} position${n === 1 ? '' : 's'}`} ready for today. {streak}</>
+      action = (
+        <button type="button" onClick={() => start.mutate()} disabled={start.isPending}
+          className={CARD_PRIMARY} style={CARD_PRIMARY_STYLE}>
+          {start.isPending ? 'Picking positions…' : `Start today's ${n === 10 ? '10' : n}`}
+        </button>
+      )
+    } else if ((d.total ?? 0) > 0) {
+      status = <>Nothing due today{d.next_due_at ? `; the next position comes up ${formatDueIn(d.next_due_at, daily.dataUpdatedAt)}` : ''}. {streak}</>
+    }
+  }
+
+  return (
+    <section
+      className="rounded-lg p-4 border mb-3"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+      aria-labelledby="practice-card-heading"
+    >
+      <div className="flex items-center gap-3 flex-wrap">
+        <Dumbbell className="w-6 h-6 text-indigo-400 shrink-0" strokeWidth={1.75} aria-hidden />
+        <div className="flex-1 min-w-[14rem]">
+          <h2 id="practice-card-heading" className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+            Practice your own mistakes
+          </h2>
+          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+            Positions from your games where you went wrong, as puzzles.
+          </p>
+          {status && <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>{status}</p>}
+        </div>
+        <div className="flex items-center gap-3 flex-wrap">
+          {action}
+          <Link to={practiceHref(playerId, { mode: 'free' })} className="text-sm text-indigo-400 hover:text-indigo-300">
+            Free practice →
+          </Link>
+        </div>
+      </div>
+      {daily.isError && (
+        <div className="-mx-3 -mb-3 mt-2">
+          <QueryError compact message="Couldn't load today's practice set." error={daily.error} onRetry={() => daily.refetch()} />
+        </div>
+      )}
+      {start.isError && (
+        <div className="-mx-3 -mb-3 mt-2">
+          <QueryError compact message="Couldn't start today's set." error={start.error} onRetry={() => start.mutate()} />
+        </div>
+      )}
+    </section>
+  )
+}
+
+const CARD_PRIMARY = 'px-4 py-1.5 rounded text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-50'
+const CARD_PRIMARY_STYLE = { background: 'var(--accent-bg)', color: 'var(--on-accent)' }
+const CARD_BUTTON = 'px-3 py-1.5 rounded border text-sm transition-colors hover:border-indigo-500'
+const CARD_BUTTON_STYLE = { borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }

@@ -377,8 +377,22 @@ async def practice_queue(
     later = [s.due_at for _, s in scheduled if not is_due(s, now) and s.due_at is not None]
 
     picked = due[:limit]
+    return {
+        "items": await practice_items(session, [(c, s) for _, c, s in picked]),
+        "total": len(candidates),
+        "due": len(due),
+        "new": sum(1 for _, _, s in due if s.status == "new"),
+        "next_due_at": min(later).isoformat() if later else None,
+    }
+
+
+async def practice_items(
+    session: AsyncSession, picked: list[tuple[Candidate, Schedule]],
+) -> list[dict[str, Any]]:
+    """The puzzles as served to the page (with the opponent's move that led
+    to each position), in the order given."""
     previous: dict[tuple[uuid.UUID, int], tuple[str, str]] = {}
-    wanted = [(c.game_id, c.ply - 1) for _, c, _ in picked if c.ply > 1]
+    wanted = [(c.game_id, c.ply - 1) for c, _ in picked if c.ply > 1]
     if wanted:
         rows = (await session.execute(
             select(GameMove.game_id, GameMove.ply, GameMove.uci, GameMove.san).where(
@@ -387,14 +401,17 @@ async def practice_queue(
             )
         )).all()
         previous = {(r.game_id, r.ply): (r.uci, r.san) for r in rows}
+    return [_item(c, s, previous) for c, s in picked]
 
-    return {
-        "items": [_item(c, s, previous) for _, c, s in picked],
-        "total": len(candidates),
-        "due": len(due),
-        "new": sum(1 for _, _, s in due if s.status == "new"),
-        "next_due_at": min(later).isoformat() if later else None,
-    }
+
+async def scheduled_candidates(
+    session: AsyncSession, player_id: uuid.UUID, filters: Filters,
+) -> list[tuple[Candidate, Schedule]]:
+    """Every practice position within ``filters`` with its repetition
+    state, most recent game first."""
+    candidates = await practice_candidates(session, player_id, filters)
+    attempts = await _attempts_by_position(session, player_id)
+    return [(c, schedule(attempts.get(c.fen_key, []))) for c in candidates]
 
 
 async def practice_progress(session: AsyncSession, player_id: uuid.UUID) -> dict[str, Any]:

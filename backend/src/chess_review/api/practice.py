@@ -1,5 +1,6 @@
 """Practice endpoints: the next positions to practise, a check of a move,
-recording a finished attempt, and the progress so far.
+recording a finished attempt, the progress so far, and the daily set
+("Today's 10": read, start, record an outcome).
 
 The rules (which positions, the repetition schedule, when a move counts as
 right) are in ``analytics/practice.py``. Nothing here is cached: an attempt
@@ -7,6 +8,7 @@ changes the queue but not the insights cache's fingerprint.
 """
 
 import uuid
+from datetime import date
 from typing import Any, Literal
 
 import chess
@@ -15,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from chess_review.analysis.motifs import ALL_MOTIFS
+from chess_review.analytics import practice_daily
 from chess_review.analytics.common import TimeClass
 from chess_review.analytics.practice import (
     Filters,
@@ -27,7 +30,11 @@ from chess_review.api.deps import require_player
 from chess_review.api.insights import Range, _resolve_since
 from chess_review.db import get_session
 from chess_review.models import Game, PracticeAttempt
-from chess_review.schemas import PracticeAttemptRequest, PracticeCheckRequest
+from chess_review.schemas import (
+    PracticeAttemptRequest,
+    PracticeCheckRequest,
+    PracticeDailyOutcomeRequest,
+)
 
 router = APIRouter(tags=["practice"])
 
@@ -116,6 +123,73 @@ async def check_practice_move(
     return await judge_move(
         board, move, best, getattr(request.app.state, "sf_pool", None),
         engine_ok=ok, engine_note=note,
+    )
+
+
+def _with_engine(out: dict[str, Any], request: Request) -> dict[str, Any]:
+    ok, note = engine_status(request)
+    out["engine_check"] = ok
+    out["engine_note"] = note
+    return out
+
+
+@router.get("/players/{player_id}/practice/daily", dependencies=[Depends(require_player)])
+async def get_practice_daily(
+    player_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Today's set (local day of the PC) with its outcomes and the streak;
+    when it has not been started, how many positions it would hold. Never
+    composes a set (see ``analytics/practice_daily.py``)."""
+    today = practice_daily.local_day()
+    return _with_engine(
+        await practice_daily.daily_view(session, player_id, today, today=today), request,
+    )
+
+
+@router.post("/players/{player_id}/practice/daily", dependencies=[Depends(require_player)])
+async def start_practice_daily(
+    player_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Compose and store today's set if it does not exist yet, then answer
+    as the GET does. Calling it again returns the same set."""
+    today = practice_daily.local_day()
+    await practice_daily.start_daily(session, player_id, today)
+    return _with_engine(
+        await practice_daily.daily_view(session, player_id, today, today=today), request,
+    )
+
+
+@router.put(
+    "/players/{player_id}/practice/daily/items/{item_id}",
+    dependencies=[Depends(require_player)],
+)
+async def record_practice_daily_outcome(
+    player_id: uuid.UUID,
+    item_id: uuid.UUID,
+    body: PracticeDailyOutcomeRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Store how one position of a daily set went, and with it the practice
+    attempt (not for a skip). Only the first outcome counts, except that a
+    skipped position may still be done. Answers with that day's set. 404
+    when the item is not this player's."""
+    row = await practice_daily.record_outcome(
+        session, player_id, item_id,
+        outcome=body.outcome, tries=body.tries, hint_used=body.hint_used,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="No such position in your daily set.")
+    day = date.fromisoformat(row.day)
+    return _with_engine(
+        await practice_daily.daily_view(
+            session, player_id, day, today=practice_daily.local_day(),
+        ),
+        request,
     )
 
 

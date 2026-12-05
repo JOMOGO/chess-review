@@ -271,3 +271,19 @@ class PracticeAttemptRequest(BaseModel):
         if not 0 <= value <= 20:
             raise ValueError("tries must be between 0 and 20.")
         return value
+
+
+class PracticeDailyOutcomeRequest(BaseModel):
+    """``PUT /api/players/{id}/practice/daily/items/{item_id}``: how one
+    position of the daily set went."""
+
+    outcome: Literal["correct", "solved", "revealed", "skipped"]
+    tries: StrictInt
+    hint_used: StrictBool = False
+
+    @field_validator("tries")
+    @classmethod
+    def _tries_range(cls, value: int) -> int:
+        if not 0 <= value <= 20:
+            raise ValueError("tries must be between 0 and 20.")
+        return value
