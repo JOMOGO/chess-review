@@ -243,8 +243,9 @@ async def test_time_pressure_ignores_thin_buckets_and_tests_against_calm(mem_ses
                     played_at=T0 + timedelta(days=2, hours=i))
     (out,) = await rec._detect_time_pressure(mem_session, pid, since=None)
     ev = out["evidence"]
-    assert ev["worst_bucket"]["bucket"] == "<10s"
-    assert ev["reference_bucket"]["bucket"] == ">120s"
+    # time_control "180": 150 s left is 83% of the clock, 5 s is 3%.
+    assert ev["worst_bucket"]["bucket"] == "<5%"
+    assert ev["reference_bucket"]["bucket"] == ">50%"
     assert ev["z"] >= ev["z_needed"]
     assert 0 < out["volume"] < 1
 
@@ -435,6 +436,187 @@ async def test_descriptive_items_get_no_trend_chip() -> None:
 
     (out,) = await rec._run_with_trend(run, current, prior)
     assert "trend" not in out
+
+
+# --- second layer: possible patterns ------------------------------------------------------------
+
+async def _rating_games(session: AsyncSession, pid: uuid.UUID, pos: uuid.UUID,
+                        results: Sequence[str], *, opp_rating: int = 1700,
+                        start: int = 0) -> None:
+    for i, res in enumerate(results):
+        await _game(session, pid, pos, result=res, opp_rating=opp_rating,
+                    played_at=T0 + timedelta(hours=start + i))
+
+
+async def test_candidate_just_under_the_bar_is_tentative_only(mem_session: AsyncSession) -> None:
+    """0 of 12 against 1700 (Elo expects 24%): p is about 0.054 where 0.05 is
+    needed. Not a recommendation, but a possible pattern."""
+    pid, pos = await _player(mem_session)
+    await _rating_games(mem_session, pid, pos, ["loss"] * 12)
+    baseline = await rec._player_baseline(mem_session, pid, None)
+
+    # Without a sink the detector behaves exactly as before.
+    assert await rec._detect_rating_walls(mem_session, pid, baseline, since=None) == []
+
+    tentative: list[dict] = []
+    out = await rec._detect_rating_walls(mem_session, pid, baseline, since=None, tentative=tentative)
+    assert out == []
+    (item,) = tentative
+    assert item["layer"] == "tentative"
+    assert "trend" not in item
+    t = item["evidence"]["tentative"]
+    assert t["p_needed"] == pytest.approx(rec.ALPHA)
+    assert rec.ALPHA < t["p_value"] < rec.TENTATIVE_MAX_P
+    assert t["z"] < t["z_needed"] == pytest.approx(1.64, abs=0.01)
+    assert (t["sample"], t["sample_needed"]) == (12, rec.RATING_WALL_MIN_GAMES)
+    assert "Not conclusive yet: p = 0.05" in item["summary"]
+
+
+async def test_candidate_far_under_the_bar_is_in_neither_layer(mem_session: AsyncSession) -> None:
+    """2 of 12 against a 24% expectation: 7 points below, so past the effect
+    minimum, but p is about 0.4: noise, kept out of both layers."""
+    pid, pos = await _player(mem_session)
+    await _rating_games(mem_session, pid, pos, ["win"] * 2 + ["loss"] * 10)
+    baseline = await rec._player_baseline(mem_session, pid, None)
+    tentative: list[dict] = []
+    assert await rec._detect_rating_walls(
+        mem_session, pid, baseline, since=None, tentative=tentative,
+    ) == []
+    assert tentative == []
+
+
+async def test_confirmed_item_is_not_repeated_as_tentative(mem_session: AsyncSession) -> None:
+    pid, pos = await _player(mem_session)
+    await _rating_games(mem_session, pid, pos, ["loss"] * 20)
+    baseline = await rec._player_baseline(mem_session, pid, None)
+    tentative: list[dict] = []
+    (item,) = await rec._detect_rating_walls(
+        mem_session, pid, baseline, since=None, tentative=tentative,
+    )
+    assert item["id"] == "rating:1600-1800"
+    assert tentative == []
+
+
+async def test_time_pressure_reports_one_pattern_per_tempo(mem_session: AsyncSession) -> None:
+    """A 5-10% bucket just under the bar is tentative on its own; next to a
+    confirmed cliff in the same tempo it is not listed a second time."""
+    pid, pos = await _player(mem_session)
+    for i in range(12):
+        await _game(mem_session, pid, pos, user_cpl=_vary(20, i, 5), clock_ms=150_000,
+                    played_at=T0 + timedelta(hours=i))
+    # 12 s of a 180-second game is 6.7%.
+    for i in range(10):
+        await _game(mem_session, pid, pos, user_cpl=_vary(40, i, 38), clock_ms=12_000,
+                    played_at=T0 + timedelta(days=1, hours=i))
+    tentative: list[dict] = []
+    assert await rec._detect_time_pressure(mem_session, pid, since=None, tentative=tentative) == []
+    (item,) = tentative
+    assert item["id"] == "time:blitz:5-10%"
+    assert item["evidence"]["tentative"]["z"] < item["evidence"]["tentative"]["z_needed"]
+    assert "Not conclusive yet: z = " in item["summary"]
+
+    for i in range(10):
+        await _game(mem_session, pid, pos, user_cpl=_vary(150, i, 40), clock_ms=5_000,
+                    played_at=T0 + timedelta(days=2, hours=i))
+    tentative = []
+    (out,) = await rec._detect_time_pressure(mem_session, pid, since=None, tentative=tentative)
+    assert out["id"] == "time:blitz:<5%"
+    assert tentative == []
+
+
+async def test_lower_sample_minimum_stays_out_of_the_family(mem_session: AsyncSession) -> None:
+    """8 games (below the first layer's 10) can only be tentative, and do not
+    count as a test in the first layer's correction."""
+    pid, pos = await _player(mem_session)
+    await _rating_games(mem_session, pid, pos, ["loss"] * 20)
+    # 0 of 8 against equal ratings (Elo expects 50%).
+    await _rating_games(mem_session, pid, pos, ["loss"] * 8, opp_rating=1500, start=100)
+    baseline = await rec._player_baseline(mem_session, pid, None)
+    tentative: list[dict] = []
+    (item,) = await rec._detect_rating_walls(
+        mem_session, pid, baseline, since=None, tentative=tentative,
+    )
+    assert item["id"] == "rating:1600-1800"
+    assert item["evidence"]["tests_in_family"] == 1
+    (small,) = tentative
+    assert small["id"] == "rating:1400-1600"
+    t = small["evidence"]["tentative"]
+    assert t["p_value"] < rec.ALPHA      # strong, but too few games to confirm
+    assert (t["sample"], t["sample_needed"]) == (8, rec.RATING_WALL_MIN_GAMES)
+    assert "only 8 games where 10 are needed" in small["summary"]
+
+
+def test_p_needed_follows_benjamini_hochberg() -> None:
+    tests = [rec._Test(key=k, p_value=p, passes_min_effect=True) for k, p in
+             (("a", 0.03), ("b", 0.2), ("c", 0.5))]
+    assert rec._run_family(tests) == 0.0
+    # Nothing rejected among 3: the smallest p needed 0.05 / 3 (z 2.13).
+    assert rec._p_needed(tests, tests[0]) == pytest.approx(0.05 / 3)
+    info = rec._family_tentative(tests, tests[0], 29, 10)
+    assert info["z_needed"] == pytest.approx(2.13, abs=0.005)
+
+    tests = [rec._Test(key=k, p_value=p, passes_min_effect=True) for k, p in
+             (("a", 0.001), ("b", 0.04), ("c", 0.5))]
+    rec._run_family(tests)
+    assert [t.rejected for t in tests] == [True, False, False]
+    assert rec._p_needed(tests, tests[1]) == pytest.approx(0.05 * 2 / 3)
+    outside = rec._Test(key="d", p_value=0.04, passes_min_effect=True, in_family=False)
+    assert rec._p_needed(tests + [outside], outside) == pytest.approx(0.05 * 2 / 4)
+
+
+async def test_get_recommendations_returns_both_layers_apart(mem_session: AsyncSession) -> None:
+    now = datetime.now(timezone.utc)
+    pid, pos = await _player(mem_session)
+    # Current week: 0 of 12 against 1700 (tentative rating wall). Prior week:
+    # enough games for trend chips on confirmed items.
+    for i in range(12):
+        await _game(mem_session, pid, pos, result="loss", opp_rating=1700,
+                    played_at=now - timedelta(days=1, hours=i))
+    for i in range(15):
+        await _game(mem_session, pid, pos, result="win" if i % 2 else "loss",
+                    played_at=now - timedelta(days=10, hours=i))
+    out = await rec.get_recommendations(mem_session, pid, since=now - timedelta(days=7))
+    assert out["baseline"]["games"] == 12
+    ids = {r["id"] for r in out["recommendations"]}
+    tentative_ids = {r["id"] for r in out["tentative"]}
+    assert "rating:1600-1800" in tentative_ids
+    assert not ids & tentative_ids
+    assert all(r["layer"] == "confirmed" for r in out["recommendations"])
+    assert all(r["layer"] == "tentative" and "trend" not in r for r in out["tentative"])
+    assert len(out["tentative"]) <= rec.TENTATIVE_TOP_N
+    z_values = [r["evidence"]["tentative"]["z"] for r in out["tentative"]]
+    assert z_values == sorted(z_values, reverse=True)
+    assert out["totals"]["tentative_returned"] == len(out["tentative"])
+
+
+async def test_prior_period_respects_tempo(mem_session: AsyncSession) -> None:
+    now = datetime.now(timezone.utc)
+    pid, pos = await _player(mem_session)
+    for i in range(12):
+        await _game(mem_session, pid, pos, time_class="rapid",
+                    played_at=now - timedelta(days=1, hours=i))
+    # Prior week: 15 rapid games and 20 blitz games.
+    for i in range(15):
+        await _game(mem_session, pid, pos, time_class="rapid",
+                    played_at=now - timedelta(days=10, hours=i))
+    for i in range(20):
+        await _game(mem_session, pid, pos, time_class="blitz",
+                    played_at=now - timedelta(days=10, hours=i, minutes=30))
+    since = now - timedelta(days=7)
+    baseline = await rec._player_baseline(mem_session, pid, since, time_class="rapid")
+    assert baseline["games"] == 12
+    prior = await rec._prior_period(
+        mem_session, pid, rec._Period(since, None, baseline, time_class="rapid"),
+    )
+    assert prior is not None
+    assert prior.time_class == "rapid"
+    assert prior.baseline["games"] == 15
+    # Without a tempo the blitz games count too.
+    all_prior = await rec._prior_period(
+        mem_session, pid,
+        rec._Period(since, None, await rec._player_baseline(mem_session, pid, since)),
+    )
+    assert all_prior is not None and all_prior.baseline["games"] == 35
 
 
 # --- hung-piece heuristic ---------------------------------------------------------------------

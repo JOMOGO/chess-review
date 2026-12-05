@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import decided_sql
+from chess_review.analytics.common import decided_sql, time_class_filter
 from chess_review.models import EndgameReach, Game
 
 
@@ -16,6 +16,7 @@ async def get_endgame_summary(
     since: datetime | None = None,
     min_reached: int = 1,
     until: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Per-bucket counts: reached vs. converted.
 
@@ -37,6 +38,7 @@ async def get_endgame_summary(
         filters.append(Game.played_at >= since)
     if until is not None:
         filters.append(Game.played_at < until)
+    filters += time_class_filter(time_class)
 
     stmt = (
         select(
@@ -72,6 +74,7 @@ async def get_endgame_examples(
     bucket: str,
     limit: int = 20,
     since: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Recent games for one bucket. Drilldown / "show me the games I blew"."""
     filters = [
@@ -81,6 +84,7 @@ async def get_endgame_examples(
     ]
     if since:
         filters.append(Game.played_at >= since)
+    filters += time_class_filter(time_class)
 
     stmt = (
         select(

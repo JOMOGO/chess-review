@@ -5,11 +5,13 @@ import {
   getRecommendations,
   type Recommendation,
   type RecommendationAction,
+  type TentativeEvidence,
 } from '../api/client'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 
 const KIND_LABELS: Record<Recommendation['kind'], string> = {
   opening_leak: 'Opening',
@@ -58,11 +60,12 @@ const TREND_COLOR: Record<'improving' | 'worsening' | 'stable', string> = {
 export default function Recommendations() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
   const [expanded, setExpanded] = useState<string | null>(null)
 
   const query = useQuery({
-    queryKey: ['recommendations', id, range],
-    queryFn: () => getRecommendations(id!, range),
+    queryKey: ['recommendations', id, range, timeClass],
+    queryFn: () => getRecommendations(id!, range, timeClass),
     enabled: !!id,
   })
 
@@ -76,6 +79,7 @@ export default function Recommendations() {
 
   const data = query.data!
   const recs = data.recommendations
+  const tentative = data.tentative ?? []
   const baseline = data.baseline
 
   return (
@@ -90,10 +94,12 @@ export default function Recommendations() {
       </p>
 
       <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           How is this scored?
           <InfoTip>
@@ -129,73 +135,171 @@ export default function Recommendations() {
           className="rounded-lg p-6 border text-center"
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
         >
-          <p className="text-lg" style={{ color: 'var(--text-primary)' }}>
-            Nothing obviously broken in this range.
-          </p>
-          <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
-            Either your stats are tight or there aren't enough games yet to spot a
-            pattern. Try widening the range.
-          </p>
+          {tentative.length > 0 ? (
+            <>
+              <p className="text-lg" style={{ color: 'var(--text-primary)' }}>
+                No weakness is clear enough yet to be sure of.
+              </p>
+              <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
+                There are possible patterns below, but each still rests on too
+                few games to tell a real weakness from chance. More games (or a
+                wider range) will confirm or dismiss them.
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="text-lg" style={{ color: 'var(--text-primary)' }}>
+                Nothing obviously broken in this range.
+              </p>
+              <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
+                Either your stats are tight or there aren't enough games yet to spot a
+                pattern. Try widening the range.
+              </p>
+            </>
+          )}
         </div>
       ) : (
         <div className="space-y-2">
-          {recs.map((r, i) => {
-            const isOpen = expanded === r.id
-            return (
-              <div
-                key={r.id}
-                className="rounded-lg border"
-                style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
-              >
-                <button
-                  onClick={() => setExpanded(isOpen ? null : r.id)}
-                  className="w-full p-3 text-left flex items-start gap-3"
-                >
-                  <span
-                    className="mt-0.5 w-7 h-7 flex items-center justify-center rounded-full font-bold text-xs flex-shrink-0"
-                    style={{
-                      background: KIND_COLORS[r.kind] + '22',
-                      color: KIND_COLORS[r.kind],
-                    }}
-                  >
-                    {i + 1}
-                  </span>
-                  <div className="flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span
-                        className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded"
-                        style={{
-                          background: KIND_COLORS[r.kind] + '22',
-                          color: KIND_COLORS[r.kind],
-                        }}
-                      >
-                        {KIND_LABELS[r.kind]}
-                      </span>
-                      <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                        {r.title}
-                      </span>
-                    </div>
-                    <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
-                      {r.summary}
-                    </p>
-                  </div>
-                  <div className="flex flex-col items-end gap-1 self-center">
-                    <ScoreBar score={r.score} />
-                    {r.trend && <TrendChip trend={r.trend} />}
-                  </div>
-                  <span
-                    className="w-5 text-center self-center"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    {isOpen ? '▴' : '▾'}
-                  </span>
-                </button>
-                {isOpen && <RecommendationDetail rec={r} />}
-              </div>
-            )
-          })}
+          {recs.every((r) => r.descriptive) && tentative.length > 0 && (
+            // Only the description of your missed tactics is listed: say
+            // plainly that no tested weakness cleared the bar.
+            <p className="text-sm mb-2" style={{ color: 'var(--text-secondary)' }}>
+              No weakness is clear enough yet to be sure of. Below is a
+              description of your missed tactics, followed by possible patterns
+              that still rest on too few games to tell a real weakness from
+              chance.
+            </p>
+          )}
+          {recs.map((r, i) => (
+            <RecommendationCard
+              key={r.id}
+              rec={r}
+              rank={i + 1}
+              isOpen={expanded === r.id}
+              onToggle={() => setExpanded(expanded === r.id ? null : r.id)}
+            />
+          ))}
         </div>
       )}
+
+      {tentative.length > 0 && (
+        <section className="mt-8">
+          <h2 className="text-lg font-semibold mb-1" style={{ color: 'var(--text-secondary)' }}>
+            Possible patterns
+          </h2>
+          <p className="text-sm mb-3" style={{ color: 'var(--text-muted)' }}>
+            These look like weaknesses, but they rest on too few games to be
+            sure yet: they could still be chance. Each one says how far it is
+            from the bar a recommendation has to clear.
+          </p>
+          <div className="space-y-2">
+            {tentative.map((r) => (
+              <RecommendationCard
+                key={r.id}
+                rec={r}
+                tentative
+                isOpen={expanded === r.id}
+                onToggle={() => setExpanded(expanded === r.id ? null : r.id)}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  )
+}
+
+function RecommendationCard({
+  rec: r,
+  rank,
+  tentative = false,
+  isOpen,
+  onToggle,
+}: {
+  rec: Recommendation
+  rank?: number
+  tentative?: boolean
+  isOpen: boolean
+  onToggle: () => void
+}) {
+  // Tentative items reuse the card but read quieter: dashed border, muted
+  // badge, no rank and no trend chip.
+  const color = KIND_COLORS[r.kind]
+  return (
+    <div
+      className={`rounded-lg border ${tentative ? 'border-dashed' : ''}`}
+      style={{
+        background: 'var(--bg-card)',
+        borderColor: 'var(--border)',
+        opacity: tentative ? 0.85 : undefined,
+      }}
+    >
+      <button onClick={onToggle} className="w-full p-3 text-left flex items-start gap-3">
+        <span
+          className="mt-0.5 w-7 h-7 flex items-center justify-center rounded-full font-bold text-xs flex-shrink-0"
+          style={
+            tentative
+              ? { border: '1px dashed var(--border)', color: 'var(--text-muted)' }
+              : { background: color + '22', color }
+          }
+        >
+          {tentative ? '?' : rank}
+        </span>
+        <div className="flex-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded"
+              style={
+                tentative
+                  ? { background: 'var(--bg-hover)', color: 'var(--text-muted)' }
+                  : { background: color + '22', color }
+              }
+            >
+              {KIND_LABELS[r.kind]}
+            </span>
+            <span
+              className={tentative ? 'font-medium' : 'font-semibold'}
+              style={{ color: tentative ? 'var(--text-secondary)' : 'var(--text-primary)' }}
+            >
+              {r.title}
+            </span>
+          </div>
+          <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
+            {r.summary}
+          </p>
+        </div>
+        <div className="flex flex-col items-end gap-1 self-center">
+          {tentative ? <BarDistance rec={r} /> : <ScoreBar score={r.score} />}
+          {!tentative && r.trend && <TrendChip trend={r.trend} />}
+        </div>
+        <span className="w-5 text-center self-center" style={{ color: 'var(--text-muted)' }}>
+          {isOpen ? '▴' : '▾'}
+        </span>
+      </button>
+      {isOpen && <RecommendationDetail rec={r} />}
+    </div>
+  )
+}
+
+/** For a tentative item: its evidence against the bar it missed. */
+function BarDistance({ rec }: { rec: Recommendation }) {
+  const t = rec.evidence.tentative as TentativeEvidence | undefined
+  if (!t) return null
+  const tooFew = t.sample < t.sample_needed
+  return (
+    <div
+      className="flex flex-col items-end self-center min-w-[60px]"
+      title={
+        `p = ${t.p_value} (needed ${t.p_needed}); z = ${t.z} (needed ${t.z_needed}); ` +
+        `${t.sample} ${t.sample_unit} (${t.sample_needed} needed for a firm conclusion)`
+      }
+    >
+      <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+        {tooFew ? 'games' : 'z / needed'}
+      </span>
+      <span className="text-sm font-bold" style={{ color: 'var(--text-secondary)' }}>
+        {tooFew ? `${t.sample}/${t.sample_needed}` : `${t.z.toFixed(1)}/${t.z_needed.toFixed(1)}`}
+      </span>
     </div>
   )
 }
@@ -271,9 +375,9 @@ const CATALOGUE: CatalogueEntry[] = [
     kind: 'time_pressure',
     title: 'Time-pressure cliff',
     what:
-      'Your accuracy drops sharply once your clock falls below a certain threshold in a given time class.',
+      'Your accuracy drops sharply once your clock runs low in a given time class (bullet, blitz or rapid; daily games have no running clock).',
     when_triggered:
-      'Per time class, only clock buckets with at least 30 moves from 10 games take part. A bucket is flagged when its CPL is at least 1.5× the CPL in the calmest of those buckets and the difference is too large to be chance (with the bar raised for the number of buckets checked).',
+      'Moves are bucketed by the share of the starting time left (more than half, 25-50%, 10-25%, 5-10%, under 5%), so the buckets mean the same in every time control. Per time class, only buckets with at least 30 moves from 10 games take part. A bucket is flagged when its CPL is at least 1.5× the CPL in the calmest of those buckets and the difference is too large to be chance (with the bar raised for the number of buckets checked).',
     evidence:
       'Time class, the flagged bucket and the calm reference bucket (moves, games, CPL, blunder rate), the ratio and how many standard errors the gap is.',
     actions:
@@ -422,6 +526,14 @@ function Catalogue() {
           <em> severity</em> measures how big the gap is, on one scale for
           every kind (0 for the description);{' '}
           <em>volume</em> is the share of your games or moves it concerns.
+        </p>
+        <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
+          Below the recommendations, <strong>possible patterns</strong> are
+          gaps that are large enough to matter but not yet clear enough to
+          rule out chance (too few games, or just under the bar). They are
+          listed closest-to-the-bar first, never get a trend arrow, and each
+          says what it is missing. Gaps that are well within chance are not
+          shown at all.
         </p>
         <div className="space-y-3">
           {CATALOGUE.map((c) => (

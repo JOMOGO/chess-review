@@ -1,22 +1,60 @@
-"""Time pressure curve: CPL bucketed by clock remaining."""
+"""Time pressure curve: CPL bucketed by the share of the starting time left.
+
+Buckets are relative to each game's own starting time (from
+``Game.time_control``), so one set of buckets means the same thing in
+bullet, blitz and rapid: "under 10 % of your time left" is 6 seconds in a
+1-minute game and 90 seconds in a 15-minute game. Fixed-second buckets
+(the previous design) put almost every rapid move in ">120s" and left that
+bucket empty in bullet.
+
+Bucket edges (fraction of the starting time left when the move was made):
+>= 50 %, 25-50 %, 10-25 %, 5-10 %, < 5 %. Halving steps at the top, finer
+steps at the bottom where play changes fastest. On a real history of ~100
+analysed rapid games (mostly 15+10) the moves split 62 / 17 / 9 / 5 / 6 %
+over these buckets and every bucket has 20+ games, so the detector can test
+each of them; a handful of 1+0 bullet games also fills all five. An even
+finer split (for instance < 2 %) would leave the bottom bucket nearly empty
+for most players; merging 5-10 % and < 5 % would hide exactly the zone
+where time trouble starts.
+
+With an increment the clock can climb above the starting time; such moves
+are in the top bucket (it is open-ended). Daily games have no starting time
+and are not part of this analysis; games without clock data or with a
+time control that cannot be read are counted and reported, not silently
+dropped.
+"""
 
 import uuid
+from collections import Counter
 from datetime import datetime
 
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql
+from chess_review.analytics.common import capped_cpl_sql, time_class_filter
 from chess_review.analytics.stats import ClusteredMean
 from chess_review.models import Game, GameMove
+from chess_review.util.time_control import parse_time_control
 
-BUCKETS = [
-    (">120s", 120_000, None),
-    ("60-120s", 60_000, 120_000),
-    ("30-60s", 30_000, 60_000),
-    ("10-30s", 10_000, 30_000),
-    ("<10s", 0, 10_000),
+# (key, readable label, lowest fraction of the starting time left, highest).
+# The order is calmest first; the detector relies on that.
+BUCKETS: list[tuple[str, str, float, float | None]] = [
+    (">50%", "More than half of your starting time left", 0.50, None),
+    ("25-50%", "A quarter to half of your starting time left", 0.25, 0.50),
+    ("10-25%", "10-25% of your starting time left", 0.10, 0.25),
+    ("5-10%", "5-10% of your starting time left", 0.05, 0.10),
+    ("<5%", "Less than 5% of your starting time left", 0.0, 0.05),
 ]
+
+
+def bucket_index(clock_ms: int, base_seconds: int) -> int:
+    """Index into :data:`BUCKETS` for a clock reading in a game with this
+    starting time."""
+    fraction = clock_ms / (base_seconds * 1000)
+    for i, (_key, _label, low, _high) in enumerate(BUCKETS):
+        if fraction >= low:
+            return i
+    return len(BUCKETS) - 1
 
 
 async def get_time_pressure(
@@ -25,74 +63,109 @@ async def get_time_pressure(
     time_class: str = "blitz",
     since: datetime | None = None,
     until: datetime | None = None,
-) -> list[dict]:
-    """Compute CPL per time-remaining bucket for user moves.
+) -> dict:
+    """CPL per clock bucket for the user's moves in one tempo.
 
-    Besides the mean, each bucket carries ``games`` (how many games its moves
-    come from) and ``cpl_sd`` / ``cpl_se``: the per-move standard deviation
-    and the standard error of the mean with games as clusters (moves of one
-    game are not independent; see ``analytics/stats.py``).
+    Returns ``{"time_class", "buckets", "games", "skipped", "time_controls"}``:
+
+    * ``buckets``: one entry per non-empty bucket, calmest first, with
+      ``bucket`` (short key), ``label`` (readable), ``min_fraction`` /
+      ``max_fraction``, ``sample_size`` (moves), ``games`` (games the moves
+      come from), ``avg_cpl``, ``cpl_sd`` / ``cpl_se`` (per-move standard
+      deviation and the standard error of the mean with games as clusters,
+      see ``analytics/stats.py``) and ``blunder_rate``;
+    * ``games``: games that contributed moves;
+    * ``skipped``: analysed games with scored moves that could not be used,
+      split into ``no_clock`` (no clock readings) and
+      ``unknown_time_control`` (no readable starting time);
+    * ``time_controls``: the time controls of the games used, with counts.
     """
-    results = []
-
     clamped_cpl = capped_cpl_sql()
+    filters = [
+        GameMove.is_user_move.is_(True),
+        GameMove.cp_loss.isnot(None),
+        GameMove.classification.isnot(None),
+        Game.player_id == player_id,
+        Game.analyzed_at.isnot(None),
+    ]
+    filters += time_class_filter(time_class)
+    if since is not None:
+        filters.append(Game.played_at >= since)
+    if until is not None:
+        filters.append(Game.played_at < until)
 
-    for label, low, high in BUCKETS:
-        filters = [
-            GameMove.is_user_move.is_(True),
-            GameMove.cp_loss.isnot(None),
-            GameMove.clock_remaining_ms.isnot(None),
-            GameMove.classification.isnot(None),
-            Game.player_id == player_id,
-            Game.analyzed_at.isnot(None),
-            Game.time_class == time_class,
-            GameMove.clock_remaining_ms >= low,
-        ]
-        if high is not None:
-            filters.append(GameMove.clock_remaining_ms < high)
-        if since is not None:
-            filters.append(Game.played_at >= since)
-        if until is not None:
-            filters.append(Game.played_at < until)
-
-        # Per-game aggregates; the bucket's mean and its game-clustered
-        # standard error are put together in Python.
-        stmt = (
-            select(
-                GameMove.game_id,
-                func.count().label("n"),
-                func.sum(clamped_cpl).label("cpl_sum"),
-                func.sum(clamped_cpl * clamped_cpl).label("cpl_sq"),
-                func.sum(
-                    case(
-                        # Misses count as blunders for time-pressure stats.
-                        (GameMove.classification.in_(("blunder", "miss")), 1),
-                        else_=0,
-                    )
-                ).label("blunders"),
-            )
-            .join(Game, GameMove.game_id == Game.id)
-            .where(and_(*filters))
-            .group_by(GameMove.game_id)
+    rows = (await session.execute(
+        select(
+            GameMove.game_id,
+            Game.time_control,
+            GameMove.clock_remaining_ms,
+            clamped_cpl.label("cpl"),
+            # Misses count as blunders for time-pressure stats.
+            case((GameMove.classification.in_(("blunder", "miss")), 1), else_=0).label("blunder"),
         )
+        .join(Game, GameMove.game_id == Game.id)
+        .where(and_(*filters))
+    )).all()
 
-        acc = ClusteredMean()
-        blunders = 0
-        for row in (await session.execute(stmt)).all():
-            acc.add(int(row.n), float(row.cpl_sum or 0), float(row.cpl_sq or 0))
-            blunders += int(row.blunders or 0)
-        n = acc.n
-        if n == 0:
+    # Per (game, bucket): moves, CPL sum, CPL sum of squares, blunders.
+    per_game_bucket: dict[tuple[uuid.UUID, int], list[float]] = {}
+    unparsed: set[uuid.UUID] = set()
+    seen: dict[uuid.UUID, str] = {}
+    used: set[uuid.UUID] = set()
+    for r in rows:
+        seen[r.game_id] = r.time_control
+        tc = parse_time_control(r.time_control)
+        if tc is None:
+            unparsed.add(r.game_id)
             continue
+        if r.clock_remaining_ms is None:
+            continue
+        used.add(r.game_id)
+        idx = bucket_index(int(r.clock_remaining_ms), tc.base_seconds)
+        acc = per_game_bucket.setdefault((r.game_id, idx), [0, 0.0, 0.0, 0])
+        cpl = float(r.cpl)
+        acc[0] += 1
+        acc[1] += cpl
+        acc[2] += cpl * cpl
+        acc[3] += int(r.blunder)
 
-        results.append({
-            "bucket": label,
-            "sample_size": n,
-            "games": acc.games,
-            "avg_cpl": round(acc.mean, 1),
-            "cpl_sd": round(acc.sd, 1),
-            "cpl_se": round(acc.se, 2),
-            "blunder_rate": round(blunders / n, 4),
+    per_bucket: dict[int, tuple[ClusteredMean, list[int]]] = {}
+    for (_gid, idx), (n, total, total_sq, blunders) in per_game_bucket.items():
+        cm, b = per_bucket.setdefault(idx, (ClusteredMean(), [0]))
+        cm.add(int(n), total, total_sq)
+        b[0] += int(blunders)
+
+    buckets = []
+    for idx, (key, label, low, high) in enumerate(BUCKETS):
+        if idx not in per_bucket:
+            continue
+        cm, b = per_bucket[idx]
+        buckets.append({
+            "bucket": key,
+            "label": label,
+            "min_fraction": low,
+            "max_fraction": high,
+            "sample_size": cm.n,
+            "games": cm.games,
+            "avg_cpl": round(cm.mean, 1),
+            "cpl_sd": round(cm.sd, 1),
+            "cpl_se": round(cm.se, 2),
+            "blunder_rate": round(b[0] / cm.n, 4),
         })
 
-    return results
+    no_clock = len(set(seen) - used - unparsed)
+    controls = Counter(seen[g] for g in used)
+    return {
+        "time_class": time_class,
+        "buckets": buckets,
+        "games": len(used),
+        "skipped": {
+            "no_clock": no_clock,
+            "unknown_time_control": len(unparsed),
+            "total": no_clock + len(unparsed),
+        },
+        "time_controls": [
+            {"time_control": tc, "games": n}
+            for tc, n in sorted(controls.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+    }

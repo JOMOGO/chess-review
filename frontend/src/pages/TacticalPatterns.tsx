@@ -9,10 +9,11 @@ import {
   type MotifSummary,
 } from '../api/client'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import { resultIcon } from '../lib/format'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 
 const MOTIF_LABEL: Record<string, string> = {
   fork: 'Forks',
@@ -56,17 +57,18 @@ const MOTIF_COLOR: Record<string, string> = {
 export default function TacticalPatterns() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
   const [selected, setSelected] = useState<string | null>(null)
 
   const summaryQuery = useQuery({
-    queryKey: ['motifs', id, range],
-    queryFn: () => getMotifs(id!, range),
+    queryKey: ['motifs', id, range, timeClass],
+    queryFn: () => getMotifs(id!, range, timeClass),
     enabled: !!id,
   })
 
   const examplesQuery = useQuery({
-    queryKey: ['motifExamples', id, selected, range],
-    queryFn: () => getMotifExamples(id!, selected!, 20, range),
+    queryKey: ['motifExamples', id, selected, range, timeClass],
+    queryFn: () => getMotifExamples(id!, selected!, 20, range, timeClass),
     enabled: !!id && !!selected,
   })
 
@@ -92,10 +94,12 @@ export default function TacticalPatterns() {
       </p>
 
       <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           How are these detected?
           <InfoTip>

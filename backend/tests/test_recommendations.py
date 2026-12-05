@@ -185,7 +185,7 @@ async def test_analytics_functions_respect_until(mem_session: AsyncSession) -> N
     phases = await get_phase_performance(mem_session, pid, **window)
     assert [p["sample_size"] for p in phases] == [15 * 4]
     tp = await get_time_pressure(mem_session, pid, "blitz", **window)
-    assert [b["sample_size"] for b in tp] == [15 * 4]
+    assert [b["sample_size"] for b in tp["buckets"]] == [15 * 4]
     ratings = await get_rating_performance(mem_session, pid, **window)
     assert [b["games"] for b in ratings] == [15]
     endgames = await get_endgame_summary(mem_session, pid, **window)

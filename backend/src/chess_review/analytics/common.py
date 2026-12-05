@@ -5,9 +5,12 @@
 * Decided results: a game whose PGN result is ``*`` is stored with
   ``user_result == "unknown"``. It is neither a win, a draw nor a loss, so
   it is left out of win/draw/loss counts *and* of their denominators.
+* Time class (tempo): every analytics function takes an optional
+  ``time_class`` and filters with :func:`time_class_filter`. ``None`` means
+  all tempos together.
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import case, func
 
@@ -16,6 +19,21 @@ from chess_review.models import Game, GameMove
 CPL_CAP = 1000
 
 DECIDED_RESULTS = ("win", "draw", "loss")
+
+# The values chess.com puts in ``time_class`` (and so in ``Game.time_class``).
+# chess.com has no "classical": its slowest live games are "rapid".
+TimeClass = Literal["bullet", "blitz", "rapid", "daily"]
+TIME_CLASSES: tuple[TimeClass, ...] = ("bullet", "blitz", "rapid", "daily")
+# Tempos played on a running clock. Daily games have a clock per move (days),
+# so clock-based analyses (time pressure) and session/hour-based ones (tilt,
+# time of day) leave them out.
+ClockedTimeClass = Literal["bullet", "blitz", "rapid"]
+CLOCKED_TIME_CLASSES: tuple[ClockedTimeClass, ...] = ("bullet", "blitz", "rapid")
+
+
+def time_class_filter(time_class: str | None) -> list[Any]:
+    """SQL conditions restricting games to one tempo (empty list = all)."""
+    return [] if time_class is None else [Game.time_class == time_class]
 
 
 def capped_cpl(cp_loss: int) -> int:

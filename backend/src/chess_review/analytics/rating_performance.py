@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql, count_decided_sql
+from chess_review.analytics.common import capped_cpl_sql, count_decided_sql, time_class_filter
 from chess_review.models import Game, GameMove
 
 RATING_BUCKETS = [
@@ -26,8 +26,13 @@ async def get_rating_performance(
     player_id: uuid.UUID,
     since: datetime | None = None,
     until: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
-    """Win rate and accuracy bucketed by opponent rating."""
+    """Win rate and accuracy bucketed by opponent rating.
+
+    Ratings of different tempos come from different rating pools; pass a
+    ``time_class`` to keep them apart.
+    """
     results = []
 
     clamped_cpl = capped_cpl_sql()
@@ -48,6 +53,7 @@ async def get_rating_performance(
             base_filters.append(Game.played_at >= since)
         if until is not None:
             base_filters.append(Game.played_at < until)
+        base_filters += time_class_filter(time_class)
 
         row = (await session.execute(
             select(

@@ -5,12 +5,13 @@ import {
   type PhasePerformance, type PhaseExample, type TimeRange,
 } from '../api/client'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { resultIcon, resultColor } from '../lib/format'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 
 const PHASE_DESCRIPTIONS: Record<string, string> = {
   opening:
@@ -49,10 +50,11 @@ function deltaColor(delta: number): string {
 export default function PhaseDashboard() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
 
   const query = useQuery({
-    queryKey: ['phasePerformance', id, range],
-    queryFn: () => getPhasePerformance(id!, range),
+    queryKey: ['phasePerformance', id, range, timeClass],
+    queryFn: () => getPhasePerformance(id!, range, timeClass),
     enabled: !!id,
   })
 
@@ -73,10 +75,12 @@ export default function PhaseDashboard() {
       </p>
 
       <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           What is CPL?
           <InfoTip>{CPL_EXPLANATION}</InfoTip>
@@ -110,9 +114,10 @@ function PhaseColumn({
   playerId: string
   range: TimeRange
 }) {
+  const [timeClass] = useTimeClass()
   const examplesQuery = useQuery({
-    queryKey: ['phaseExamples', playerId, row.phase, range],
-    queryFn: () => getPhaseExamples(playerId, row.phase, EXAMPLES_PER_PHASE, range),
+    queryKey: ['phaseExamples', playerId, row.phase, range, timeClass],
+    queryFn: () => getPhaseExamples(playerId, row.phase, EXAMPLES_PER_PHASE, range, timeClass),
     enabled: !!playerId,
   })
 

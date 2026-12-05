@@ -4,20 +4,26 @@ import { useQuery } from '@tanstack/react-query'
 import {
   LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
 } from 'recharts'
-import { getTimePressure } from '../api/client'
+import { CLOCKED_TIME_CLASSES, getTimePressure, type ClockedTimeClass } from '../api/client'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
-
-const TIME_CLASSES = ['bullet', 'blitz', 'rapid', 'classical']
+import { useTimeClass } from '../lib/useTimeClass'
 
 export default function TimePressure() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
-  const [timeClass, setTimeClass] = useState<string>('blitz')
+  // Time pressure needs one tempo with a running clock, so this page keeps
+  // its own choice. It starts from the app-wide tempo when that is one.
+  const [globalTimeClass] = useTimeClass()
+  const [timeClass, setTimeClass] = useState<ClockedTimeClass>(() =>
+    (CLOCKED_TIME_CLASSES as string[]).includes(globalTimeClass)
+      ? (globalTimeClass as ClockedTimeClass)
+      : 'blitz',
+  )
 
   const query = useQuery({
     queryKey: ['timePressure', id, timeClass, range],
@@ -25,11 +31,12 @@ export default function TimePressure() {
     enabled: !!id,
   })
 
-  const data = query.data ?? []
-
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
   if (query.isError) return <QueryError error={query.error} />
 
+  const data = query.data?.buckets ?? []
+  const skipped = query.data?.skipped
+  const controls = query.data?.time_controls ?? []
 
   const chartData = data.map((d) => ({
     bucket: d.bucket,
@@ -45,20 +52,19 @@ export default function TimePressure() {
         Time Pressure
       </h1>
       <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
-        How your play degrades as the clock runs down, bucketed by clock remaining when you moved.
+        How your play degrades as the clock runs down, bucketed by the share of
+        your starting time you had left when you moved (so 10% is 6 seconds in
+        a 1-minute game and 90 seconds in a 15-minute game).
       </p>
 
       <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters range={range} onRangeChange={setRange} />
         <span className="text-xs uppercase tracking-wide ml-2" style={{ color: 'var(--text-muted)' }}>
-          Time class
+          Tempo
         </span>
         <select
           value={timeClass}
-          onChange={(e) => setTimeClass(e.target.value)}
+          onChange={(e) => setTimeClass(e.target.value as ClockedTimeClass)}
           className="px-2 py-1 text-xs rounded-md border"
           style={{
             background: 'var(--bg-card)',
@@ -66,7 +72,7 @@ export default function TimePressure() {
             color: 'var(--text-primary)',
           }}
         >
-          {TIME_CLASSES.map((tc) => (
+          {CLOCKED_TIME_CLASSES.map((tc) => (
             <option key={tc} value={tc}>{tc}</option>
           ))}
         </select>
@@ -75,6 +81,24 @@ export default function TimePressure() {
           <InfoTip>{CPL_EXPLANATION}</InfoTip>
         </span>
       </div>
+
+      <p className="text-xs mb-4" style={{ color: 'var(--text-muted)' }}>
+        {query.data?.games ?? 0} games
+        {controls.length > 0 &&
+          ` (${controls.map((c) => `${c.time_control}: ${c.games}`).join(', ')})`}
+        . Daily games have no running clock and are not part of this page.
+        {skipped && skipped.total > 0 && (
+          <>
+            {' '}
+            {skipped.total} analysed game{skipped.total === 1 ? '' : 's'} left out:
+            {skipped.no_clock > 0 && ` ${skipped.no_clock} without clock data`}
+            {skipped.no_clock > 0 && skipped.unknown_time_control > 0 && ','}
+            {skipped.unknown_time_control > 0 &&
+              ` ${skipped.unknown_time_control} with an unreadable time control`}
+            .
+          </>
+        )}
+      </p>
 
       {data.length === 0 ? (
         <p style={{ color: 'var(--text-muted)' }}>No data for this filter yet.</p>
@@ -86,11 +110,14 @@ export default function TimePressure() {
                 key={d.bucket}
                 className="rounded-lg p-3 text-center border"
                 style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+                title={d.label}
               >
-                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>{d.bucket}</p>
+                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  {d.bucket} left
+                </p>
                 <p className="text-xl font-bold text-indigo-400">{d.avg_cpl.toFixed(0)}</p>
                 <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {d.sample_size} moves
+                  {d.sample_size} moves · {d.games} games
                 </p>
               </div>
             ))}

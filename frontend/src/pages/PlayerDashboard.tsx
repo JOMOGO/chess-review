@@ -8,14 +8,16 @@ import {
 } from '../api/client'
 import { setStoredPlayer, setStoredImport, getStoredImport, onImportChanged } from '../lib/storage'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 import { colorIcon, resultIcon, resultLabel } from '../lib/format'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import { CPL_EXPLANATION } from '../lib/explanations'
 
 export default function PlayerDashboard() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
 
   // Follows the stored import live: the toast clears it when the job ends,
   // and Force import must become clickable again at that moment.
@@ -41,8 +43,8 @@ export default function PlayerDashboard() {
   })
 
   const trendQuery = useQuery({
-    queryKey: ['accuracyTrend', id, range],
-    queryFn: () => getAccuracyTrend(id!, undefined, range),
+    queryKey: ['accuracyTrend', id, range, timeClass],
+    queryFn: () => getAccuracyTrend(id!, timeClass, range),
     enabled: !!id,
   })
 
@@ -107,10 +109,12 @@ export default function PlayerDashboard() {
       </div>
 
       <div className="mb-4 flex items-center gap-3 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
@@ -143,10 +147,13 @@ export default function PlayerDashboard() {
         <SummaryCard
           label="Analyzed games"
           value={
-            totalGames > 0 && totalGames !== trend.length
+            // The total is over every tempo; next to a single-tempo count it
+            // would read as "most games are not analysed".
+            timeClass === 'all' && totalGames > 0 && totalGames !== trend.length
               ? `${trend.length} / ${totalGames}`
               : trend.length
           }
+          sub={timeClass === 'all' ? undefined : `${timeClass} only`}
           info={
             <>
               The first number is how many games had enough user moves to

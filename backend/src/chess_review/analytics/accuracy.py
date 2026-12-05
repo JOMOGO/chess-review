@@ -14,7 +14,7 @@ from datetime import datetime
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl
+from chess_review.analytics.common import capped_cpl, time_class_filter
 from chess_review.models import Game, GameMove
 
 
@@ -174,8 +174,7 @@ async def get_accuracy_trend(
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
     ]
-    if time_class:
-        filters.append(Game.time_class == time_class)
+    filters += time_class_filter(time_class)
     if since is not None:
         filters.append(Game.played_at >= since)
 

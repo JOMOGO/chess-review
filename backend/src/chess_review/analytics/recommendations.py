@@ -28,8 +28,10 @@ from chess_review.analytics.accuracy import compute_game_accuracy
 from chess_review.analytics.common import (
     capped_cpl,
     capped_cpl_sql,
+    CLOCKED_TIME_CLASSES,
     count_decided_sql,
     decided_sql,
+    time_class_filter,
 )
 from chess_review.analytics.openings_winrate import get_opening_stats
 from chess_review.analytics.phase_split import get_phase_performance
@@ -219,17 +221,63 @@ PHASE_VS_PEER_MIN_RATIO = 1.15  # your CPL >= 1.15x theirs
 # Top-N returned to the page
 TOP_N = 12
 
+# --- Second layer: possible patterns ------------------------------------------
+#
+# Everything above defines the first layer (confirmed recommendations) and is
+# not touched by what follows. With a few hundred games that layer is often
+# nearly empty: a real but moderate leak needs more games than the player has
+# to clear the corrected bar. The second layer shows what the first layer
+# turned down *only because the test fell short*, clearly marked as tentative:
+#
+# * the candidate meets the detector's minimum effect (the same one as in the
+#   first layer: a 10-point score gap, a 1.25x CPL ratio, ...);
+# * it meets a minimum sample: the first layer's own minimum, or a lower one
+#   (the *_TENTATIVE_MIN_* constants) for detectors whose test works on counts
+#   (score / proportion tests with a continuity correction stay honest on
+#   small samples). Tests on means keep their minimum: below
+#   MIN_GAMES_FOR_CPL_TEST games a clustered standard error, and therefore a
+#   p-value, is not worth reporting. A group below the first layer's minimum
+#   is never added to the first layer's BH family (that would change the
+#   first layer); its p-value is judged on its own;
+# * its *uncorrected* one-sided p-value is below TENTATIVE_MAX_P = 0.10 (z >=
+#   1.28: the gap is at least 1.28 standard errors). That is the noise floor.
+#   0.20 (z >= 0.84) was considered and rejected: it lets in 0 out of 3 in an
+#   opening against a 46% baseline (p = 0.15) and 0 out of 6 against a 24%
+#   rating expectation (p = 0.18), outcomes that happen by chance about once
+#   in six or seven tries, i.e. exactly the noise this layer must keep out.
+#   Under pure chance about 1 in 10 tested groups still passes 0.10, which is
+#   why the effect minimum, the sample minimum and the small cap
+#   (TENTATIVE_TOP_N) stay in place. For the two-sided colour test the
+#   floor is p < 0.20 two-sided, the same 0.10 on the observed side.
+#
+# Each tentative item has the same shape as a recommendation plus
+# ``layer: "tentative"`` and ``evidence.tentative``: its p-value and z, the
+# p-value and z the first layer would have needed (given the other tests in
+# its family), and its sample against the first layer's minimum. Tentative
+# items never get a trend chip and are ranked by the strength of their
+# evidence, z (closest to the bar first; z rather than p because the colour
+# test is two-sided): ranking them by severity would put the smallest, most
+# extreme samples on top, the least reliable ones.
+TENTATIVE_MAX_P = 0.10
+TENTATIVE_TOP_N = 5
+RATING_WALL_TENTATIVE_MIN_GAMES = 6
+COLOR_TENTATIVE_MIN_GAMES = 6
+BLUNDER_PATTERN_TENTATIVE_MIN_BLUNDERS = 12
+
 
 # --- Helpers ----------------------------------------------------------------
 
-def _window(since: datetime | None, until: datetime | None) -> list:
-    """``played_at`` filters for the half-open period ``[since, until)``."""
+def _window(
+    since: datetime | None, until: datetime | None, time_class: str | None = None,
+) -> list:
+    """Game filters for the half-open period ``[since, until)`` and, when
+    given, one tempo."""
     out = []
     if since is not None:
         out.append(Game.played_at >= since)
     if until is not None:
         out.append(Game.played_at < until)
-    return out
+    return out + time_class_filter(time_class)
 
 
 def _clamp01(x: float) -> float:
@@ -253,6 +301,11 @@ def _severity(effect: float) -> float:
 
 def _share(part: float, whole: float) -> float:
     return _clamp01(part / whole) if whole > 0 else 0.0
+
+
+def _lc(label: str) -> str:
+    """A capitalised label for use mid-sentence."""
+    return label[:1].lower() + label[1:]
 
 
 def _result_points(user_result: str | None) -> float | None:
@@ -279,10 +332,11 @@ async def _player_baseline(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
 ) -> dict:
     """Player-wide baseline: total games, accuracy, CPL, blunder rate."""
     game_filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
-    game_filters += _window(since, until)
+    game_filters += _window(since, until, time_class)
 
     games = (await session.execute(
         select(Game.id).where(and_(*game_filters))
@@ -338,11 +392,12 @@ async def _score_baseline(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None,
+    time_class: str | None = None,
 ) -> tuple[int, float]:
     """Number of analysed games with a result, and the points scored in them
     (win 1, draw 1/2)."""
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None), decided_sql()]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
     row = (await session.execute(
         select(
             func.count().label("n"),
@@ -358,9 +413,10 @@ async def _analyzed_game_count(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None,
+    time_class: str | None = None,
 ) -> int:
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
     return int((await session.execute(
         select(func.count()).select_from(Game).where(and_(*filters))
     )).scalar_one())
@@ -381,11 +437,12 @@ async def _color_split(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
 ) -> dict[str, dict]:
     """Win rate + clamped avg CPL split by user_color."""
     clamped_cpl = capped_cpl_sql()
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
 
     rows = (await session.execute(
         select(
@@ -484,21 +541,124 @@ _OPENING_STUDIES_URL = "https://lichess.org/study/topic/Opening/hot"
 
 @dataclass
 class _Test:
-    """One hypothesis test inside a detector family."""
+    """One hypothesis test inside a detector family.
+
+    ``in_family`` is False for a group that only meets the second layer's
+    (lower) sample minimum: it is left out of the BH family and can only
+    ever become a tentative item.
+    """
 
     key: Any
     p_value: float
     passes_min_effect: bool
+    in_family: bool = True
     rejected: bool = False
 
 
 def _run_family(tests: list[_Test]) -> float:
-    """Benjamini-Hochberg over a detector family; marks ``rejected`` and
-    returns the per-test level used (0.0 if nothing was rejected)."""
-    flags, level = benjamini_hochberg([t.p_value for t in tests], ALPHA)
-    for t, flag in zip(tests, flags):
+    """Benjamini-Hochberg over a detector family (the ``in_family`` tests);
+    marks ``rejected`` and returns the per-test level used (0.0 if nothing
+    was rejected)."""
+    family = [t for t in tests if t.in_family]
+    flags, level = benjamini_hochberg([t.p_value for t in family], ALPHA)
+    for t, flag in zip(family, flags):
         t.rejected = flag
     return level
+
+
+def _is_confirmed(t: _Test) -> bool:
+    return t.rejected and t.passes_min_effect
+
+
+def _is_tentative(t: _Test) -> bool:
+    """Turned down by the test only: big enough, enough data for the second
+    layer, and above the noise floor."""
+    return not _is_confirmed(t) and t.passes_min_effect and t.p_value < TENTATIVE_MAX_P
+
+
+def _p_needed(tests: list[_Test], t: _Test) -> float:
+    """The p-value ``t`` would have needed for BH to accept it, the other
+    tests unchanged.
+
+    With R rejections among m family tests, a not-rejected test is rejected
+    exactly when its p-value is at most ALPHA * (R + 1) / m (it would become
+    the (R+1)-th smallest). A test outside the family is judged as if it had
+    been added to it (m + 1 tests).
+    """
+    family = [x for x in tests if x.in_family]
+    m = len(family) + (0 if t.in_family else 1)
+    r = sum(1 for x in family if x.rejected)
+    return ALPHA * (r + 1) / max(m, 1)
+
+
+def _tentative_evidence(
+    *,
+    p_value: float,
+    p_needed: float,
+    sample: int,
+    sample_needed: int,
+    unit: str = "games",
+    tests_in_family: int = 1,
+    two_sided: bool = False,
+) -> dict:
+    """How far a tentative candidate is from the first layer's bar."""
+    def z_of(p: float) -> float:
+        p = min(max(p, 1e-12), 1 - 1e-12)
+        return z_for_one_sided(p / 2 if two_sided else p)
+
+    return {
+        "p_value": round(p_value, 4),
+        "p_needed": round(p_needed, 4),
+        "z": round(z_of(p_value), 2),
+        "z_needed": round(z_of(p_needed), 2),
+        "two_sided": two_sided,
+        "sample": sample,
+        "sample_needed": sample_needed,
+        "sample_unit": unit,
+        "tests_in_family": tests_in_family,
+        "noise_floor_p": 2 * TENTATIVE_MAX_P if two_sided else TENTATIVE_MAX_P,
+    }
+
+
+def _tentative_note(info: dict, use_z: bool) -> str:
+    """One plain sentence for the summary: what is missing."""
+    unit = info["sample_unit"]
+    if info["sample"] < info["sample_needed"]:
+        return (
+            f" Not conclusive yet: only {info['sample']} {unit} where "
+            f"{info['sample_needed']} are needed for a firm conclusion "
+            f"(p = {info['p_value']:.2f})."
+        )
+    checks = (
+        f", {info['tests_in_family']} checks" if info["tests_in_family"] > 1 else ""
+    )
+    if use_z:
+        bar = f"z = {info['z']:.2f} where {info['z_needed']:.2f} is needed{checks}"
+    else:
+        bar = f"p = {info['p_value']:.3f} where {info['p_needed']:.3f} is needed{checks}"
+    return f" Not conclusive yet: {bar}, over {info['sample']} {unit}."
+
+
+def _as_tentative(item: dict, info: dict, *, use_z: bool = False) -> dict:
+    item["layer"] = "tentative"
+    item["evidence"]["tentative"] = info
+    item["summary"] += _tentative_note(info, use_z)
+    item.pop("trend", None)
+    return item
+
+
+def _family_tentative(
+    tests: list[_Test], t: _Test, sample: int, sample_needed: int, unit: str = "games",
+) -> dict:
+    """``_tentative_evidence`` for a test inside a (BH) family."""
+    return _tentative_evidence(
+        p_value=t.p_value,
+        p_needed=_p_needed(tests, t),
+        sample=sample,
+        sample_needed=sample_needed,
+        unit=unit,
+        tests_in_family=sum(1 for x in tests if x.in_family),
+    )
 
 
 async def _opening_cpl(
@@ -506,6 +666,7 @@ async def _opening_cpl(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None,
+    time_class: str | None = None,
 ) -> dict[tuple[str | None, str, str], ClusteredMean]:
     """User CPL per (eco, opening, colour), clustered by game. Same games as
     ``get_opening_stats``' CPL column."""
@@ -516,7 +677,7 @@ async def _opening_cpl(
         GameMove.is_user_move.is_(True),
         GameMove.cp_loss.isnot(None),
     ]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
     rows = (await session.execute(
         select(Game.eco, Game.opening_name, Game.user_color, *_cpl_aggregates())
         .join(GameMove, GameMove.game_id == Game.id)
@@ -540,12 +701,15 @@ async def _opening_family(
     *,
     min_games: int,
     max_games: int | None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Test every opening (eco, name, colour) with ``min_games <= games <
     max_games`` decided games against the player's own baseline score and
     baseline CPL, as one BH family. Returns the flagged openings with their
-    statistics."""
-    n_all, points_all = await _score_baseline(session, player_id, since, until)
+    statistics: ``layer`` "confirmed" when an arm passes the corrected test,
+    else "tentative" (with ``tentative`` evidence) when an arm qualifies for
+    the second layer."""
+    n_all, points_all = await _score_baseline(session, player_id, since, until, time_class)
     if n_all == 0:
         return []
     base_score = points_all / n_all
@@ -554,12 +718,13 @@ async def _opening_family(
 
     stats = await get_opening_stats(
         session, player_id, min_games=min_games, since=since, until=until,
+        time_class=time_class,
     )
     stats = [
         o for o in stats
         if o["opening_name"] and (max_games is None or o["games"] < max_games)
     ]
-    cpl_by_group = await _opening_cpl(session, player_id, since, until)
+    cpl_by_group = await _opening_cpl(session, player_id, since, until, time_class)
 
     tests: list[_Test] = []
     for o in stats:
@@ -581,14 +746,24 @@ async def _opening_family(
             ))
     level = _run_family(tests)
     z_crit = _corrected_z(level)
-    flagged = {t.key for t in tests if t.rejected and t.passes_min_effect}
+    by_key = {t.key: t for t in tests}
 
     out: list[dict] = []
     for o in stats:
-        score_hit = (id(o), "score") in flagged
-        cpl_hit = (id(o), "cpl") in flagged
-        if not (score_hit or cpl_hit):
+        arms = {
+            arm: by_key[(id(o), arm)] for arm in ("score", "cpl") if (id(o), arm) in by_key
+        }
+        hits = {arm for arm, t in arms.items() if _is_confirmed(t)}
+        layer = "confirmed"
+        if not hits:
+            # Second layer only when no arm is confirmed, so an opening is
+            # never in both layers.
+            hits = {arm for arm, t in arms.items() if _is_tentative(t)}
+            layer = "tentative"
+        if not hits:
             continue
+        score_hit = "score" in hits
+        cpl_hit = "cpl" in hits
         n = o["games"]
         points = o["wins"] + 0.5 * o["draws"]
         cm = cpl_by_group.get((o["eco"], o["opening_name"], o["color"]))
@@ -601,8 +776,15 @@ async def _opening_family(
             round((cm.mean - base_cpl) / cm.se, 2)
             if cm is not None and cm.se > 0 and base_cpl > 0 else None
         )
+        tentative = None
+        if layer == "tentative":
+            closest = min((arms[a] for a in hits), key=lambda t: t.p_value)
+            tentative = _family_tentative(tests, closest, n, min_games)
+            tentative["arm"] = closest.key[1]
         out.append({
             "opening": o,
+            "layer": layer,
+            "tentative": tentative,
             "score_hit": score_hit,
             "cpl_hit": cpl_hit,
             "severity": _severity(max(effects)),
@@ -658,20 +840,25 @@ async def _detect_opening_leaks(
     total_games: int,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Openings (>= 5 games) where you score clearly below your own overall
-    score, or play clearly less accurately than your own overall CPL."""
+    score, or play clearly less accurately than your own overall CPL.
+
+    Returns the confirmed items; second-layer items are appended to
+    ``tentative`` when a list is given (as for every detector)."""
     if total_games == 0:
         return []
     items = await _opening_family(
         session, player_id, baseline, since, until,
-        min_games=MIN_GAMES_FOR_OPENING_LEAK, max_games=None,
+        min_games=MIN_GAMES_FOR_OPENING_LEAK, max_games=None, time_class=time_class,
     )
     out: list[dict] = []
     for it in items:
         o = it["opening"]
         severity, volume = it["severity"], it["volume"]
-        out.append({
+        item = {
             "id": f"opening:{o['opening_name']}:{o['color']}",
             "kind": "opening_leak",
             "title": f"Leak in {o['opening_name']} as {o['color']}",
@@ -693,9 +880,20 @@ async def _detect_opening_leaks(
                     "external": True,
                 },
             ],
-        })
+        }
+        _route(item, it, out, tentative)
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
+
+
+def _route(item: dict, it: dict, out: list[dict], tentative: list[dict] | None) -> None:
+    """Put an opening-family item in the confirmed list or, marked, in the
+    tentative sink."""
+    if it["layer"] == "confirmed":
+        out.append(item)
+    elif tentative is not None:
+        use_z = it["tentative"].get("arm") == "cpl"
+        tentative.append(_as_tentative(item, it["tentative"], use_z=use_z))
 
 
 async def _detect_anti_repertoire(
@@ -705,6 +903,8 @@ async def _detect_anti_repertoire(
     since: datetime | None,
     skip_keys: set[str],
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Openings you have met only 3-4 times but score badly in.
 
@@ -716,6 +916,7 @@ async def _detect_anti_repertoire(
     items = await _opening_family(
         session, player_id, baseline, since, until,
         min_games=ANTI_REP_MIN_GAMES, max_games=MIN_GAMES_FOR_OPENING_LEAK,
+        time_class=time_class,
     )
     out: list[dict] = []
     for it in items:
@@ -724,11 +925,15 @@ async def _detect_anti_repertoire(
         if key in skip_keys:
             continue
         severity, volume = it["severity"], it["volume"]
-        out.append({
+        prefix = (
+            "Only a few games, but clearly bad. " if it["layer"] == "confirmed"
+            else "Only a few games. "
+        )
+        item = {
             "id": f"anti_repertoire:{key}",
             "kind": "anti_repertoire",
             "title": f"Unprepared line: {o['opening_name']} as {o['color']}",
-            "summary": _opening_summary(it, prefix="Only a few games, but clearly bad. "),
+            "summary": _opening_summary(it, prefix=prefix),
             "score": _score(severity, volume),
             "severity": round(severity, 3),
             "volume": round(volume, 3),
@@ -746,7 +951,8 @@ async def _detect_anti_repertoire(
                     "href": f"/players/{player_id}/opening-stats",
                 },
             ],
-        })
+        }
+        _route(item, it, out, tentative)
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
@@ -759,6 +965,7 @@ async def _phase_cpl_rows(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None,
+    time_class: str | None = None,
 ) -> list[_PhaseRow]:
     """CPL aggregates per (game, phase, is_user_move): ``(game_id, phase,
     is_user, n, sum, sum of squares)``. Same moves as
@@ -770,7 +977,7 @@ async def _phase_cpl_rows(
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
     ]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
     rows = (await session.execute(
         select(GameMove.game_id, GameMove.phase, GameMove.is_user_move, *_cpl_aggregates())
         .join(Game, GameMove.game_id == Game.id)
@@ -811,12 +1018,16 @@ async def _detect_phase_weakness(
     baseline: dict,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """A phase where your CPL is clearly higher than in your other phases."""
     if baseline["avg_cpl"] == 0:
         return []
-    phases = await get_phase_performance(session, player_id, since, until=until)
-    rows = await _phase_cpl_rows(session, player_id, since, until)
+    phases = await get_phase_performance(
+        session, player_id, since, until=until, time_class=time_class,
+    )
+    rows = await _phase_cpl_rows(session, player_id, since, until, time_class)
     total_moves = sum(r[3] for r in rows if r[2])
 
     tests: list[_Test] = []
@@ -837,7 +1048,8 @@ async def _detect_phase_weakness(
     by_phase = {p["phase"]: p for p in phases}
     out: list[dict] = []
     for t in tests:
-        if not (t.rejected and t.passes_min_effect):
+        confirmed = _is_confirmed(t)
+        if not (confirmed or (tentative is not None and _is_tentative(t))):
             continue
         ph = t.key
         s = stats[ph]
@@ -847,7 +1059,7 @@ async def _detect_phase_weakness(
         volume = _share(cm.n, total_moves)
         theme = _PHASE_THEME.get(ph, "middlegame")
         ratio = cm.mean / rest.mean
-        out.append({
+        item = {
             "id": f"phase:{ph}",
             "kind": "phase_weakness",
             "title": f"{ph.capitalize()} is your weak phase",
@@ -887,7 +1099,12 @@ async def _detect_phase_weakness(
                     "href": f"/players/{player_id}/phases",
                 },
             ],
-        })
+        }
+        if confirmed:
+            out.append(item)
+        elif tentative is not None:
+            info = _family_tentative(tests, t, cm.games, MIN_GAMES_FOR_CPL_TEST)
+            tentative.append(_as_tentative(item, info, use_z=True))
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
@@ -897,19 +1114,27 @@ async def _detect_time_pressure(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Per time class: a clock bucket whose CPL is clearly higher than in the
     calmest bucket that has enough data.
 
+    Buckets are shares of the starting time left (``analytics/time_pressure``).
     The calmest qualifying bucket is the reference (not the best one: picking
     the best and the worst bucket out of five both stretch the gap by
     chance). Each other qualifying bucket is tested against it; all buckets
-    of all time classes form one BH family.
+    of all time classes form one BH family. Daily games have no running
+    clock and are not part of it (a ``time_class`` of "daily" gives nothing).
     """
     per_tc: dict[str, list[dict]] = {}
     total_moves = 0
-    for tc in ("blitz", "rapid", "bullet", "classical"):
-        buckets = await get_time_pressure(session, player_id, tc, since=since, until=until)
+    classes: list[str] = [
+        c for c in CLOCKED_TIME_CLASSES if time_class is None or c == time_class
+    ]
+    for tc in classes:
+        tp = await get_time_pressure(session, player_id, tc, since=since, until=until)
+        buckets = tp["buckets"]
         total_moves += sum(b["sample_size"] for b in buckets)
         eligible = [
             b for b in buckets
@@ -935,31 +1160,36 @@ async def _detect_time_pressure(
             ))
     level = _run_family(tests)
 
-    worst_by_tc: dict[str, tuple[float, dict]] = {}
+    # One item per time class: its worst confirmed bucket or, when none is
+    # confirmed, its worst tentative bucket (never both for one class).
+    worst_by_tc: dict[str, tuple[bool, float, dict, _Test]] = {}
     for t in tests:
-        if not (t.rejected and t.passes_min_effect):
+        confirmed = _is_confirmed(t)
+        if not (confirmed or _is_tentative(t)):
             continue
         tc = t.key[0]
         i = info[t.key]
         d = cohens_d(i["diff"], i["bucket"]["cpl_sd"], i["ref"]["cpl_sd"])
-        if tc not in worst_by_tc or d > worst_by_tc[tc][0]:
-            worst_by_tc[tc] = (d, i)
+        if tc not in worst_by_tc or (confirmed, d) > worst_by_tc[tc][:2]:
+            worst_by_tc[tc] = (confirmed, d, i, t)
 
     out: list[dict] = []
-    for tc, (d, i) in worst_by_tc.items():
+    for tc, (confirmed, d, i, t) in worst_by_tc.items():
+        if not confirmed and tentative is None:
+            continue
         worst, ref = i["bucket"], i["ref"]
         ratio = worst["avg_cpl"] / ref["avg_cpl"]
         severity = _severity(d)
         volume = _share(worst["sample_size"], total_moves)
-        out.append({
+        item = {
             "id": f"time:{tc}:{worst['bucket']}",
             "kind": "time_pressure",
-            "title": f"You collapse under {worst['bucket']} in {tc}",
+            "title": f"You collapse with {_lc(worst['label'])} in {tc}",
             "summary": (
-                f"CPL jumps to {worst['avg_cpl']:.0f} with {worst['bucket']} on the "
-                f"clock (vs {ref['avg_cpl']:.0f} with {ref['bucket']}, {ratio:.1f}x "
-                f"worse) over {worst['sample_size']} moves from {worst['games']} games. "
-                f"Blunder rate {worst['blunder_rate'] * 100:.1f}%."
+                f"CPL jumps to {worst['avg_cpl']:.0f} with {_lc(worst['label'])} "
+                f"(vs {ref['avg_cpl']:.0f} with {_lc(ref['label'])}, "
+                f"{ratio:.1f}x worse) over {worst['sample_size']} moves from "
+                f"{worst['games']} games. Blunder rate {worst['blunder_rate'] * 100:.1f}%."
             ),
             "score": _score(severity, volume),
             "severity": round(severity, 3),
@@ -977,7 +1207,7 @@ async def _detect_time_pressure(
             "actions": [
                 {
                     "kind": "play_slower",
-                    "label": "Try a slower time control (rapid)",
+                    "label": _SLOWER_CONTROL.get(tc, "Try a slower time control"),
                 },
                 {
                     "kind": "puzzle_theme",
@@ -991,9 +1221,21 @@ async def _detect_time_pressure(
                     "href": f"/players/{player_id}/time",
                 },
             ],
-        })
+        }
+        if confirmed:
+            out.append(item)
+        elif tentative is not None:
+            info_t = _family_tentative(tests, t, worst["games"], MIN_GAMES_FOR_CPL_TEST)
+            tentative.append(_as_tentative(item, info_t, use_z=True))
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
+
+
+_SLOWER_CONTROL = {
+    "bullet": "Try a slower time control (blitz)",
+    "blitz": "Try a slower time control (rapid)",
+    "rapid": "Try a longer rapid control (for example 30 minutes)",
+}
 
 
 def _rating_bucket(rating: int) -> tuple[str, int, int] | None:
@@ -1009,6 +1251,8 @@ async def _detect_rating_walls(
     baseline: dict,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Opponent-rating buckets where you score clearly below what the two
     ratings predict.
@@ -1026,7 +1270,7 @@ async def _detect_rating_walls(
         Game.white_rating.isnot(None),
         Game.black_rating.isnot(None),
     ]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
     games = (await session.execute(
         select(Game.id, Game.user_color, Game.white_rating, Game.black_rating, Game.user_result)
         .where(and_(*filters))
@@ -1070,21 +1314,25 @@ async def _detect_rating_walls(
     total_games = sum(b["games"] for b in buckets.values())
     tests: list[_Test] = []
     for label, b in buckets.items():
-        if b["games"] < RATING_WALL_MIN_GAMES:
+        if b["games"] < RATING_WALL_TENTATIVE_MIN_GAMES:
             continue
         exp_rate = b["expected"] / b["games"]
         z = proportion_score_test(b["points"], b["games"], exp_rate)
         tests.append(_Test(
             key=label, p_value=p_lower(z),
             passes_min_effect=exp_rate - b["points"] / b["games"] >= RATING_WALL_MIN_GAP,
+            # 6-9 games: second layer only, outside the family.
+            in_family=b["games"] >= RATING_WALL_MIN_GAMES,
         ))
     level = _run_family(tests)
     z_crit = _corrected_z(level)
+    family_size = sum(1 for t in tests if t.in_family)
 
     base_cpl = max(baseline["avg_cpl"], 5.0)
     out: list[dict] = []
     for t in tests:
-        if not (t.rejected and t.passes_min_effect):
+        confirmed = _is_confirmed(t)
+        if not (confirmed or (tentative is not None and _is_tentative(t))):
             continue
         b = buckets[t.key]
         n = b["games"]
@@ -1129,7 +1377,7 @@ async def _detect_rating_walls(
         severity = _severity(cohens_h(exp_rate, score_rate))
         volume = _share(n, total_games)
         lo, hi = wilson_interval(b["points"], n, z_crit)
-        out.append({
+        item = {
             "id": f"rating:{b['label']}",
             "kind": "rating_wall",
             "title": f"Opponents rated {b['label']} score better against you than their rating predicts",
@@ -1151,7 +1399,7 @@ async def _detect_rating_walls(
                 "expected_points": round(b["expected"], 2),
                 "score_ci": [round(lo, 3), round(hi, 3)],
                 "ci_confidence": _confidence(level),
-                "tests_in_family": len(tests),
+                "tests_in_family": family_size,
                 "avg_own_rating": round(b["own_sum"] / n),
                 "avg_opponent_rating": round(b["opp_sum"] / n),
                 "avg_cpl": round(avg_cpl, 1),
@@ -1159,7 +1407,12 @@ async def _detect_rating_walls(
                 "mode": mode,
             },
             "actions": actions,
-        })
+        }
+        if confirmed:
+            out.append(item)
+        elif tentative is not None:
+            info = _family_tentative(tests, t, n, RATING_WALL_MIN_GAMES)
+            tentative.append(_as_tentative(item, info))
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
 
@@ -1169,21 +1422,29 @@ async def _detect_color_asymmetry(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """A clear score gap between your white and your black games
     (two-proportion test on the score, two-sided)."""
-    by = await _color_split(session, player_id, since, until)
+    by = await _color_split(session, player_id, since, until, time_class)
     if "white" not in by or "black" not in by:
         return []
     w, b = by["white"], by["black"]
-    if w["games"] < COLOR_MIN_GAMES or b["games"] < COLOR_MIN_GAMES:
+    fewest = min(w["games"], b["games"])
+    if fewest < COLOR_TENTATIVE_MIN_GAMES:
         return []
 
     w_points = w["wins"] + 0.5 * w["draws"]
     b_points = b["wins"] + 0.5 * b["draws"]
     diff, z = two_proportion_z(w_points, w["games"], b_points, b["games"])
     p = p_two_sided(z)
-    if p >= ALPHA or abs(diff) < COLOR_MIN_GAP:
+    if abs(diff) < COLOR_MIN_GAP:
+        return []
+    confirmed = fewest >= COLOR_MIN_GAMES and p < ALPHA
+    # Second layer: two-sided floor 2 * TENTATIVE_MAX_P (the same one-sided
+    # 0.10 on the side the gap is on).
+    if not confirmed and (tentative is None or p >= 2 * TENTATIVE_MAX_P):
         return []
 
     weaker = "white" if diff < 0 else "black"
@@ -1194,7 +1455,7 @@ async def _detect_color_asymmetry(
     volume = _share(by[weaker]["games"], w["games"] + b["games"])
     gap = abs(diff) * 100
 
-    return [{
+    item = {
         "id": f"color:{weaker}",
         "kind": "color_asymmetry",
         "title": f"Your {weaker} repertoire is underperforming",
@@ -1228,7 +1489,16 @@ async def _detect_color_asymmetry(
                 "href": f"/players/{player_id}/games?color={weaker}",
             },
         ],
-    }]
+    }
+    if confirmed:
+        return [item]
+    if tentative is not None:
+        info = _tentative_evidence(
+            p_value=p, p_needed=ALPHA, sample=fewest, sample_needed=COLOR_MIN_GAMES,
+            unit="games per colour", two_sided=True,
+        )
+        tentative.append(_as_tentative(item, info))
+    return []
 
 
 async def _detect_missed_wins(
@@ -1236,6 +1506,8 @@ async def _detect_missed_wins(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Games where the user held a won position and failed to convert.
 
@@ -1245,7 +1517,7 @@ async def _detect_missed_wins(
     around the conversion rate lies below ``MISSED_WINS_FLOOR``.
     """
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None), decided_sql()]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
 
     rows = (await session.execute(
         select(Game.id, Game.user_color, Game.user_result, Game.played_at)
@@ -1291,7 +1563,12 @@ async def _detect_missed_wins(
     conversion = converted / n
     z_crit = z_for_one_sided(ALPHA)
     lo, hi = wilson_interval(converted, n, z_crit)
-    if hi >= MISSED_WINS_FLOOR:
+    confirmed = hi < MISSED_WINS_FLOOR
+    # The same score test the interval inverts, for the second layer.
+    p = p_lower(proportion_score_test(converted, n, MISSED_WINS_FLOOR))
+    if not confirmed and (
+        tentative is None or conversion >= MISSED_WINS_FLOOR or p >= TENTATIVE_MAX_P
+    ):
         return []
 
     severity = _severity(cohens_h(MISSED_WINS_FLOOR, conversion))
@@ -1299,7 +1576,7 @@ async def _detect_missed_wins(
     missed = drawn + lost
     samples = [str(g) for g in winning_games[:3]]
 
-    return [{
+    item = {
         "id": "missed_wins",
         "kind": "missed_wins",
         "title": "You're leaving winning positions on the board",
@@ -1339,7 +1616,15 @@ async def _detect_missed_wins(
                 "href": f"/players/{player_id}/phases",
             },
         ],
-    }]
+    }
+    if confirmed:
+        return [item]
+    if tentative is not None:
+        info = _tentative_evidence(
+            p_value=p, p_needed=ALPHA, sample=n, sample_needed=MISSED_WINS_MIN_GAMES,
+        )
+        tentative.append(_as_tentative(item, info))
+    return []
 
 
 def _hung_net_loss(board: chess.Board, user_colour: chess.Color, captured_value: int) -> int:
@@ -1421,6 +1706,8 @@ async def _detect_blunder_pattern(
     baseline: dict,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Are the user's blunders mostly hung pieces (basic safety failures)?"""
     filters = [
@@ -1431,7 +1718,7 @@ async def _detect_blunder_pattern(
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
     ]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
 
     before = aliased(Position)
     rows = (await session.execute(
@@ -1449,7 +1736,7 @@ async def _detect_blunder_pattern(
     )).all()
 
     total = len(rows)
-    if total < BLUNDER_PATTERN_MIN_BLUNDERS:
+    if total < BLUNDER_PATTERN_TENTATIVE_MIN_BLUNDERS:
         return []
 
     hung = 0
@@ -1465,13 +1752,17 @@ async def _detect_blunder_pattern(
 
     rate = hung / total
     lo, hi = wilson_interval(hung, total, z_for_one_sided(ALPHA))
-    if lo <= BLUNDER_PATTERN_HUNG_FLOOR:
+    confirmed = total >= BLUNDER_PATTERN_MIN_BLUNDERS and lo > BLUNDER_PATTERN_HUNG_FLOOR
+    p = p_upper(proportion_score_test(hung, total, BLUNDER_PATTERN_HUNG_FLOOR))
+    if not confirmed and (
+        tentative is None or rate <= BLUNDER_PATTERN_HUNG_FLOOR or p >= TENTATIVE_MAX_P
+    ):
         return []
 
     severity = _severity(cohens_h(rate, BLUNDER_PATTERN_HUNG_FLOOR))
     volume = _share(len(hung_games), baseline["games"])
 
-    return [{
+    item = {
         "id": "blunder_pattern:hung_piece",
         "kind": "blunder_pattern",
         "title": "Your blunders are mostly hanging pieces",
@@ -1506,7 +1797,16 @@ async def _detect_blunder_pattern(
                 "label": "Before every move: ask 'what does this piece attack?'",
             },
         ],
-    }]
+    }
+    if confirmed:
+        return [item]
+    if tentative is not None:
+        info = _tentative_evidence(
+            p_value=p, p_needed=ALPHA, sample=total,
+            sample_needed=BLUNDER_PATTERN_MIN_BLUNDERS, unit="blunders",
+        )
+        tentative.append(_as_tentative(item, info))
+    return []
 
 
 def _local_hour(played_at: datetime, tz: tzinfo | None) -> int:
@@ -1530,6 +1830,8 @@ async def _detect_time_of_day(
     since: datetime | None,
     until: datetime | None = None,
     tz: tzinfo | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """A 3-hour block of the day (local time) where your CPL is clearly
     higher than in your games at other hours."""
@@ -1540,7 +1842,7 @@ async def _detect_time_of_day(
         GameMove.is_user_move.is_(True),
         GameMove.cp_loss.isnot(None),
     ]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
 
     rows = (await session.execute(
         select(Game.id, Game.played_at, *_cpl_aggregates())
@@ -1579,13 +1881,20 @@ async def _detect_time_of_day(
         ))
     level = _run_family(tests)
 
-    flagged = [t.key for t in tests if t.rejected and t.passes_min_effect]
+    # One item: the worst confirmed block or, if none, the worst tentative one.
+    flagged = [t for t in tests if _is_confirmed(t)]
+    confirmed = bool(flagged)
+    if not confirmed and tentative is not None:
+        flagged = [t for t in tests if _is_tentative(t)]
     if not flagged:
         return []
-    start = max(
+    best = max(
         flagged,
-        key=lambda s: cohens_d(info[s]["diff"], info[s]["cm"].sd, info[s]["rest"].sd),
+        key=lambda t: cohens_d(
+            info[t.key]["diff"], info[t.key]["cm"].sd, info[t.key]["rest"].sd,
+        ),
     )
+    start = best.key
     i = info[start]
     cm, rest = i["cm"], i["rest"]
     ratio = cm.mean / rest.mean
@@ -1593,7 +1902,7 @@ async def _detect_time_of_day(
     volume = _share(cm.games, total_games)
     label = _bucket_label(start)
 
-    return [{
+    item = {
         "id": f"time_of_day:{start}",
         "kind": "time_of_day",
         "title": "You play meaningfully worse at certain hours",
@@ -1624,7 +1933,13 @@ async def _detect_time_of_day(
                 "label": "Save serious chess for your strong hours; play casually otherwise.",
             },
         ],
-    }]
+    }
+    if confirmed:
+        return [item]
+    assert tentative is not None
+    info_t = _family_tentative(tests, best, cm.games, TIME_OF_DAY_MIN_GAMES_IN_BUCKET)
+    tentative.append(_as_tentative(item, info_t, use_z=True))
+    return []
 
 
 async def _detect_tilt(
@@ -1632,6 +1947,8 @@ async def _detect_tilt(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Within a session, compare the accuracy of a game played right after a
     loss with that of a game played right after a game you did not lose.
@@ -1647,7 +1964,7 @@ async def _detect_tilt(
         Game.analyzed_at.isnot(None),
         Game.time_class != "daily",
     ]
-    game_filters += _window(since, until)
+    game_filters += _window(since, until, time_class)
 
     games = (await session.execute(
         select(Game.id, Game.played_at, Game.user_result)
@@ -1696,13 +2013,17 @@ async def _detect_tilt(
     avg_other, sd_other, se_other = mean_sd_se(post_other)
     gap, se, z = welch_z(avg_other, se_other, avg_loss, se_loss)
     z_crit = z_for_one_sided(ALPHA)
-    if z < z_crit or gap < TILT_MIN_ACCURACY_GAP:
+    if gap < TILT_MIN_ACCURACY_GAP:
+        return []
+    confirmed = z >= z_crit
+    p = p_upper(z)
+    if not confirmed and (tentative is None or p >= TENTATIVE_MAX_P):
         return []
 
     severity = _severity(cohens_d(gap, sd_other, sd_loss))
     volume = _share(len(post_loss), len(games))
 
-    return [{
+    item = {
         "id": "tilt:post_loss",
         "kind": "tilt",
         "title": "You play worse after a loss in the same session",
@@ -1736,7 +2057,17 @@ async def _detect_tilt(
                 "href": f"/players/{player_id}/accuracy",
             },
         ],
-    }]
+    }
+    if confirmed:
+        return [item]
+    assert tentative is not None
+    info = _tentative_evidence(
+        p_value=p, p_needed=ALPHA,
+        sample=min(len(post_loss), len(post_other)), sample_needed=TILT_MIN_SAMPLES_EACH,
+        unit="games per group",
+    )
+    tentative.append(_as_tentative(item, info, use_z=True))
+    return []
 
 
 async def _detect_tactic_blindspot(
@@ -1744,6 +2075,7 @@ async def _detect_tactic_blindspot(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Which tactical motifs your missed tactics contain (descriptive).
 
@@ -1759,7 +2091,7 @@ async def _detect_tactic_blindspot(
         Game.analyzed_at.isnot(None),
         GameMove.is_user_move.is_(True),
     ]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
 
     def _base(*cols: Any) -> Any:
         return (
@@ -1787,7 +2119,7 @@ async def _detect_tactic_blindspot(
     moves = int(top.moves)
     if moves < BLINDSPOT_MIN_MISSES:
         return []
-    analysed = await _analyzed_game_count(session, player_id, since, until)
+    analysed = await _analyzed_game_count(session, player_id, since, until, time_class)
     share = moves / total_moves if total_moves else 0.0
     distribution = {
         r.motif: int(r.moves)
@@ -1848,6 +2180,8 @@ async def _detect_endgame_pattern(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Endgame buckets (KRPvKR, KPvK, etc.) where you score clearly worse
     after reaching a won position than you do in won endgames overall.
@@ -1864,7 +2198,7 @@ async def _detect_endgame_pattern(
         # A game without a result was neither converted nor thrown away.
         decided_sql(),
     ]
-    filters += _window(since, until)
+    filters += _window(since, until, time_class)
     rows = (await session.execute(
         select(EndgameReach.bucket, Game.user_result, EndgameReach.user_cp_at_entry)
         .join(Game, Game.id == EndgameReach.game_id)
@@ -1872,7 +2206,7 @@ async def _detect_endgame_pattern(
     )).all()
     if not rows:
         return []
-    n_games, _ = await _score_baseline(session, player_id, since, until)
+    n_games, _ = await _score_baseline(session, player_id, since, until, time_class)
 
     buckets: dict[str, dict] = {}
     all_points = 0.0
@@ -1904,7 +2238,8 @@ async def _detect_endgame_pattern(
 
     out: list[dict] = []
     for t in tests:
-        if not (t.rejected and t.passes_min_effect):
+        confirmed = _is_confirmed(t)
+        if not (confirmed or (tentative is not None and _is_tentative(t))):
             continue
         name = t.key
         b = buckets[name]
@@ -1914,7 +2249,7 @@ async def _detect_endgame_pattern(
         lo, hi = wilson_interval(b["points"], n, z_crit)
         severity = _severity(cohens_h(base, rate))
         volume = _share(n, n_games)
-        out.append({
+        item = {
             "id": f"endgame_pattern:{name}",
             "kind": "endgame_pattern",
             "title": f"{name} endings: only {rate * 100:.0f}% scored from a won position",
@@ -1953,7 +2288,12 @@ async def _detect_endgame_pattern(
                     "external": True,
                 },
             ],
-        })
+        }
+        if confirmed:
+            out.append(item)
+        elif tentative is not None:
+            info = _family_tentative(tests, t, n, ENDGAME_PATTERN_MIN_REACHED)
+            tentative.append(_as_tentative(item, info))
 
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
@@ -1964,6 +2304,8 @@ async def _detect_phase_vs_peer(
     player_id: uuid.UUID,
     since: datetime | None,
     until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict] | None = None,
 ) -> list[dict]:
     """Phases where your CPL is clearly worse than your opponents' in the
     same games.
@@ -1978,7 +2320,7 @@ async def _detect_phase_vs_peer(
     wrong together; treating the two means as independent overstates the
     error of their difference, so the test errs on the cautious side.
     """
-    rows = await _phase_cpl_rows(session, player_id, since, until)
+    rows = await _phase_cpl_rows(session, player_id, since, until, time_class)
     total_user_moves = sum(r[3] for r in rows if r[2])
 
     tests: list[_Test] = []
@@ -2000,7 +2342,8 @@ async def _detect_phase_vs_peer(
 
     out: list[dict] = []
     for t in tests:
-        if not (t.rejected and t.passes_min_effect):
+        confirmed = _is_confirmed(t)
+        if not (confirmed or (tentative is not None and _is_tentative(t))):
             continue
         ph = t.key
         i = info[ph]
@@ -2009,7 +2352,7 @@ async def _detect_phase_vs_peer(
         volume = _share(you.n, total_user_moves)
         theme = _PHASE_THEME.get(ph, "middlegame")
 
-        out.append({
+        item = {
             "id": f"phase_vs_peer:{ph}",
             "kind": "phase_vs_peer",
             "title": f"Opponents outplay you in the {ph}",
@@ -2046,7 +2389,12 @@ async def _detect_phase_vs_peer(
                     "external": True,
                 },
             ],
-        })
+        }
+        if confirmed:
+            out.append(item)
+        elif tentative is not None:
+            info_t = _family_tentative(tests, t, you.games, MIN_GAMES_FOR_CPL_TEST)
+            tentative.append(_as_tentative(item, info_t, use_z=True))
 
     out.sort(key=lambda r: r["score"], reverse=True)
     return out
@@ -2069,6 +2417,7 @@ class _Period:
     since: datetime | None
     until: datetime | None
     baseline: dict
+    time_class: str | None = None
 
 
 DetectorRun = Callable[[_Period], Awaitable[list[dict]]]
@@ -2095,11 +2444,16 @@ async def _prior_period(
     prior_since = _prior_window(current.since)
     if prior_since is None:
         return None
-    baseline = await _player_baseline(session, player_id, prior_since, until=current.since)
+    baseline = await _player_baseline(
+        session, player_id, prior_since, until=current.since, time_class=current.time_class,
+    )
     needed = max(TREND_MIN_PRIOR_GAMES, TREND_MIN_PRIOR_SHARE * current.baseline["games"])
     if baseline["games"] < needed:
         return None
-    return _Period(since=prior_since, until=current.since, baseline=baseline)
+    return _Period(
+        since=prior_since, until=current.since, baseline=baseline,
+        time_class=current.time_class,
+    )
 
 
 async def _run_with_trend(
@@ -2163,24 +2517,47 @@ def _leak_key(rec: dict) -> str:
 
 # --- Public entry point -----------------------------------------------------
 
+def _tentative_rank(item: dict) -> tuple[float, float]:
+    """Closest to the first layer's bar first (highest z, which is on one
+    scale for one- and two-sided tests alike), then priority."""
+    return (-item["evidence"]["tentative"]["z"], -item["score"])
+
+
 async def get_recommendations(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None = None,
+    time_class: str | None = None,
 ) -> dict:
-    """Return a ranked list of weaknesses + training actions."""
-    baseline = await _player_baseline(session, player_id, since)
+    """Return a ranked list of weaknesses + training actions.
+
+    ``recommendations`` is the confirmed first layer; ``tentative`` the
+    second layer of possible patterns (see the policy at the top). With a
+    ``time_class`` every detector, the baseline and the prior period only
+    see games of that tempo.
+    """
+    baseline = await _player_baseline(session, player_id, since, time_class=time_class)
 
     if baseline["games"] == 0:
         return {
             "baseline": baseline,
             "recommendations": [],
+            "tentative": [],
+            "time_class": time_class,
             "message": "No analyzed games in this range yet — finish an import first.",
         }
 
-    current = _Period(since=since, until=None, baseline=baseline)
+    current = _Period(since=since, until=None, baseline=baseline, time_class=time_class)
     # Trend chips only for non-"all" ranges with enough prior data.
     prior = await _prior_period(session, player_id, current)
+
+    # Second-layer items are collected for the current period only: the
+    # prior-period run exists for trend chips, which tentative items never
+    # get.
+    tentative: list[dict] = []
+
+    def sink(p: _Period) -> list[dict] | None:
+        return tentative if p is current else None
 
     # Skip-set per period so anti_repertoire doesn't duplicate any opening
     # already promoted to a full leak in that same period.
@@ -2189,44 +2566,90 @@ async def get_recommendations(
     async def opening_leaks_run(p: _Period) -> list[dict]:
         recs = await _detect_opening_leaks(
             session, player_id, p.baseline, p.baseline["games"],
-            since=p.since, until=p.until,
+            since=p.since, until=p.until, time_class=p.time_class, tentative=sink(p),
         )
         leak_keys[p] = {_leak_key(r) for r in recs}
         return recs
 
     runs: list[DetectorRun] = [
         opening_leaks_run,
-        lambda p: _detect_phase_weakness(session, player_id, p.baseline, since=p.since, until=p.until),
-        lambda p: _detect_phase_vs_peer(session, player_id, since=p.since, until=p.until),
-        lambda p: _detect_time_pressure(session, player_id, since=p.since, until=p.until),
-        lambda p: _detect_rating_walls(session, player_id, p.baseline, since=p.since, until=p.until),
-        lambda p: _detect_color_asymmetry(session, player_id, since=p.since, until=p.until),
-        lambda p: _detect_missed_wins(session, player_id, since=p.since, until=p.until),
-        lambda p: _detect_endgame_pattern(session, player_id, since=p.since, until=p.until),
-        lambda p: _detect_tactic_blindspot(session, player_id, since=p.since, until=p.until),
-        lambda p: _detect_blunder_pattern(session, player_id, p.baseline, since=p.since, until=p.until),
-        lambda p: _detect_time_of_day(session, player_id, since=p.since, until=p.until),
-        lambda p: _detect_tilt(session, player_id, since=p.since, until=p.until),
+        lambda p: _detect_phase_weakness(
+            session, player_id, p.baseline, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_phase_vs_peer(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_time_pressure(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_rating_walls(
+            session, player_id, p.baseline, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_color_asymmetry(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_missed_wins(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_endgame_pattern(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_tactic_blindspot(
+            session, player_id, since=p.since, until=p.until, time_class=p.time_class,
+        ),
+        lambda p: _detect_blunder_pattern(
+            session, player_id, p.baseline, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_time_of_day(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_tilt(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
         # Must come after opening_leaks_run (uses its skip-set).
         lambda p: _detect_anti_repertoire(
             session, player_id, p.baseline, since=p.since, until=p.until,
             skip_keys=leak_keys.get(p, set()),
+            time_class=p.time_class, tentative=sink(p),
         ),
     ]
 
     parts: list[dict] = []
     for run in runs:
         parts += await _run_with_trend(run, current, prior)
+    for r in parts:
+        r["layer"] = "confirmed"
 
     parts.sort(key=lambda r: r["score"], reverse=True)
     # Top-N — the user has a finite attention budget.
     top = parts[:TOP_N]
 
+    # Defensive: a pattern is never in both layers (the detectors already
+    # make sure of that).
+    confirmed_ids = {r["id"] for r in parts}
+    tentative = [r for r in tentative if r["id"] not in confirmed_ids]
+    tentative.sort(key=_tentative_rank)
+    tentative_top = tentative[:TENTATIVE_TOP_N]
+
     return {
         "baseline": baseline,
         "recommendations": top,
+        "tentative": tentative_top,
+        "time_class": time_class,
         "totals": {
             "candidates": len(parts),
             "returned": len(top),
+            "tentative_candidates": len(tentative),
+            "tentative_returned": len(tentative_top),
         },
     }

@@ -8,7 +8,7 @@ const TIME_CLASSES = [
   { value: 'bullet', label: 'Bullet', icon: '⚡' },
   { value: 'blitz', label: 'Blitz', icon: '🔥' },
   { value: 'rapid', label: 'Rapid', icon: '⏱' },
-  { value: 'classical', label: 'Classical', icon: '🏛' },
+  // chess.com has no "classical" time class.
   { value: 'daily', label: 'Daily', icon: '📅' },
 ]
 

@@ -9,9 +9,10 @@ import {
   type RatingBucket, type TimeRange,
 } from '../api/client'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import { rangeToPlayedFrom } from '../lib/timeRange'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 import InfoTip from '../components/InfoTip'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { colorIcon, resultIcon } from '../lib/format'
@@ -20,11 +21,12 @@ import QueryError from '../components/QueryError'
 export default function RatingPerformance() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
   const [openBucket, setOpenBucket] = useState<string | null>(null)
 
   const query = useQuery({
-    queryKey: ['ratingPerformance', id, range],
-    queryFn: () => getRatingPerformance(id!, range),
+    queryKey: ['ratingPerformance', id, range, timeClass],
+    queryFn: () => getRatingPerformance(id!, range, timeClass),
     enabled: !!id,
   })
 
@@ -52,10 +54,12 @@ export default function RatingPerformance() {
       </p>
 
       <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           What is CPL?
           <InfoTip>{CPL_EXPLANATION}</InfoTip>
@@ -154,15 +158,17 @@ function BucketGames({
   range: TimeRange
 }) {
   // Mirror the analytics filter so the drill-down count matches the header:
-  // analyzed games only, restricted to the active time range.
+  // analyzed games only, restricted to the active time range and tempo.
+  const [timeClass] = useTimeClass()
   const q = useQuery({
-    queryKey: ['games', playerId, 'rating', bucket.bucket, range],
+    queryKey: ['games', playerId, 'rating', bucket.bucket, range, timeClass],
     queryFn: () =>
       listGames(playerId, {
         opp_rating_min: bucket.low,
         opp_rating_max: bucket.high,
         analyzed: true,
         played_from: rangeToPlayedFrom(range),
+        time_class: timeClass === 'all' ? undefined : timeClass,
         limit: 100,
       }),
   })

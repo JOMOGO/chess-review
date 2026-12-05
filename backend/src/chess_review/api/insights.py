@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review.analytics.accuracy import get_accuracy_trend
+from chess_review.analytics.common import ClockedTimeClass, TimeClass
 from chess_review.analytics.endgames import get_endgame_examples, get_endgame_summary
 from chess_review.analytics.motifs import get_motif_examples, get_motif_summary
 from chess_review.analytics.opening_tree import build_opening_tree
@@ -18,6 +19,12 @@ from chess_review.analytics.time_pressure import get_time_pressure
 from chess_review.db import get_session
 
 router = APIRouter(prefix="/players/{player_id}/insights", tags=["insights"])
+
+# ``time_class`` (tempo) on every endpoint: one of chess.com's tempos
+# (``analytics.common.TIME_CLASSES``); left out = all tempos together. Any
+# other value is answered with 422 by FastAPI's validation instead of being
+# silently ignored. Time pressure needs a running clock, so it takes only
+# the three live tempos.
 
 
 # Range tokens supported by every analytics endpoint. ``all`` means no filter.
@@ -54,12 +61,14 @@ async def opening_tree(
     max_ply: int = 24,
     range: str | None = None,
     color: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, object]:
     nodes = await build_opening_tree(
         session, player_id, max_ply, min_visits,
         since=_resolve_since(range, None),
         color=color,
+        time_class=time_class,
     )
     return {"nodes": nodes}
 
@@ -69,10 +78,11 @@ async def phase_performance(
     player_id: uuid.UUID,
     since: str | None = None,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_phase_performance(
-        session, player_id, _resolve_since(range, since),
+        session, player_id, _resolve_since(range, since), time_class=time_class,
     )
 
 
@@ -82,21 +92,22 @@ async def phase_examples(
     phase: str,
     limit: int = 20,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_phase_examples(
         session, player_id, phase, limit=limit,
-        since=_resolve_since(range, None),
+        since=_resolve_since(range, None), time_class=time_class,
     )
 
 
 @router.get("/time-pressure")
 async def time_pressure(
     player_id: uuid.UUID,
-    time_class: str = "blitz",
+    time_class: ClockedTimeClass = "blitz",
     range: str | None = None,
     session: AsyncSession = Depends(get_session),
-) -> list[dict]:
+) -> dict:
     return await get_time_pressure(
         session, player_id, time_class,
         since=_resolve_since(range, None),
@@ -106,7 +117,7 @@ async def time_pressure(
 @router.get("/accuracy-trend")
 async def accuracy_trend(
     player_id: uuid.UUID,
-    time_class: str | None = None,
+    time_class: TimeClass | None = None,
     range: str | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
@@ -122,11 +133,12 @@ async def opening_stats(
     min_games: int = 3,
     color: str | None = None,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_opening_stats(
         session, player_id, min_games, color,
-        since=_resolve_since(range, None),
+        since=_resolve_since(range, None), time_class=time_class,
     )
 
 
@@ -134,11 +146,12 @@ async def opening_stats(
 async def rating_performance(
     player_id: uuid.UUID,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_rating_performance(
         session, player_id,
-        since=_resolve_since(range, None),
+        since=_resolve_since(range, None), time_class=time_class,
     )
 
 
@@ -146,11 +159,12 @@ async def rating_performance(
 async def recommendations(
     player_id: uuid.UUID,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, object]:
     return await get_recommendations(
         session, player_id,
-        since=_resolve_since(range, None),
+        since=_resolve_since(range, None), time_class=time_class,
     )
 
 
@@ -158,11 +172,12 @@ async def recommendations(
 async def motifs(
     player_id: uuid.UUID,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_motif_summary(
         session, player_id,
-        since=_resolve_since(range, None),
+        since=_resolve_since(range, None), time_class=time_class,
     )
 
 
@@ -172,11 +187,12 @@ async def motif_examples(
     motif: str,
     limit: int = 20,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_motif_examples(
         session, player_id, motif, limit=limit,
-        since=_resolve_since(range, None),
+        since=_resolve_since(range, None), time_class=time_class,
     )
 
 
@@ -185,11 +201,12 @@ async def endgames(
     player_id: uuid.UUID,
     min_reached: int = 2,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_endgame_summary(
         session, player_id, since=_resolve_since(range, None),
-        min_reached=min_reached,
+        min_reached=min_reached, time_class=time_class,
     )
 
 
@@ -199,9 +216,10 @@ async def endgame_examples(
     bucket: str,
     limit: int = 20,
     range: str | None = None,
+    time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     return await get_endgame_examples(
         session, player_id, bucket, limit=limit,
-        since=_resolve_since(range, None),
+        since=_resolve_since(range, None), time_class=time_class,
     )

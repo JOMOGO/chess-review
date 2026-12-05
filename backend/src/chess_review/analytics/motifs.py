@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import time_class_filter
 from chess_review.models import Game, GameMove, MoveTactic
 
 
@@ -13,6 +14,7 @@ async def get_motif_summary(
     session: AsyncSession,
     player_id: uuid.UUID,
     since: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Aggregate missed motifs across the player's analyzed games.
 
@@ -27,6 +29,7 @@ async def get_motif_summary(
     ]
     if since:
         filters.append(Game.played_at >= since)
+    filters += time_class_filter(time_class)
 
     stmt = (
         select(
@@ -66,6 +69,7 @@ async def get_motif_examples(
     motif: str,
     limit: int = 20,
     since: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Recent examples of a single motif — for the drilldown view.
 
@@ -80,6 +84,7 @@ async def get_motif_examples(
     ]
     if since:
         filters.append(Game.played_at >= since)
+    filters += time_class_filter(time_class)
 
     stmt = (
         select(

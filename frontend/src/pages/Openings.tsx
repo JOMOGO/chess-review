@@ -1,9 +1,10 @@
 import { useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 import OpeningStats from './OpeningStats'
 import OpeningTree from './OpeningTree'
 
@@ -27,6 +28,7 @@ export default function Openings() {
     setParams(next, { replace: true })
   }
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
 
   if (!id) return null
 
@@ -45,10 +47,12 @@ export default function Openings() {
       <div className="flex items-center gap-3 mb-5 flex-wrap">
         <ViewTabs value={view} onChange={setView} />
 
-        <span className="ml-4 text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
 
         <span className="ml-auto text-xs inline-flex items-center gap-3" style={{ color: 'var(--text-secondary)' }}>
           <span className="inline-flex items-center gap-1">
@@ -67,9 +71,9 @@ export default function Openings() {
       </div>
 
       {view === 'list' ? (
-        <OpeningStats playerId={id} range={range} />
+        <OpeningStats playerId={id} range={range} timeClass={timeClass} />
       ) : (
-        <OpeningTree playerId={id} range={range} />
+        <OpeningTree playerId={id} range={range} timeClass={timeClass} />
       )}
     </div>
   )

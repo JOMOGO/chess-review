@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { getOpeningTree, type TimeRange } from '../api/client'
+import { getOpeningTree, type TimeClassFilter, type TimeRange } from '../api/client'
 import type { OpeningTreeNode } from '../api/client'
 import { scoreColor } from '../lib/openings'
 import WdlBar from '../components/WdlBar'
@@ -15,7 +15,15 @@ type ColorFilter = 'all' | 'white' | 'black'
  * The "Move Tree" tab of the Openings umbrella page. The umbrella owns the
  * page header and range filter — this component just renders the tree.
  */
-export default function OpeningTree({ playerId, range }: { playerId: string; range: TimeRange }) {
+export default function OpeningTree({
+  playerId,
+  range,
+  timeClass,
+}: {
+  playerId: string
+  range: TimeRange
+  timeClass: TimeClassFilter
+}) {
   // Default is 2 so rare lines aren't pruned out of existence. 5 (the old
   // default) hid a lot of openings the user actually played, making the tree
   // look incomplete.
@@ -28,7 +36,7 @@ export default function OpeningTree({ playerId, range }: { playerId: string; ran
   const [colorFilter, setColorFilter] = useState<ColorFilter>('white')
 
   const query = useQuery({
-    queryKey: ['openingTree', playerId, range, minVisits, colorFilter],
+    queryKey: ['openingTree', playerId, range, timeClass, minVisits, colorFilter],
     queryFn: () =>
       getOpeningTree(
         playerId,
@@ -36,6 +44,7 @@ export default function OpeningTree({ playerId, range }: { playerId: string; ran
         24,
         range,
         colorFilter === 'all' ? undefined : colorFilter,
+        timeClass,
       ),
   })
 

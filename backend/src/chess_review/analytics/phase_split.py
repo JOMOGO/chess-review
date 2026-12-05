@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql
+from chess_review.analytics.common import capped_cpl_sql, time_class_filter
 from chess_review.models import Game, GameMove
 
 
@@ -15,10 +15,12 @@ async def get_phase_performance(
     player_id: uuid.UUID,
     since: datetime | None = None,
     until: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Compute average CPL and error rates per game phase.
 
-    ``since``/``until`` bound ``played_at`` to ``[since, until)``.
+    ``since``/``until`` bound ``played_at`` to ``[since, until)``;
+    ``time_class`` limits it to one tempo.
 
     Returns one row per phase with both user and opponent stats. The
     user-vs-opponent CPL delta is the actionable signal: an absolute CPL of
@@ -37,6 +39,7 @@ async def get_phase_performance(
         filters.append(Game.played_at >= since)
     if until is not None:
         filters.append(Game.played_at < until)
+    filters += time_class_filter(time_class)
 
     clamped_cpl = capped_cpl_sql()
     user_cpl = case((GameMove.is_user_move.is_(True), clamped_cpl), else_=None)
@@ -108,6 +111,7 @@ async def get_phase_examples(
     phase: str,
     limit: int = 20,
     since: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Worst user moves in a phase, sorted by cp_loss desc — drill-down list.
 
@@ -124,6 +128,7 @@ async def get_phase_examples(
     ]
     if since:
         filters.append(Game.played_at >= since)
+    filters += time_class_filter(time_class)
 
     stmt = (
         select(

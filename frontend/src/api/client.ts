@@ -19,6 +19,19 @@ function rangeQs(range: TimeRange | undefined): string {
   return range && range !== 'all' ? `range=${range}` : '';
 }
 
+// Tempo (chess.com time class) filter shared by every insights call. chess.com
+// has exactly these four; 'all' (or leaving it out) means every tempo.
+export type TimeClass = 'bullet' | 'blitz' | 'rapid' | 'daily';
+export type TimeClassFilter = TimeClass | 'all';
+// Tempos played on a running clock (time pressure needs one of these).
+export type ClockedTimeClass = Exclude<TimeClass, 'daily'>;
+export const TIME_CLASSES: TimeClass[] = ['bullet', 'blitz', 'rapid', 'daily'];
+export const CLOCKED_TIME_CLASSES: ClockedTimeClass[] = ['bullet', 'blitz', 'rapid'];
+
+function timeClassQs(timeClass: TimeClassFilter | undefined): string {
+  return timeClass && timeClass !== 'all' ? `time_class=${timeClass}` : '';
+}
+
 function buildQs(...parts: (string | undefined)[]): string {
   const kept = parts.filter((p): p is string => !!p);
   return kept.length ? `?${kept.join('&')}` : '';
@@ -85,59 +98,90 @@ export function getOpeningTree(
   maxPly = 24,
   range?: TimeRange,
   color?: 'white' | 'black',
+  timeClass?: TimeClassFilter,
 ) {
   const qs = buildQs(
     `min_visits=${minVisits}`,
     `max_ply=${maxPly}`,
     rangeQs(range),
     color ? `color=${color}` : undefined,
+    timeClassQs(timeClass),
   );
   return request<{ nodes: OpeningTreeNode[] }>(`/players/${playerId}/insights/opening-tree${qs}`);
 }
 
-export function getPhasePerformance(playerId: string, range?: TimeRange) {
-  const qs = buildQs(rangeQs(range));
+export function getPhasePerformance(
+  playerId: string,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
+  const qs = buildQs(rangeQs(range), timeClassQs(timeClass));
   return request<PhasePerformance[]>(`/players/${playerId}/insights/phase-performance${qs}`);
 }
 
-export function getPhaseExamples(playerId: string, phase: string, limit = 20, range?: TimeRange) {
-  const qs = buildQs(`limit=${limit}`, rangeQs(range));
+export function getPhaseExamples(
+  playerId: string,
+  phase: string,
+  limit = 20,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
+  const qs = buildQs(`limit=${limit}`, rangeQs(range), timeClassQs(timeClass));
   return request<PhaseExample[]>(`/players/${playerId}/insights/phase-performance/${phase}${qs}`);
 }
 
-export function getTimePressure(playerId: string, timeClass = 'blitz', range?: TimeRange) {
+export function getTimePressure(
+  playerId: string,
+  timeClass: ClockedTimeClass = 'blitz',
+  range?: TimeRange,
+) {
   const qs = buildQs(`time_class=${timeClass}`, rangeQs(range));
-  return request<TimePressureBucket[]>(`/players/${playerId}/insights/time-pressure${qs}`);
+  return request<TimePressureResponse>(`/players/${playerId}/insights/time-pressure${qs}`);
 }
 
-export function getAccuracyTrend(playerId: string, timeClass?: string, range?: TimeRange) {
-  const qs = buildQs(timeClass ? `time_class=${timeClass}` : undefined, rangeQs(range));
+export function getAccuracyTrend(playerId: string, timeClass?: TimeClassFilter, range?: TimeRange) {
+  const qs = buildQs(timeClassQs(timeClass), rangeQs(range));
   return request<AccuracyPoint[]>(`/players/${playerId}/insights/accuracy-trend${qs}`);
 }
 
-export function getOpeningStats(playerId: string, minGames = 3, color?: string, range?: TimeRange) {
+export function getOpeningStats(
+  playerId: string,
+  minGames = 3,
+  color?: string,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
   const qs = buildQs(
     `min_games=${minGames}`,
     color ? `color=${color}` : undefined,
     rangeQs(range),
+    timeClassQs(timeClass),
   );
   return request<OpeningStat[]>(`/players/${playerId}/insights/opening-stats${qs}`);
 }
 
-export function getRatingPerformance(playerId: string, range?: TimeRange) {
-  const qs = buildQs(rangeQs(range));
+export function getRatingPerformance(
+  playerId: string,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
+  const qs = buildQs(rangeQs(range), timeClassQs(timeClass));
   return request<RatingBucket[]>(`/players/${playerId}/insights/rating-performance${qs}`);
 }
 
-export function getRecommendations(playerId: string, range?: TimeRange) {
-  const qs = buildQs(rangeQs(range));
+export function getRecommendations(
+  playerId: string,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
+  const qs = buildQs(rangeQs(range), timeClassQs(timeClass));
   return request<RecommendationsResponse>(
     `/players/${playerId}/insights/recommendations${qs}`,
   );
 }
 
-export function getMotifs(playerId: string, range?: TimeRange) {
-  const qs = buildQs(rangeQs(range));
+export function getMotifs(playerId: string, range?: TimeRange, timeClass?: TimeClassFilter) {
+  const qs = buildQs(rangeQs(range), timeClassQs(timeClass));
   return request<MotifSummary[]>(`/players/${playerId}/insights/motifs${qs}`);
 }
 
@@ -146,15 +190,21 @@ export function getMotifExamples(
   motif: string,
   limit = 20,
   range?: TimeRange,
+  timeClass?: TimeClassFilter,
 ) {
-  const qs = buildQs(`limit=${limit}`, rangeQs(range));
+  const qs = buildQs(`limit=${limit}`, rangeQs(range), timeClassQs(timeClass));
   return request<MotifExample[]>(
     `/players/${playerId}/insights/motifs/${motif}${qs}`,
   );
 }
 
-export function getEndgames(playerId: string, minReached = 2, range?: TimeRange) {
-  const qs = buildQs(`min_reached=${minReached}`, rangeQs(range));
+export function getEndgames(
+  playerId: string,
+  minReached = 2,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
+  const qs = buildQs(`min_reached=${minReached}`, rangeQs(range), timeClassQs(timeClass));
   return request<EndgameBucket[]>(`/players/${playerId}/insights/endgames${qs}`);
 }
 
@@ -163,8 +213,9 @@ export function getEndgameExamples(
   bucket: string,
   limit = 20,
   range?: TimeRange,
+  timeClass?: TimeClassFilter,
 ) {
-  const qs = buildQs(`limit=${limit}`, rangeQs(range));
+  const qs = buildQs(`limit=${limit}`, rangeQs(range), timeClassQs(timeClass));
   return request<EndgameExample[]>(
     `/players/${playerId}/insights/endgames/${encodeURIComponent(bucket)}${qs}`,
   );
@@ -328,7 +379,12 @@ export interface PhaseExample {
 }
 
 export interface TimePressureBucket {
+  /** Short key, e.g. ">50%" or "<5%": share of the starting time left. */
   bucket: string;
+  /** Readable description of the bucket. */
+  label: string;
+  min_fraction: number;
+  max_fraction: number | null;
   sample_size: number;
   /** Games the bucket's moves come from. */
   games: number;
@@ -338,6 +394,16 @@ export interface TimePressureBucket {
   /** Standard error of avg_cpl, with games as clusters. */
   cpl_se: number;
   blunder_rate: number;
+}
+
+export interface TimePressureResponse {
+  time_class: ClockedTimeClass;
+  buckets: TimePressureBucket[];
+  /** Games that contributed moves. */
+  games: number;
+  /** Analysed games that could not be used. */
+  skipped: { no_clock: number; unknown_time_control: number; total: number };
+  time_controls: { time_control: string; games: number }[];
 }
 
 export interface AccuracyPoint {
@@ -451,6 +517,22 @@ export interface Recommendation {
   trend?: RecommendationTrend;
   /** A description without a reference to compare with (severity 0, no trend). */
   descriptive?: boolean;
+  /** 'confirmed' (passed the test) or 'tentative' (possible pattern: big
+   * enough, but not enough data yet to pass the test). */
+  layer?: 'confirmed' | 'tentative';
+}
+
+/** evidence.tentative on a tentative item: how far it is from the bar. */
+export interface TentativeEvidence {
+  p_value: number;
+  p_needed: number;
+  z: number;
+  z_needed: number;
+  two_sided: boolean;
+  sample: number;
+  sample_needed: number;
+  sample_unit: string;
+  tests_in_family: number;
 }
 
 export interface RecommendationsBaseline {
@@ -466,8 +548,16 @@ export interface RecommendationsBaseline {
 export interface RecommendationsResponse {
   baseline: RecommendationsBaseline;
   recommendations: Recommendation[];
+  /** Possible patterns (second layer), ranked closest-to-the-bar first. */
+  tentative: Recommendation[];
+  time_class?: TimeClass | null;
   message?: string;
-  totals?: { candidates: number; returned: number };
+  totals?: {
+    candidates: number;
+    returned: number;
+    tentative_candidates: number;
+    tentative_returned: number;
+  };
 }
 
 export interface MotifSummary {

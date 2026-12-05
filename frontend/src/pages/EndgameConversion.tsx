@@ -9,8 +9,9 @@ import {
   type EndgameBucket,
 } from '../api/client'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 import InfoTip from '../components/InfoTip'
 import { colorIcon } from '../lib/format'
 
@@ -39,17 +40,18 @@ function conversionColor(rate: number): string {
 export default function EndgameConversion() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
   const [selected, setSelected] = useState<string | null>(null)
 
   const summaryQuery = useQuery({
-    queryKey: ['endgames', id, range],
-    queryFn: () => getEndgames(id!, 1, range),
+    queryKey: ['endgames', id, range, timeClass],
+    queryFn: () => getEndgames(id!, 1, range, timeClass),
     enabled: !!id,
   })
 
   const examplesQuery = useQuery({
-    queryKey: ['endgameExamples', id, selected, range],
-    queryFn: () => getEndgameExamples(id!, selected!, 20, range),
+    queryKey: ['endgameExamples', id, selected, range, timeClass],
+    queryFn: () => getEndgameExamples(id!, selected!, 20, range, timeClass),
     enabled: !!id && !!selected,
   })
 
@@ -78,10 +80,12 @@ export default function EndgameConversion() {
       </p>
 
       <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           How is this detected?
           <InfoTip>

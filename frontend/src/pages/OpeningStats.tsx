@@ -6,9 +6,10 @@ import {
 } from 'recharts'
 import {
   getOpeningStats, listGames, getAccuracyTrend,
-  type OpeningStat, type AccuracyPoint, type TimeRange,
+  type OpeningStat, type AccuracyPoint, type TimeClassFilter, type TimeRange,
 } from '../api/client'
 import { rangeToPlayedFrom } from '../lib/timeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 import { scoreColor, relativeDate } from '../lib/openings'
 import { colorIcon, resultIcon, resultColor } from '../lib/format'
 import WdlBar from '../components/WdlBar'
@@ -129,7 +130,15 @@ function buildEcoGroups(rows: OpeningStat[]): Array<{ key: string; label: string
  * Openings.tsx shell — no BackButton or h1 here; the umbrella owns those
  * and supplies the active range filter via props.
  */
-export default function OpeningStats({ playerId, range }: { playerId: string; range: TimeRange }) {
+export default function OpeningStats({
+  playerId,
+  range,
+  timeClass,
+}: {
+  playerId: string
+  range: TimeRange
+  timeClass: TimeClassFilter
+}) {
   const [expanded, setExpanded] = useState<string | null>(null)
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [minGames, setMinGames] = useState<MinGames>(2)
@@ -143,13 +152,13 @@ export default function OpeningStats({ playerId, range }: { playerId: string; ra
   }, [groupMode])
 
   const query = useQuery({
-    queryKey: ['openingStats', playerId, range, minGames],
-    queryFn: () => getOpeningStats(playerId, minGames, undefined, range),
+    queryKey: ['openingStats', playerId, range, timeClass, minGames],
+    queryFn: () => getOpeningStats(playerId, minGames, undefined, range, timeClass),
   })
 
   const trendQuery = useQuery({
-    queryKey: ['accuracyTrend', playerId, range],
-    queryFn: () => getAccuracyTrend(playerId, undefined, range),
+    queryKey: ['accuracyTrend', playerId, range, timeClass],
+    queryFn: () => getAccuracyTrend(playerId, timeClass, range),
   })
 
   const accuracyByGameId = useMemo(() => {
@@ -534,14 +543,16 @@ function OpeningGames({
   range: TimeRange
   accuracyByGameId: Map<string, AccuracyPoint>
 }) {
+  const [timeClass] = useTimeClass()
   const q = useQuery({
-    queryKey: ['games', playerId, 'opening', opening.opening_name, opening.color, range],
+    queryKey: ['games', playerId, 'opening', opening.opening_name, opening.color, range, timeClass],
     queryFn: () =>
       listGames(playerId, {
         opening_name: opening.opening_name,
         user_color: opening.color,
         analyzed: true,
         played_from: rangeToPlayedFrom(range),
+        time_class: timeClass === 'all' ? undefined : timeClass,
         limit: 100,
       }),
     enabled: true,

@@ -6,19 +6,21 @@ import {
 } from 'recharts'
 import { getAccuracyTrend } from '../api/client'
 import BackButton from '../components/BackButton'
-import TimeRangeFilter from '../components/TimeRangeFilter'
+import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
+import { useTimeClass } from '../lib/useTimeClass'
 
 export default function AccuracyTrend() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
+  const [timeClass, setTimeClass] = useTimeClass()
 
   const query = useQuery({
-    queryKey: ['accuracyTrend', id, range],
-    queryFn: () => getAccuracyTrend(id!, undefined, range),
+    queryKey: ['accuracyTrend', id, range, timeClass],
+    queryFn: () => getAccuracyTrend(id!, timeClass, range),
     enabled: !!id,
   })
 
@@ -52,10 +54,12 @@ export default function AccuracyTrend() {
       </p>
 
       <div className="flex items-center gap-3 mb-5 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Range
-        </span>
-        <TimeRangeFilter value={range} onChange={setRange} />
+        <RangeTempoFilters
+          range={range}
+          onRangeChange={setRange}
+          timeClass={timeClass}
+          onTimeClassChange={setTimeClass}
+        />
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           How is accuracy calculated?
           <InfoTip>

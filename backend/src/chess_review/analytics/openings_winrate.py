@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql, count_decided_sql
+from chess_review.analytics.common import capped_cpl_sql, count_decided_sql, time_class_filter
 from chess_review.models import Game, GameMove
 
 
@@ -17,10 +17,12 @@ async def get_opening_stats(
     color: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Win/draw/loss rate and average CPL per opening.
 
-    ``since``/``until`` bound ``played_at`` to ``[since, until)``.
+    ``since``/``until`` bound ``played_at`` to ``[since, until)``;
+    ``time_class`` limits it to one tempo.
     """
     filters = [
         Game.player_id == player_id,
@@ -39,6 +41,7 @@ async def get_opening_stats(
         filters.append(Game.played_at >= since)
     if until is not None:
         filters.append(Game.played_at < until)
+    filters += time_class_filter(time_class)
 
     # Games without a result ("unknown") are not part of the W/D/L split, so
     # they don't count towards ``games`` (the rates' denominator) either.

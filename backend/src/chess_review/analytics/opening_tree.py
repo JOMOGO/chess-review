@@ -9,7 +9,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from chess_review.analytics.common import capped_cpl
+from chess_review.analytics.common import capped_cpl, time_class_filter
 from chess_review.models import Game, GameMove
 
 logger = logging.getLogger(__name__)
@@ -81,6 +81,7 @@ async def build_opening_tree(
     min_visits: int = 5,
     since: datetime | None = None,
     color: str | None = None,
+    time_class: str | None = None,
 ) -> list[dict]:
     """Build the opening tree for a player's games.
 
@@ -98,6 +99,7 @@ async def build_opening_tree(
         filters.append(Game.played_at >= since)
     if color in ("white", "black"):
         filters.append(Game.user_color == color)
+    filters += time_class_filter(time_class)
     games = (await session.execute(
         select(Game)
         .where(and_(*filters))
