@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-05
+
 Work done on top of 1.1.4 in parallel with the 2.0.0–2.1.3 releases and merged with them; the analysis board, installer and update system of those releases are kept as they were. The version number is still 2.1.3; it is raised at the next release.
 
 ### Added
