@@ -40,6 +40,7 @@ from chess_review.analysis.game_classification import is_forced
 from chess_review.analysis.motifs import detect_motifs
 from chess_review.analytics.common import best_stored_evals, time_class_filter
 from chess_review.models import Game, GameMove, Position
+from chess_review.util.uci import standard_line, standard_uci
 
 OPPONENT_ERRORS = ("mistake", "blunder", "miss")
 PUNISHED = ("best", "good")
@@ -97,14 +98,17 @@ def _forced(fen_key: str) -> bool:
 def _motifs(fen_key: str, entry: tuple[str, str, int | None] | None) -> list[str]:
     if entry is None or not entry[0]:
         return []
-    return list(_motifs_of(fen_key, *entry))
+    best, pv, mate = entry
+    # Castling may be stored as king-takes-rook (Lichess cloud evals).
+    return list(_motifs_of(fen_key, standard_uci(fen_key, best), standard_line(fen_key, pv), mate))
 
 
 def _san(fen_key: str, uci: str) -> str | None:
     try:
         board = chess.Board(fen_key + " 0 1")
-        move = chess.Move.from_uci(uci)
-        return board.san(move) if move in board.legal_moves else None
+        # parse_uci also reads castling stored as king-takes-rook.
+        move = board.parse_uci(uci)
+        return board.san(move) if move else None
     except (ValueError, IndexError):
         return None
 

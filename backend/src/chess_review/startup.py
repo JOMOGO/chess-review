@@ -9,7 +9,10 @@ opens. Everything that can take long or fail runs here, in order:
    step will run on a database with data, a backup copy of the file is made
    first (``db_backup.py``); if that fails, nothing is migrated;
 2. closing import jobs left over from the previous session;
-3. making sure a Stockfish binary exists (download on first run);
+3. making sure a Stockfish binary of the expected release exists
+   (download on first run; after an app update that moved to a newer
+   Stockfish, download that one and switch to it once it works, see
+   ``engine/sf_download.py``);
 4. starting the Stockfish pool and planning recovery jobs for games that
    still need analysis.
 
@@ -19,6 +22,12 @@ request with 503 until ``phase`` is ``ready``. A missing engine does not
 stop the app from becoming ready: the data is still readable, the engine
 error is reported separately and ``retry_engine`` tries again without a
 restart.
+
+Replacing an older Stockfish shows as ``engine_updating`` (during the
+``downloading_engine`` phase at startup). When it fails, the old engine
+keeps running and ``engine_notice`` says why; ``retry_engine`` then tries
+the update again and switches the running pool over (``switch_binary``)
+without interrupting a game in progress.
 """
 
 from __future__ import annotations
@@ -77,6 +86,24 @@ class StartupState:
     error: str | None = None
     engine_state: str = ENGINE_PENDING
     engine_error: str | None = None
+    # True while an older Stockfish is being replaced by the release the app
+    # expects (download + test of the new one).
+    engine_updating: bool = False
+    # Set when that replacement failed and the old engine is still in use:
+    # a readable reason. ``retry_engine`` tries again.
+    engine_notice: str | None = None
+
+
+def update_notice(setup: sf_download.EngineSetup) -> str | None:
+    """The readable notice for an update that did not happen, or None."""
+    if not setup.update_error:
+        return None
+    old = setup.name or "the current engine"
+    return (
+        f"{sf_download.SF_RELEASE_NAME} could not be installed: {setup.update_error} "
+        f"Analysis keeps using {old} for now; Chess Review tries again at the next "
+        "start, or press Try again."
+    )
 
 
 def _migrate_blocking() -> int:
@@ -208,23 +235,68 @@ class Startup:
     # --- engine ----------------------------------------------------------------
 
     def retry_engine(self) -> bool:
-        """Start another attempt to download/start Stockfish in the
-        background. Returns ``False`` (and does nothing) when the app isn't
-        ready yet, the engine is already running, or an attempt is still in
-        progress."""
+        """Start another attempt in the background: to download/start
+        Stockfish when there is no engine, or to install the expected
+        release when an update failed earlier (``engine_notice``) and the
+        old engine is running. Returns ``False`` (and does nothing) when the
+        app isn't ready yet, the engine is running with nothing to update,
+        or an attempt is still in progress."""
         if self.state.phase != PHASE_READY:
-            return False
-        if getattr(self._app_state.sf_pool, "available", False):
             return False
         if self._engine_task is not None and not self._engine_task.done():
             return False
-        # No await between the checks and creating the task: atomic on the loop.
+        running = getattr(self._app_state.sf_pool, "available", False)
+        if running:
+            if not self.state.engine_notice:
+                return False
+            # No await between the checks and creating the task: atomic on the loop.
+            self.state.engine_updating = True
+            self._engine_task = asyncio.create_task(
+                self._retry_update(), name="engine-update-retry",
+            )
+            return True
         self.state.engine_state = ENGINE_STARTING
         self.state.engine_error = None
         self._engine_task = asyncio.create_task(
             self._setup_engine(initial=False), name="engine-retry",
         )
         return True
+
+    async def _retry_update(self) -> None:
+        """Install the expected Stockfish while the old one keeps running,
+        then switch the running pool to it. Games in progress finish on
+        their pinned (old) engine; every engine started from then on runs
+        the new binary. Never raises."""
+        st = self.state
+        st.engine_updating = True
+        try:
+            setup = await sf_download.ensure_stockfish()
+        except sf_download.StockfishDownloadError as e:
+            # The old engine vanished meanwhile; the running pool still works.
+            st.engine_notice = (
+                f"{sf_download.SF_RELEASE_NAME} could not be installed: {e} "
+                "Chess Review tries again at the next start."
+            )
+            return
+        except Exception as e:
+            logger.exception("Stockfish update failed")
+            st.engine_notice = f"Stockfish could not be updated: {e}. {LOG_HINT}"
+            return
+        finally:
+            st.engine_updating = False
+        notice = update_notice(setup)
+        if notice is not None:
+            st.engine_notice = notice
+            return
+        pool = self._app_state.sf_pool
+        try:
+            await pool.switch_binary(str(setup.path))
+        except Exception as e:
+            logger.exception("Could not switch the running engines to %s", setup.path)
+            st.engine_notice = f"Stockfish was updated but could not be started: {e}. {LOG_HINT}"
+            return
+        st.engine_notice = None
+        logger.info("Now using %s (%s)", setup.name, setup.path)
 
     async def _setup_engine(self, *, initial: bool) -> None:
         """Get a binary, start a pool, put it on ``app.state.sf_pool`` and
@@ -237,14 +309,25 @@ class Startup:
             if initial:
                 st.phase = PHASE_DOWNLOADING_ENGINE
 
+        def updating(old_name: str) -> None:  # called from the download thread
+            st.engine_updating = True
+            downloading()
+
         st.engine_state = ENGINE_STARTING
         st.engine_error = None
         if initial:
             st.phase = PHASE_STARTING_ENGINE
         try:
-            sf_path = settings.stockfish_path  # explicit override from env
+            sf_path = settings.stockfish_path  # explicit override from env: never replaced
             if not sf_path:
-                sf_path = str(await sf_download.ensure_stockfish(on_download=downloading))
+                try:
+                    setup = await sf_download.ensure_stockfish(
+                        on_download=downloading, on_update=updating,
+                    )
+                finally:
+                    st.engine_updating = False
+                st.engine_notice = update_notice(setup)
+                sf_path = str(setup.path)
             elif not Path(sf_path).is_file():
                 raise sf_download.StockfishDownloadError(
                     f"No Stockfish program found at {sf_path} (CHESS_REVIEW_STOCKFISH_PATH)."

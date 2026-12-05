@@ -779,7 +779,7 @@ async def test_step17_creates_the_no_set_table_on_an_older_database(app_db: None
     async with app_engine.begin() as conn:
         await conn.execute(text("DROP TABLE practice_daily_no_set"))
         await conn.execute(text("PRAGMA user_version = 16"))
-    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION == 17
+    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION
     async with app_engine.connect() as conn:
         cols = {r[1] for r in (await conn.execute(text("PRAGMA table_info(practice_daily_no_set)"))).all()}
     assert cols == {"player_id", "day", "created_at"}

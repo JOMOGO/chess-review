@@ -378,7 +378,7 @@ def main() -> None:
     ], cwd=ROOT)
 
     # Stockfish is auto-downloaded by sf_download.py on first launch into
-    # %LOCALAPPDATA%/ChessReview/engine/ (CPU-tier-matched build, ~30 MB).
+    # %LOCALAPPDATA%/ChessReview/engine/ (the universal Windows build, ~80 MB zip).
     # We don't bundle it — that kept the repo / .exe ~80 MB lighter and
     # avoided the source-vs-output stockfish/ folder duplication.
 

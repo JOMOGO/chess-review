@@ -27,6 +27,7 @@ from chess_review.analysis.game_classification import (
 from chess_review.config import settings
 from chess_review.db import async_session, optimize_database
 from chess_review.engine.analysis_orchestrator import TERMINAL_ENGINE
+from chess_review.engine.stockfish_pool import EngineRejectedError
 from chess_review.ingestion import pgn_parser
 from chess_review.ingestion.chesscom import ChessComClient, Month, archive_month
 from chess_review.ingestion.lichess import LichessClient
@@ -79,11 +80,25 @@ _CHUNK = 500  # keeps IN (...) lists well under SQLite's parameter limit
 PROGRESS_WRITE_INTERVAL_S = 5.0
 
 
-def _incomplete_message(n: int) -> str:
-    return (
-        f"{n} game(s) could not be fully analyzed (engine error) and were left "
-        "unanalyzed; they will be retried on the next start."
-    )
+def _incomplete_message(n: int, rejected: int = 0) -> str:
+    """The job's note about games left unanalyzed. ``rejected`` of the ``n``
+    stopped at a position Stockfish refused as invalid (it ends itself on
+    one since version 19): those are named separately, since retrying them
+    gives the same answer until the cause is fixed."""
+    other = n - rejected
+    parts: list[str] = []
+    if other > 0:
+        parts.append(
+            f"{other} game(s) could not be fully analyzed (engine error) and were left "
+            "unanalyzed; they will be retried on the next start."
+        )
+    if rejected > 0:
+        parts.append(
+            f"{rejected} game(s) contain a position Stockfish refused as invalid and "
+            "were left unanalyzed; the position and the reason are in chess_review.log "
+            "in %LOCALAPPDATA%\\ChessReview."
+        )
+    return " ".join(parts)
 
 
 def _skipped_months_message(months: Sequence[str], source_name: str = "chess.com") -> str:
@@ -126,7 +141,7 @@ def skipped_games_message(reasons: Counter[str], variants: Counter[str]) -> str 
 def _job_notes(stats: "_Stats", *, include_incomplete: bool = True) -> list[str]:
     notes: list[str] = []
     if include_incomplete and stats.games_incomplete:
-        notes.append(_incomplete_message(stats.games_incomplete))
+        notes.append(_incomplete_message(stats.games_incomplete, stats.games_rejected))
     if stats.skipped_months:
         notes.append(_skipped_months_message(stats.skipped_months, stats.source_name))
     skipped = skipped_games_message(stats.reported_skips, stats.reported_variants)
@@ -312,6 +327,10 @@ class _Stats:
         # Games left unanalyzed because a position could not be evaluated.
         # They keep analyzed_at = NULL so startup recovery retries them.
         self.games_incomplete = 0
+        # Of those, the games that stopped at a position the engine refused
+        # as invalid (``EngineRejectedError``), and those positions.
+        self.games_rejected = 0
+        self.rejected_positions: set[str] = set()
         self.cache_hits = 0
         self.cloud_hits = 0
         self.tablebase_hits = 0
@@ -575,7 +594,7 @@ async def _reanalyze_locked(
             job.deep_analyzed_positions = stats.deep_done
             job.deep_total_positions = stats.deep_total
             if stats.games_incomplete:
-                job.error = _incomplete_message(stats.games_incomplete)
+                job.error = _incomplete_message(stats.games_incomplete, stats.games_rejected)
             await session.commit()
         await optimize_database()
         logger.info(
@@ -1184,7 +1203,10 @@ async def _analyze_single_game(
         await session.commit()
 
         if failed_fen is not None:
-            return await _leave_unanalyzed(session, gid, jid, stats, f"inventory pass failed at {failed_fen}")
+            return await _leave_unanalyzed(
+                session, gid, jid, stats, f"inventory pass failed at {failed_fen}",
+                rejected=failed_fen in stats.rejected_positions,
+            )
 
         missing = missing_positions(game.moves, move_evals)
         if missing:
@@ -1236,7 +1258,10 @@ async def _analyze_single_game(
             await session.commit()
 
         if failed_fen is not None:
-            return await _leave_unanalyzed(session, gid, jid, stats, f"deep pass failed at {failed_fen}")
+            return await _leave_unanalyzed(
+                session, gid, jid, stats, f"deep pass failed at {failed_fen}",
+                rejected=failed_fen in stats.rejected_positions,
+            )
 
         # Classify moves + motifs + endgame reach (shared with migration 2).
         classified = classify_game_moves(game.moves, game.user_color, move_evals)
@@ -1350,8 +1375,8 @@ async def _deep_round(ctx: _DeepContext, selection: Any) -> str | None:
                 nodes=settings.deep_nodes or None,
                 timeout=deep_search_timeout(ctx.timeout),
             )
-        except Exception:
-            logger.exception("Deep analysis failed for %s", pos.fen_key)
+        except Exception as e:
+            _log_search_failure("Deep analysis failed for %s", pos.fen_key, e, stats)
             failed_fen = str(pos.fen_key)
             break
         if not _has_score(result):
@@ -1404,8 +1429,8 @@ async def _inventory_search(
                 prefetch=False,
                 timeout=timeout,
             )
-        except Exception:
-            logger.exception("Failed to analyze %s", pos.fen_key)  # type: ignore[attr-defined]
+        except Exception as e:
+            _log_search_failure("Failed to analyze %s", pos.fen_key, e, stats)  # type: ignore[attr-defined]
             return str(pos.fen_key)  # type: ignore[attr-defined]
         if not _has_score(result):
             logger.warning("No score returned for %s", pos.fen_key)  # type: ignore[attr-defined]
@@ -1413,6 +1438,17 @@ async def _inventory_search(
         _record_inventory_eval(session, pos, pid_s, result, move_evals, stats)
         await _maybe_write_progress(jid, stats, progress)
     return None
+
+
+def _log_search_failure(msg: str, fen: object, exc: Exception, stats: _Stats) -> None:
+    """Log a failed search. A position the engine refused as invalid is
+    remembered (``stats.rejected_positions``) so the game is counted apart,
+    and logged with the engine's own reason instead of a traceback."""
+    if isinstance(exc, EngineRejectedError):
+        stats.rejected_positions.add(str(fen))
+        logger.error(msg + ": Stockfish refused the position (%s)", fen, exc)
+        return
+    logger.error(msg, fen, exc_info=exc)
 
 
 async def _cached_evals(
@@ -1439,8 +1475,22 @@ async def _cached_evals(
     return {key: _eval_entry_from_row(row) for key, row in best.items()}
 
 
-def _row_rank(row: PositionEval) -> tuple[bool, int]:
-    return _deep_enough({"depth": row.depth, "nodes": row.nodes}), row.depth
+def _row_rank(row: PositionEval) -> tuple[bool, int, datetime]:
+    """Cache preference: deep enough for the deep pass, then deeper, then
+    more recent (the tie-break the re-classify migrations and the insights
+    use too, so two engines' rows at the same depth resolve the same way)."""
+    return (
+        _deep_enough({"depth": row.depth, "nodes": row.nodes}), row.depth,
+        _naive_utc(row.computed_at),
+    )
+
+
+def _naive_utc(ts: datetime | None) -> datetime:
+    if ts is None:
+        return datetime.min
+    if ts.tzinfo is not None:
+        return ts.astimezone(timezone.utc).replace(tzinfo=None)
+    return ts
 
 
 def _deep_enough(entry: dict[str, object]) -> bool:
@@ -1515,10 +1565,15 @@ async def _leave_unanalyzed(
     jid: uuid_mod.UUID,
     stats: _Stats,
     reason: str,
+    *,
+    rejected: bool = False,
 ) -> bool:
     """Bail out of a game without classifying it. Already-recorded evals
-    are committed (cache); ``analyzed_at`` stays NULL for a later retry."""
+    are committed (cache); ``analyzed_at`` stays NULL for a later retry.
+    ``rejected``: it stopped at a position the engine refused as invalid."""
     stats.games_incomplete += 1
+    if rejected:
+        stats.games_rejected += 1
     logger.warning("Game %s left unanalyzed (will be retried): %s", gid, reason)
     await _write_job_progress(session, jid, stats)
     await _write_pending_evals(session)

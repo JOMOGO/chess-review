@@ -17,6 +17,7 @@ from chess_review.ingestion.termination import UNKNOWN as UNKNOWN_TERMINATION
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
 from chess_review.schemas import GameUpdate
 from chess_review.util.fen import fen_key
+from chess_review.util.uci import standard_uci
 
 router = APIRouter(tags=["games"])
 
@@ -433,7 +434,4 @@ def _standard_uci(fen: str | None, uci: str | None) -> str | None:
     legal in ``fen`` is returned as it is."""
     if not fen or not uci:
         return uci
-    try:
-        return chess.Board(fen + " 0 1").parse_uci(uci).uci()
-    except ValueError:
-        return uci
+    return standard_uci(fen, uci)

@@ -14,7 +14,6 @@ from typing import Any
 
 import httpx
 import pytest
-import respx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review import main as main_mod
@@ -67,10 +66,14 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(startup_mod, "StockfishPool", FakePool)
     monkeypatch.setattr(startup_mod.settings, "stockfish_path", "")
 
-    async def found(on_download: Any = None) -> Path:
-        return Path("stockfish.exe")
+    async def found(on_download: Any = None, on_update: Any = None) -> sf_download.EngineSetup:
+        return _setup()
 
     monkeypatch.setattr(sf_download, "ensure_stockfish", found)
+
+
+def _setup(path: str = "stockfish.exe") -> sf_download.EngineSetup:
+    return sf_download.EngineSetup(Path(path), "Stockfish 19")
 
 
 async def _health(client: httpx.AsyncClient) -> dict[str, Any]:
@@ -139,10 +142,10 @@ async def test_migration_failure_reports_error(
 
     download_called = False
 
-    async def download(on_download: Any = None) -> Path:
+    async def download(on_download: Any = None, on_update: Any = None) -> sf_download.EngineSetup:
         nonlocal download_called
         download_called = True
-        return Path("stockfish.exe")
+        return _setup()
 
     monkeypatch.setattr(startup_mod, "run_migrations", broken)
     monkeypatch.setattr(sf_download, "ensure_stockfish", download)
@@ -260,7 +263,7 @@ async def test_failed_download_is_reported_and_retry_recovers(
     attempts = 0
     allow_success = asyncio.Event()
 
-    async def flaky_download(on_download: Any = None) -> Path:
+    async def flaky_download(on_download: Any = None, on_update: Any = None) -> sf_download.EngineSetup:
         nonlocal attempts
         attempts += 1
         if on_download is not None:
@@ -270,7 +273,7 @@ async def test_failed_download_is_reported_and_retry_recovers(
                 "Could not download Stockfish: GitHub could not be reached."
             )
         await allow_success.wait()
-        return Path("stockfish.exe")
+        return _setup()
 
     recovered: list[dict[str, Any]] = []
 
@@ -352,7 +355,7 @@ async def test_shutdown_during_download_cancels_startup(
     started = asyncio.Event()
     cancelled = False
 
-    async def endless_download(on_download: Any = None) -> Path:
+    async def endless_download(on_download: Any = None, on_update: Any = None) -> sf_download.EngineSetup:
         nonlocal cancelled
         started.set()
         try:
@@ -413,40 +416,14 @@ async def test_pool_without_binary_is_unavailable() -> None:
     await pool.stop()
 
 
-# --- sf_download -------------------------------------------------------------------
-
-def test_download_failure_gives_readable_reason(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sf_download, "_find_existing", lambda: None)
-    monkeypatch.setattr(sf_download, "detect_best_tier", lambda: "bmi2")
-    notified: list[bool] = []
-    with respx.mock(assert_all_called=False) as mock:
-        route = mock.get(url__startswith="https://github.com/").mock(
-            side_effect=httpx.ConnectError("offline"),
-        )
-        with pytest.raises(sf_download.StockfishDownloadError, match="could not be reached"):
-            sf_download.ensure_stockfish_blocking(on_download=lambda: notified.append(True))
-    assert notified == [True]
-    assert route.call_count == 1  # offline: the fallback tier isn't tried as well
-
-
-def test_download_http_error_tries_fallback_tier(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sf_download, "_find_existing", lambda: None)
-    monkeypatch.setattr(sf_download, "detect_best_tier", lambda: "bmi2")
-    with respx.mock(assert_all_called=False) as mock:
-        route = mock.get(url__startswith="https://github.com/").mock(
-            return_value=httpx.Response(404),
-        )
-        with pytest.raises(sf_download.StockfishDownloadError, match="HTTP 404"):
-            sf_download.ensure_stockfish_blocking()
-    assert route.call_count == 2  # bmi2, then x86-64
-
+# --- sf_download (more in test_engine_update.py) --------------------------------
 
 async def test_ensure_stockfish_does_not_block_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     release = threading.Event()
 
-    def slow(on_download: Any = None) -> Path:
+    def slow(on_download: Any = None, on_update: Any = None) -> sf_download.EngineSetup:
         assert release.wait(timeout=5)
-        return Path("stockfish.exe")
+        return _setup()
 
     # The autouse fixture replaced ensure_stockfish; use the real one here.
     monkeypatch.undo()
@@ -455,4 +432,4 @@ async def test_ensure_stockfish_does_not_block_the_loop(monkeypatch: pytest.Monk
     await asyncio.sleep(0.05)  # the loop keeps running meanwhile
     assert not task.done()
     release.set()
-    assert await asyncio.wait_for(task, timeout=5) == Path("stockfish.exe")
+    assert (await asyncio.wait_for(task, timeout=5)).path == Path("stockfish.exe")

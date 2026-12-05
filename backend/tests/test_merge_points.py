@@ -68,8 +68,8 @@ def fake_engine_setup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(startup_mod, "StockfishPool", FakePool)
     monkeypatch.setattr(startup_mod.settings, "stockfish_path", "")
 
-    async def found(on_download: Any = None) -> Path:
-        return Path("stockfish.exe")
+    async def found(on_download: Any = None, on_update: Any = None) -> sf_download.EngineSetup:
+        return sf_download.EngineSetup(Path("stockfish.exe"), "Stockfish 19")
 
     monkeypatch.setattr(sf_download, "ensure_stockfish", found)
 

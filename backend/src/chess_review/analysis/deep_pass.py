@@ -45,6 +45,7 @@ from typing import Any
 
 from chess_review.engine.analysis_orchestrator import eval_to_cp
 from chess_review.engine.scores import win_percent
+from chess_review.util.uci import same_move
 
 EvalEntry = dict[str, object]
 
@@ -89,7 +90,8 @@ def select_deep_positions(
     """Pick the positions of one game for the deep pass.
 
     ``moves`` are ordered by ply and have ``ply``, ``uci``, ``is_user_move``,
-    ``position_before_id`` and ``position_after_id``; ``evals`` maps
+    ``position_before_id``, ``position_after_id`` and
+    ``position_before.fen_key``; ``evals`` maps
     ``str(position_id)`` to the inventory eval of every position.
     ``is_done(pid)`` says whether a position needs no deep search (exact, or
     already evaluated deep enough). ``forced`` maps each forced-move position
@@ -108,8 +110,9 @@ def select_deep_positions(
             continue
         if not move.is_user_move:
             continue
-        best = before.get("best_move_uci") or ""
-        if not best or best == move.uci:
+        best = str(before.get("best_move_uci") or "")
+        # Read on the position: castling may be stored as king-takes-rook.
+        if not best or same_move(move.position_before.fen_key, best, move.uci):
             continue
         sign = 1 if move.ply % 2 == 1 else -1
         mover_cp_before = sign * _score(before)

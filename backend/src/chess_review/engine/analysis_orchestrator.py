@@ -12,7 +12,7 @@ from chess_review.engine.lichess_tablebase import LichessTablebaseClient
 from chess_review.engine.scores import FORCED_RESULT_CP, TB_WIN_CP, win_percent
 from chess_review.engine.scores import MATED_CP as MATED_CP
 from chess_review.engine.scores import mated_cp as mated_cp
-from chess_review.engine.stockfish_pool import StockfishPool
+from chess_review.engine.stockfish_pool import StockfishPool, engine_eval_name, eval_engine_name
 
 logger = logging.getLogger(__name__)
 
@@ -185,15 +185,20 @@ class AnalysisOrchestrator:
             info = await self._sf.analyse_on(
                 engine, board, target_depth, game=game, nodes=nodes, timeout=timeout,  # type: ignore[arg-type]
             )
+            # The name the engine itself reports ("Stockfish 19" ->
+            # "stockfish-19"), also for a binary set with
+            # CHESS_REVIEW_STOCKFISH_PATH.
+            engine_name = engine_eval_name(engine)
         else:
             info = await self._sf.analyse(board, target_depth, game=game)
+            engine_name = eval_engine_name(self._sf.engine_name)
         cp, mate = score_to_cp(info)
         pv_moves = info.get("pv", [])
         best_uci = pv_moves[0].uci() if pv_moves else ""
         pv_str = " ".join(m.uci() for m in pv_moves[:5])
 
         return {
-            "engine": "stockfish-18",
+            "engine": engine_name,
             "depth": info.get("depth", target_depth),
             "eval_cp": cp,
             "eval_mate": mate,

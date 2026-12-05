@@ -41,6 +41,7 @@ from chess_review.engine.analysis_orchestrator import (
 )
 from chess_review.engine.scores import MATED_CP
 from chess_review.models import EndgameReach, MoveTactic
+from chess_review.util.uci import same_move, standard_line, standard_uci
 
 logger = logging.getLogger(__name__)
 
@@ -212,11 +213,15 @@ def classify_game_moves(
     for i, move in enumerate(moves):
         be = move_evals[str(move.position_before_id)]
         cp_before, cp_after = scores[i]
-        best_uci = be.get("best_move_uci") or ""
+        best_uci = str(be.get("best_move_uci") or "")
+        fen_before = move.position_before.fen_key
+        # The stored best move may write castling as king-takes-rook (the
+        # Lichess cloud does): read it on the position before comparing.
+        played_best = bool(best_uci) and same_move(fen_before, best_uci, move.uci)
 
         if not best_uci:
             cp_after_best = cp_before
-        elif best_uci == move.uci:
+        elif played_best:
             cp_after_best = cp_after
         else:
             cp_after_best = cp_before
@@ -246,7 +251,7 @@ def classify_game_moves(
             move.is_user_move
             and classification in ("mistake", "blunder", "miss")
             and best_uci
-            and best_uci != move.uci
+            and not played_best
         ):
             pv_str = be.get("pv", "")
             if isinstance(pv_str, str):
@@ -254,8 +259,8 @@ def classify_game_moves(
                 try:
                     motifs = detect_motifs(
                         board.fen(),
-                        str(best_uci),
-                        pv_str,
+                        standard_uci(fen_before, best_uci),
+                        standard_line(fen_before, pv_str),
                         eval_mate if isinstance(eval_mate, int) else None,
                     )
                 except Exception:

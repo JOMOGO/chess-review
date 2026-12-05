@@ -1,7 +1,7 @@
 # Chess Review
 
 A single-user **Windows desktop app** that imports your entire chess.com or
-Lichess game history, analyzes every position with **Stockfish 18**, and
+Lichess game history, analyzes every position with **Stockfish 19**, and
 surfaces patterns across all your games — not just one-off blunders.
 
 ## What it shows you
@@ -20,11 +20,12 @@ surfaces patterns across all your games — not just one-off blunders.
 - **Two-pass Stockfish analysis**: an inventory pass at depth 14 over every position, then a deep pass at depth 25 on the positions on either side of any move whose eval swings by more than 100 cp, plus a few likely missed tactics per game. Both depths can be changed on the Settings page.
 - **Engine pinned per game** so the transposition table stays hot across overlapping positions in the same game. The live analysis board uses one extra, separate engine (all cores when idle, the cores the pool leaves free during an import), so it never takes a pool engine.
 - **Cache layered before the engine**: in-DB `PositionEval` rows → Lichess tablebase (≤7 pieces) → Lichess cloud eval (opening only; switched off for the rest of a job after repeated timeouts or rate limits, so a throttled cloud never stalls the engines) → local Stockfish.
-- **Stockfish is downloaded on first launch** (not bundled): a CPU-tier-matched Stockfish 18 build (AVX-512 → BMI2 → x86-64 fallback chain, picked via CPUID). The window opens right away and shows the download; if it fails, the progress panel has a retry button.
+- **Stockfish is downloaded on first launch** (not bundled): the official Stockfish 19 "universal" Windows build, which picks the fastest code for your processor by itself. The download is checked against its SHA-256 and test-run before it is used. The window opens right away and shows the download; if it fails, the progress panel has a retry button.
+- **Stockfish updates with the app**: when an app update moves to a newer Stockfish, the next start downloads it, tests it and only then switches; the old engine is removed. If that fails (offline, blocked), the app keeps using the old engine, says why, and tries again at the next start or with the retry button. A binary set with `CHESS_REVIEW_STOCKFISH_PATH` is never replaced. Each stored evaluation records the engine that made it (`stockfish-18`, `stockfish-19`, ...); older evaluations keep counting as cache.
 
 ## Install
 
-Download `ChessReview-Setup-vX.Y.Z.exe` from the [Releases](../../releases) page and run it. It installs per-user (no admin prompt) and adds a Start Menu shortcut (and an optional desktop shortcut). Since the installer is unsigned, Windows SmartScreen may warn on first run — choose **More info → Run anyway**. The first start needs an internet connection to download Stockfish (about 30 MB).
+Download `ChessReview-Setup-vX.Y.Z.exe` from the [Releases](../../releases) page and run it. It installs per-user (no admin prompt) and adds a Start Menu shortcut (and an optional desktop shortcut). Since the installer is unsigned, Windows SmartScreen may warn on first run — choose **More info → Run anyway**. The first start needs an internet connection to download Stockfish (about 80 MB).
 
 App data (SQLite DB, log, the auto-downloaded Stockfish binary, WebView2 profile) lives in `%LOCALAPPDATA%\ChessReview\`, separate from the program files; the Settings page shows the paths and opens them in Explorer. Uninstall via **Settings → Apps → "Chess Review"** (or the Start Menu uninstaller); your data folder is left intact — delete `%LOCALAPPDATA%\ChessReview\` manually to remove it.
 
@@ -102,8 +103,8 @@ Backend: Python 3.12, FastAPI, SQLAlchemy 2 (async) + SQLite (`aiosqlite`), `pyt
 
 Frontend: React 19, Vite, TypeScript, Tailwind 4, TanStack Query, `react-chessboard`, `chess.js` (variations on the analysis board), Recharts, react-router v7.
 
-Engine: Stockfish 18, called via UCI subprocess from a per-process engine pool.
+Engine: Stockfish 19, called via UCI subprocess from a per-process engine pool.
 
 ## License
 
-[GPL-3.0-only](LICENSE). Stockfish 18, which the app downloads on first start, is also GPL-3.0-only.
+[GPL-3.0-only](LICENSE). Stockfish 19, which the app downloads on first start, is also GPL-3.0-only.

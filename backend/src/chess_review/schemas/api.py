@@ -23,12 +23,20 @@ class HealthResponse(BaseModel):
     # reason when the engine is unavailable.
     engine_state: str
     engine_error: str | None = None
+    # True while an older Stockfish is being replaced by the release the app
+    # expects (at startup: during the downloading_engine phase).
+    engine_updating: bool = False
+    # Readable reason when that replacement failed and the old engine is
+    # still in use; /api/engine/retry tries again.
+    engine_notice: str | None = None
 
 
 class EngineRetryResponse(BaseModel):
     started: bool
     engine_state: str
     engine_error: str | None = None
+    engine_updating: bool = False
+    engine_notice: str | None = None
 
 
 # Shape only: the name becomes part of a URL at the source, so whitespace,

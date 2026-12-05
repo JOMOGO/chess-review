@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import subprocess
 import sys
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ import chess.engine
 
 from chess_review.config import settings
 
-_POPEN_FLAGS: dict[str, object] = {}
+_POPEN_FLAGS: dict[str, Any] = {}
 if sys.platform == "win32":
     _POPEN_FLAGS["creationflags"] = subprocess.CREATE_NO_WINDOW
 
@@ -88,6 +89,76 @@ class EngineTimeoutError(RuntimeError):
     as hung and replaced when it is released (see ``release``)."""
 
 
+class EngineRejectedError(chess.engine.EngineTerminatedError):
+    """The engine refused a position or command and ended itself.
+
+    Stockfish 19 validates every ``position``/``setoption``/``go`` it gets;
+    on an invalid one it prints ``info string CRITICAL ERROR: Command ...
+    failed. Reason: ...`` and exits. ``str(e)`` is that line (without the
+    ``info string`` prefix). The dead engine is replaced when it is released,
+    like any engine that died."""
+
+
+# Names the eval cache uses for sources that are not a UCI engine. An engine
+# whose name would collide with one of them gets a prefix (``eval_engine_name``).
+_RESERVED_EVAL_ENGINES = frozenset({
+    "terminal", "lichess-cloud", "lichess-tablebase", "forced-move",
+})
+
+
+def eval_engine_name(uci_name: object) -> str:
+    """The ``PositionEval.engine`` value for an engine that reports
+    ``uci_name`` as its UCI ``id name``: lower case, runs of whitespace as
+    ``-`` ("Stockfish 19" -> "stockfish-19", "Stockfish dev-20260901-abc"
+    -> "stockfish-dev-20260901-abc"). Empty or unknown -> "uci-engine"."""
+    name = re.sub(r"\s+", "-", str(uci_name or "").strip().lower())
+    name = re.sub(r"[^a-z0-9._+-]", "", name)[:64]
+    if not name:
+        return "uci-engine"
+    if name in _RESERVED_EVAL_ENGINES:
+        return f"engine-{name}"
+    return name
+
+
+def engine_eval_name(engine: object) -> str:
+    """``eval_engine_name`` of a running engine (its ``id name``)."""
+    ident = getattr(engine, "id", None)
+    return eval_engine_name(ident.get("name") if isinstance(ident, dict) else None)
+
+
+class GuardedUciProtocol(chess.engine.UciProtocol):
+    """``UciProtocol`` that notices the line Stockfish 19+ prints right
+    before it ends itself over an invalid position or command, logs it, and
+    keeps it in ``critical_error`` (see ``EngineRejectedError``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.critical_error: str | None = None
+
+    def line_received(self, line: str) -> None:
+        if "CRITICAL ERROR" in line:
+            self.critical_error = line.removeprefix("info string").strip()
+            logger.error("Stockfish refused a command and is ending: %s", self.critical_error)
+
+
+def _rejection(engine: object) -> EngineRejectedError | None:
+    line = getattr(engine, "critical_error", None)
+    return EngineRejectedError(line) if line else None
+
+
+async def _guarded(engine: object, search: Coroutine[Any, Any, Any]) -> Any:
+    """Await an engine call; when the engine ended itself over an invalid
+    command, raise ``EngineRejectedError`` with its reason instead of the
+    bare ``EngineTerminatedError``."""
+    try:
+        return await search
+    except chess.engine.EngineError as e:
+        rejected = _rejection(engine)
+        if rejected is not None:
+            raise rejected from e
+        raise
+
+
 class StockfishPool:
     """Manages a pool of Stockfish engine processes."""
 
@@ -131,6 +202,12 @@ class StockfishPool:
         # Engines whose search ran past its time bound (``analyse_on``): they
         # are ended and replaced when released instead of going back.
         self._hung: set[int] = set()
+        # The binary each running engine was started from (by ``id``), so
+        # engines started before ``switch_binary`` are replaced instead of
+        # handed out again; and the ``id name`` of the newest engine.
+        self._engine_path: dict[int, str] = {}
+        self._interactive_path: str | None = None
+        self._current_name: str | None = None
 
     @property
     def available(self) -> bool:
@@ -138,9 +215,22 @@ class StockfishPool:
 
     @property
     def engine_name(self) -> str:
+        """The UCI ``id name`` of the engine the pool runs ("Stockfish 19").
+        After ``switch_binary``, the new binary's name."""
         if self._engines:
-            return self._engines[0].id.get("name", "unknown")
+            return self._current_name or self._engines[-1].id.get("name", "unknown")
         return "not started"
+
+    @property
+    def path(self) -> str:
+        """The binary new engines are started from."""
+        return self._path
+
+    def uses_path(self, path: str) -> bool:
+        """True while any engine process of this pool runs from ``path``."""
+        if self._interactive is not None and self._interactive_path == path:
+            return True
+        return any(self._engine_path.get(id(e)) == path for e in self._engines)
 
     async def start(self) -> None:
         # ``Path("")`` is the current directory, so check for a file.
@@ -167,6 +257,7 @@ class StockfishPool:
                     threads=self._interactive_threads,
                     hash_mb=self._interactive_hash_mb,
                 )
+                self._interactive_path = self._path
         except BaseException:
             # Cancelled (app closing) or failed half-way: don't leave the
             # engines that did start running without an owner.
@@ -195,8 +286,14 @@ class StockfishPool:
         failure so the caller can leave that slot empty. ``threads``/``hash_mb``
         override the pool defaults (used for the interactive engine).
         """
+        path = self._path
         try:
-            transport, engine = await chess.engine.popen_uci(self._path, **_POPEN_FLAGS)
+            transport, engine = await GuardedUciProtocol.popen(path, **_POPEN_FLAGS)
+            try:
+                await engine.initialize()
+            except BaseException:
+                transport.close()
+                raise
             uci_options: dict[str, object] = {
                 "Threads": settings.sf_threads if threads is None else threads,
                 "Hash": self._hash_mb if hash_mb is None else hash_mb,
@@ -209,6 +306,9 @@ class StockfishPool:
             except BaseException:
                 transport.close()  # ends the process; it isn't in the pool yet
                 raise
+            self._engine_path[id(engine)] = path
+            if path == self._path:
+                self._current_name = engine.id.get("name", "unknown")
             return engine
         except Exception:
             logger.exception("Failed to spawn Stockfish")
@@ -227,10 +327,69 @@ class StockfishPool:
                 return False
         except Exception:
             return False
+        # A process that exited by itself (crashed, or Stockfish 19 ending
+        # itself over an invalid command) leaves its transport open until
+        # someone closes it: check the exit code too.
+        get_returncode = getattr(transport, "get_returncode", None)
+        if callable(get_returncode):
+            try:
+                if get_returncode() is not None:
+                    return False
+            except Exception:
+                return False
+        exited = getattr(engine, "returncode", None)
+        if isinstance(exited, asyncio.Future) and exited.done():
+            return False
         proc = getattr(transport, "_proc", None)
         if proc is not None and getattr(proc, "returncode", None) is not None:
             return False
         return True
+
+    def _forget(self, engine: chess.engine.UciProtocol) -> None:
+        """Take an engine that is being ended out of the pool's books."""
+        try:
+            self._engines.remove(engine)
+        except ValueError:
+            pass
+        self._engine_path.pop(id(engine), None)
+
+    def _is_stale(self, engine: chess.engine.UciProtocol) -> bool:
+        """Started from a binary the pool no longer uses (``switch_binary``)."""
+        return self._engine_path.get(id(engine), self._path) != self._path
+
+    async def switch_binary(self, path: str) -> None:
+        """Start every engine from ``path`` from now on, without stopping
+        work in progress: idle engines are replaced right away, an engine
+        pinned by a game finishes that game and is replaced when it is
+        released (so per-game pinning and its warm hash table stay intact),
+        and the interactive engine is restarted. Used when a newer Stockfish
+        was installed while the old one was running."""
+        if path == self._path:
+            return
+        logger.info("Switching Stockfish binary: %s -> %s", self._path, path)
+        self._path = path
+        # The queue holds exactly the idle engines, one semaphore permit each
+        # (acquire takes a permit, then an engine).
+        while not self._available.empty() and not self._semaphore.locked():
+            await self._semaphore.acquire()
+            engine = self._available.get_nowait()
+            self._forget(engine)
+            self._in_background(self._end_and_replace(engine))
+        async with self._interactive_lock:
+            old = self._interactive
+            if old is not None and not self._stopping:
+                try:
+                    await asyncio.wait_for(old.quit(), timeout=2.0)
+                except Exception:
+                    transport = getattr(old, "transport", None)
+                    if transport is not None:
+                        transport.close()
+                self._interactive = await self._spawn_one(
+                    threads=self._interactive_threads,
+                    hash_mb=self._interactive_hash_mb,
+                )
+                self._interactive_path = path
+                self._interactive_threads_active = self._interactive_threads
 
     async def _replace_dead(self) -> None:
         """Spawn a fresh Stockfish to fill a slot a dead engine just vacated."""
@@ -277,13 +436,14 @@ class StockfishPool:
             await asyncio.wait_for(engine.ping(), timeout=SETTLE_TIMEOUT_S)
         except Exception:
             logger.warning("Interrupted Stockfish engine did not settle; replacing it")
-            try:
-                self._engines.remove(engine)
-            except ValueError:
-                pass
+            self._forget(engine)
             await self._end_and_replace(engine)
             return
         if self._stopping:
+            return
+        if self._is_stale(engine):
+            self._forget(engine)
+            await self._end_and_replace(engine)
             return
         self._available.put_nowait(engine)
         self._semaphore.release()
@@ -326,6 +486,7 @@ class StockfishPool:
                 pass
             self._interactive = None
         self._engines.clear()
+        self._engine_path.clear()
         self._started = False
         logger.info("StockfishPool stopped")
 
@@ -348,11 +509,11 @@ class StockfishPool:
             raise RuntimeError("Stockfish not available")
         interrupted = False
         try:
-            return await engine.analyse(
+            return await _guarded(engine, engine.analyse(  # type: ignore[no-any-return]
                 board,
                 chess.engine.Limit(depth=depth),
                 game=game,
-            )
+            ))
         except asyncio.CancelledError:
             interrupted = True
             raise
@@ -387,6 +548,14 @@ class StockfishPool:
                 # have no owner) or was never started (no binary).
                 raise RuntimeError("Stockfish not available")
             engine = self._interactive
+            if engine is not None and self._interactive_path != self._path:
+                try:
+                    await asyncio.wait_for(engine.quit(), timeout=2.0)
+                except Exception:
+                    transport = getattr(engine, "transport", None)
+                    if transport is not None:
+                        transport.close()
+                engine = None
             if engine is None or not self._engine_alive(engine):
                 engine = await self._spawn_one(
                     threads=self._interactive_threads,
@@ -400,6 +569,7 @@ class StockfishPool:
                         pass
                     raise RuntimeError("Stockfish not available")
                 self._interactive = engine
+                self._interactive_path = self._path
                 self._interactive_threads_active = self._interactive_threads
             if engine is None:
                 raise RuntimeError("Interactive Stockfish engine unavailable")
@@ -407,11 +577,11 @@ class StockfishPool:
             if want != self._interactive_threads_active:
                 await engine.configure({"Threads": want})
                 self._interactive_threads_active = want
-            info = await engine.analyse(
+            info = await _guarded(engine, engine.analyse(
                 board,
                 chess.engine.Limit(depth=depth),
                 multipv=multipv,
-            )
+            ))
             return list(info) if isinstance(info, list) else [info]
 
     @property
@@ -464,17 +634,11 @@ class StockfishPool:
             # stuck in it, so it never goes back. End it and start a fresh
             # one in its slot.
             self._hung.discard(id(engine))
-            try:
-                self._engines.remove(engine)
-            except ValueError:
-                pass
+            self._forget(engine)
             self._in_background(self._end_and_replace(engine))
             return
         if not self._engine_alive(engine):
-            try:
-                self._engines.remove(engine)
-            except ValueError:
-                pass
+            self._forget(engine)
             # Replacement is async (popen + configure); fire-and-forget so
             # the caller's release() returns immediately. Semaphore stays
             # decremented until the new engine is ready.
@@ -482,6 +646,13 @@ class StockfishPool:
             return
         if interrupted:
             self._in_background(self._settle(engine))
+            return
+        if self._is_stale(engine):
+            # Started from the binary used before ``switch_binary``: this
+            # game is done with it, so a fresh one from the new binary
+            # takes its slot.
+            self._forget(engine)
+            self._in_background(self._end_and_replace(engine))
             return
         self._available.put_nowait(engine)
         self._semaphore.release()
@@ -522,9 +693,11 @@ class StockfishPool:
         """
         limit = chess.engine.Limit(depth=depth, nodes=nodes or None)
         if timeout is None or timeout <= 0:
-            return await engine.analyse(board, limit, game=game)
+            return await _guarded(engine, engine.analyse(board, limit, game=game))  # type: ignore[no-any-return]
         try:
-            return await asyncio.wait_for(engine.analyse(board, limit, game=game), timeout)
+            return await asyncio.wait_for(
+                _guarded(engine, engine.analyse(board, limit, game=game)), timeout,
+            )
         except TimeoutError as e:
             self._hung.add(id(engine))
             logger.error(

@@ -45,6 +45,19 @@ async def analyze_position(
         board = chess.Board(body.fen)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid FEN")
+    # Stockfish 19 ends itself on a position it considers invalid, so only
+    # a legal one goes to the engine. Castling rights without the rook or
+    # king in place and an en-passant square without a capture are dropped
+    # first (harmless leftovers of a board editor), anything else that is
+    # wrong (no or two kings, the side not to move in check, pawns on the
+    # first or last rank, ...) is refused.
+    board.castling_rights = board.clean_castling_rights()
+    if board.ep_square is not None and not board.has_legal_en_passant():
+        board.ep_square = None
+    if not board.is_valid():
+        raise HTTPException(
+            status_code=400, detail="This position is not legal, so the engine can't analyse it.",
+        )
 
     turn = "white" if board.turn == chess.WHITE else "black"
 

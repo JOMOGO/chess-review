@@ -1140,6 +1140,47 @@ async def _step17_add_practice_daily_no_set_table(conn: AsyncConnection) -> str:
     return "table already present" if existed else "table created"
 
 
+# --- step 18 -------------------------------------------------------------------
+
+async def _step18_reclassify_castling_best_moves(conn: AsyncConnection) -> str:
+    """Re-classify every analyzed game from its stored evals, now that a
+    stored best move is read on its position before it is compared.
+
+    Best moves from the Lichess cloud write castling as king-takes-rook
+    ("e1h1"), the played moves as the king's two-square move ("e1g1"). The
+    classifier compared the two as text, so castling exactly as the engine
+    recommended counted as another move (graded against the eval before the
+    move instead of after it), and the motif detector skipped such best
+    moves. Both read the stored move with ``util/uci.py`` now. This step
+    runs the shared re-classify routine (``_reclassify_batch``, as steps 2,
+    4 and 12 do): classification, cp loss, phase, accuracy, motif rows and
+    the endgame entry are written again. No engine work; notes, bookmarks,
+    practice attempts and the daily sets are not touched. A game whose evals
+    are incomplete is reset, as in those steps (none are expected).
+    """
+    games = (await conn.execute(
+        select(Game.id, Game.user_color, Game.user_result)
+        .where(Game.analyzed_at.isnot(None))
+        .order_by(Game.id)
+    )).all()
+    reclassified = 0
+    moves_changed = 0
+    reset: list[uuid.UUID] = []
+    for batch in _chunks(games, _RECLASSIFY_GAMES_PER_BATCH):
+        done, changed, failed = await _reclassify_batch(conn, batch)
+        reclassified += done
+        moves_changed += changed
+        reset.extend(failed)
+    if reset:
+        await _reset_games(conn, reset)
+    logger.info(
+        "Migration 18: re-classified %d game(s) with castling read on the position "
+        "(%d move(s) changed, %d reset)",
+        reclassified, moves_changed, len(reset),
+    )
+    return f"{reclassified} game(s) re-classified, {moves_changed} move(s) changed, {len(reset)} reset"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1158,6 +1199,7 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (15, "unique-games-per-player", _step15_unique_games_per_player),
     (16, "add-practice-daily-items-table", _step16_add_practice_daily_items_table),
     (17, "add-practice-daily-no-set-table", _step17_add_practice_daily_no_set_table),
+    (18, "reclassify-castling-best-moves", _step18_reclassify_castling_best_moves),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

@@ -146,6 +146,9 @@ async def require_ready(
         if not allowed:
             if phase == PHASE_ERROR and startup and startup.state.error:
                 detail = startup.state.error
+            elif startup and startup.state.engine_updating:
+                label = "updating Stockfish"
+                detail = f"Chess Review is still starting up ({label}). Try again in a moment."
             else:
                 label = _PHASE_LABELS.get(phase, "starting")
                 detail = f"Chess Review is still starting up ({label}). Try again in a moment."
@@ -204,23 +207,28 @@ async def health(request: Request) -> HealthResponse:
         status=status, version=__version__, db=db_ok, engine=engine_name, queue=queue_ok,
         startup=st.phase, startup_error=st.error,
         engine_state=st.engine_state, engine_error=st.engine_error,
+        engine_updating=st.engine_updating, engine_notice=st.engine_notice,
     )
 
 
 @app.post("/api/engine/retry", response_model=EngineRetryResponse)
 async def retry_engine(request: Request) -> EngineRetryResponse:
-    """Try again to download and start Stockfish without restarting the app.
+    """Try again to download and start Stockfish without restarting the app,
+    or, when an update to the expected Stockfish release failed earlier
+    (``engine_notice``), to install it while the old engine keeps running.
 
-    Does nothing (``started: false``) when the engine is already running or
-    an attempt is still in progress. The attempt runs in the background;
-    follow it through ``engine_state`` in ``/api/health``. On success the
-    games that still need analysis are queued.
+    Does nothing (``started: false``) when the engine is running with
+    nothing to update, or an attempt is still in progress. The attempt runs
+    in the background; follow it through ``engine_state`` /
+    ``engine_updating`` / ``engine_notice`` in ``/api/health``. When a
+    missing engine starts, the games that still need analysis are queued.
     """
     startup: Startup = request.app.state.startup
     started = startup.retry_engine()
     st = startup.state
     return EngineRetryResponse(
         started=started, engine_state=st.engine_state, engine_error=st.engine_error,
+        engine_updating=st.engine_updating, engine_notice=st.engine_notice,
     )
 
 

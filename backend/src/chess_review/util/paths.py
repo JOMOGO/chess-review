@@ -52,10 +52,10 @@ def _find_stockfish_in(dir_: Path) -> Path | None:
 def get_stockfish_path() -> Path:
     """Locate the Stockfish binary.
 
-    Only looks at ``%LOCALAPPDATA%/ChessReview/engine/`` — where the auto
-    downloader caches a CPU-tier-matched build on first launch. If nothing
-    is cached yet, returns the target path so the downloader knows where
-    to put it.
+    Only looks at ``%LOCALAPPDATA%/ChessReview/engine/``, where the auto
+    downloader keeps the Stockfish it downloaded (the app itself picks the
+    engine there by the release it reports, see ``engine/sf_download.py``).
+    If nothing is there yet, returns the path a binary would get.
     """
     sf_dir = get_stockfish_dir()
     found = _find_stockfish_in(sf_dir)
