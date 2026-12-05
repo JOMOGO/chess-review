@@ -145,6 +145,7 @@ _ENDPOINTS = [
     "opening-tree", "phase-performance", "phase-performance/middlegame",
     "accuracy-trend", "opening-stats", "rating-performance", "recommendations",
     "motifs", "motifs/fork", "endgames", "endgames/KRvK",
+    "game-endings", "rating-history", "punishment",
 ]
 
 

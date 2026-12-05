@@ -73,3 +73,61 @@ export function resultPhrase(result: string): string {
       return 'Draw'
   }
 }
+
+/** Readable label for a stored game-ending reason (see `Termination`). */
+const TERMINATION_LABELS: Record<string, string> = {
+  checkmate: 'Checkmate',
+  resignation: 'Resignation',
+  timeout: 'On time',
+  abandoned: 'Abandoned',
+  stalemate: 'Stalemate',
+  agreement: 'Agreement',
+  repetition: 'Repetition',
+  insufficient_material: 'Insufficient material',
+  fifty_move: '50-move rule',
+  timeout_vs_insufficient: 'Time vs insufficient material',
+  unknown: 'Unknown',
+}
+
+export function terminationLabel(reason: string): string {
+  return TERMINATION_LABELS[reason] ?? reason.replace(/_/g, ' ')
+}
+
+/**
+ * An eval in centipawns from your point of view, as the app shows it:
+ * "+3.1" / "−0.4"; a forced mate as "M4" (you mate) or "−M4" (you are
+ * mated); a checkmated position as "#" / "−#"; a tablebase win without a
+ * known distance to mate (±8000) as "TB win" / "TB loss". "—" for no eval.
+ */
+export function formatUserEval(cp: number | null | undefined): string {
+  if (cp == null) return '—'
+  const minus = '−'
+  const abs = Math.abs(cp)
+  if (abs >= 10000) return cp > 0 ? '#' : `${minus}#`
+  if (abs === 8000) return cp > 0 ? 'TB win' : 'TB loss'
+  if (abs > 8000) {
+    const n = Math.max(1, Math.round((10000 - abs) / 10))
+    return `${cp > 0 ? '' : minus}M${n}`
+  }
+  const v = cp / 100
+  return `${v > 0 ? '+' : v < 0 ? minus : ''}${Math.abs(v).toFixed(1)}`
+}
+
+/** A clock reading or a duration in milliseconds as m:ss ("1:05"). */
+export function formatClock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  const m = Math.floor(s / 60)
+  return `${m}:${(s % 60).toString().padStart(2, '0')}`
+}
+
+/** Time spent on a move: "0.8s" under 10 seconds, "12s" under a minute, else m:ss. */
+export function formatSpent(ms: number): string {
+  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`
+  return formatClock(ms)
+}
+
+/** A date for an example card; empty when unknown. */
+export function formatDate(iso: string | null | undefined): string {
+  return iso ? new Date(iso).toLocaleDateString() : ''
+}

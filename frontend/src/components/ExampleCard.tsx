@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import ClassificationBadge from './ClassificationBadge'
 import ResultBadge from './ResultBadge'
@@ -9,7 +10,7 @@ export interface ExampleMove {
   cp_loss: number | null
   opening_name: string | null
   user_result: string
-  played_at: string
+  played_at: string | null
 }
 
 /** "12. Nf3" / "12... Nc6" for a move at `ply`. */
@@ -23,24 +24,31 @@ function moveText(ply: number, san: string): string {
  * result and the date.
  * - `card` (Tactical Patterns): roomy card, result on the first line;
  * - `compact` (Phase page columns): tight two-line card.
+ * `extra` (card only) adds a line under the opening and date, e.g. the time
+ * spent on the move; `title` is the link's tooltip.
  */
 export default function ExampleCard({
   ex,
   to,
   from,
   variant = 'card',
+  extra,
+  title,
 }: {
   ex: ExampleMove
   to: string
   from: string
   variant?: 'card' | 'compact'
+  extra?: ReactNode
+  title?: string
 }) {
-  const date = new Date(ex.played_at).toLocaleDateString()
+  const date = ex.played_at ? new Date(ex.played_at).toLocaleDateString() : ''
   if (variant === 'compact') {
     return (
       <Link
         to={to}
         state={{ from }}
+        title={title}
         className="block rounded-md px-2 py-1.5 border hover:border-indigo-500 transition-colors"
         style={{ borderColor: 'var(--border)' }}
       >
@@ -67,6 +75,7 @@ export default function ExampleCard({
     <Link
       to={to}
       state={{ from }}
+      title={title}
       className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
@@ -88,6 +97,11 @@ export default function ExampleCard({
         <span>{ex.opening_name ?? '?'}</span>
         <span>{date}</span>
       </div>
+      {extra && (
+        <div className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
+          {extra}
+        </div>
+      )}
     </Link>
   )
 }

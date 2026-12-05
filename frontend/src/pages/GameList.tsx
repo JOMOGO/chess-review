@@ -3,9 +3,12 @@ import { useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
 import GameRow from '../components/GameRow'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
-import { listGames, type GameListParams, type TimeRange } from '../api/client'
+import {
+  listGames, TERMINATIONS, type GameListParams, type Termination, type TimeRange,
+} from '../api/client'
 import QueryError from '../components/QueryError'
 import { rangeToPlayedFrom } from '../lib/timeRange'
+import { terminationLabel } from '../lib/format'
 
 const TIME_CLASSES = [
   { value: 'bullet', label: 'Bullet', icon: '⚡' },
@@ -57,6 +60,11 @@ function parseRange(v: string | null): Exclude<TimeRange, 'all'> | '' {
   return v && v in RANGE_LABELS ? (v as Exclude<TimeRange, 'all'>) : ''
 }
 
+// Any other value would be a 422 from the backend: ignore it.
+function parseTermination(v: string | null): Termination | '' {
+  return v && (TERMINATIONS as string[]).includes(v) ? (v as Termination) : ''
+}
+
 export default function GameList() {
   const { id } = useParams<{ id: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -80,6 +88,11 @@ export default function GameList() {
   const [endgame, setEndgame] = useState<string>(searchParams.get('endgame') || '')
   const [motif, setMotif] = useState<string>(searchParams.get('motif') || '')
   const [position, setPosition] = useState<string>(searchParams.get('position') || '')
+  // How the game ended (?termination=, also set by links from Game Endings
+  // and the losing-on-time recommendation).
+  const [termination, setTermination] = useState<Termination | ''>(() =>
+    parseTermination(searchParams.get('termination')),
+  )
   // Same tokens as the app-wide range (last N days up to now).
   const [range, setRange] = useState<Exclude<TimeRange, 'all'> | ''>(() =>
     parseRange(searchParams.get('range')),
@@ -118,6 +131,7 @@ export default function GameList() {
     if (endgame) next.set('endgame', endgame)
     if (motif) next.set('motif', motif)
     if (position) next.set('position', position)
+    if (termination) next.set('termination', termination)
     if (range) next.set('range', range)
     if (oppMin) next.set('oppMin', oppMin)
     if (oppMax) next.set('oppMax', oppMax)
@@ -131,7 +145,7 @@ export default function GameList() {
     setSearchParams(next, { replace: true })
   }, [
     page, timeClasses, colors, results, opening, openingName, eco, endgame, motif,
-    position, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
+    position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
     setSearchParams,
   ])
 
@@ -147,6 +161,7 @@ export default function GameList() {
     endgame: endgame || undefined,
     motif: motif || undefined,
     position: position || undefined,
+    termination: termination || undefined,
     opp_rating_min: parseNum(oppMin),
     opp_rating_max: parseNum(oppMax),
     user_rating_min: parseNum(meMin),
@@ -159,7 +174,7 @@ export default function GameList() {
     order,
   }), [
     offset, apiTimeClass, apiColor, apiResult, opening, openingName, eco, endgame,
-    motif, position, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
+    motif, position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, sort, order,
   ])
 
   const query = useQuery({
@@ -184,7 +199,7 @@ export default function GameList() {
     timeClasses.length > 1 || colors.length > 1 || results.length > 1
   const hasAnyFilter =
     timeClasses.length > 0 || colors.length > 0 || results.length > 0
-    || !!opening || !!openingName || !!eco || !!endgame || !!motif || !!position || !!range
+    || !!opening || !!openingName || !!eco || !!endgame || !!motif || !!position || !!termination || !!range
     || !!oppMin || !!oppMax || !!meMin || !!meMax || !!from || !!to
     || analyzed !== 'all'
   // When multi-select is active we can't trust server total — show a hint.
@@ -195,7 +210,7 @@ export default function GameList() {
   const clearAll = () => {
     setTimeClasses([]); setColors([]); setResults([])
     setOpening(''); setOppMin(''); setOppMax('')
-    setOpeningName(''); setEco(''); setEndgame(''); setMotif(''); setPosition(''); setRange('')
+    setOpeningName(''); setEco(''); setEndgame(''); setMotif(''); setPosition(''); setTermination(''); setRange('')
     setMeMin(''); setMeMax(''); setFrom(''); setTo('')
     setAnalyzed('all'); setSort('played_at'); setOrder('desc')
     setPage(1)
@@ -239,6 +254,15 @@ export default function GameList() {
             { value: 'all', label: 'All' },
             { value: 'yes', label: 'Analyzed' },
             { value: 'no', label: 'Not yet' },
+          ]}
+        />
+        <Select
+          label="How it ended"
+          value={termination}
+          onChange={(v) => { setTermination(parseTermination(v)); resetPage() }}
+          options={[
+            { value: '', label: 'Any' },
+            ...TERMINATIONS.map((t) => ({ value: t, label: terminationLabel(t) })),
           ]}
         />
         <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }} aria-hidden>Sort by</span>
@@ -433,6 +457,12 @@ export default function GameList() {
                       <span>
                         {TIME_CLASSES.find((t) => t.value === g.time_class)?.icon} {g.time_class} {g.time_control}
                       </span>
+                      {g.termination && g.termination !== 'unknown' && (
+                        <>
+                          <span style={{ color: 'var(--text-muted)' }}>|</span>
+                          <span>{terminationLabel(g.termination)}</span>
+                        </>
+                      )}
                       {(myRating || oppRating) && (
                         <>
                           <span style={{ color: 'var(--text-muted)' }}>|</span>

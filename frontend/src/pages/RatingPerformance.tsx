@@ -1,12 +1,15 @@
-import { useParams, useSearchParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
+  LineChart, Line, CartesianGrid,
 } from 'recharts'
 import {
-  getRatingPerformance, listGames,
-  type RatingBucket, type TimeRange,
+  getRatingHistory, getRatingPerformance, listGames,
+  type RatingBucket, type RatingPoint, type TimeClassFilter, type TimeRange,
 } from '../api/client'
+import SegmentedControl from '../components/SegmentedControl'
+import { formatDate } from '../lib/format'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import { rangeToPlayedFrom } from '../lib/timeRange'
@@ -168,6 +171,199 @@ export default function RatingPerformance() {
           </div>
         </>
       )}
+
+      <RatingOverTime playerId={id!} range={range} timeClass={timeClass} />
+    </div>
+  )
+}
+
+const TEMPO_LABEL: Record<string, string> = {
+  bullet: 'Bullet',
+  blitz: 'Blitz',
+  rapid: 'Rapid',
+  daily: 'Daily',
+}
+const tempoLabel = (tc: string) => TEMPO_LABEL[tc] ?? tc
+
+// Your rating after each game, one tempo at a time: chess.com keeps a
+// separate rating per tempo, so the lines are never mixed or averaged.
+function RatingOverTime({
+  playerId,
+  range,
+  timeClass,
+}: {
+  playerId: string
+  range: TimeRange
+  timeClass: TimeClassFilter
+}) {
+  const from = useFromHere()
+  // With "All" tempos the shown tempo lives in the URL (?ratingTempo=).
+  const [params, setParams] = useSearchParams()
+  const setRatingTempo = (tc: string) => {
+    const next = new URLSearchParams(params)
+    next.set('ratingTempo', tc)
+    setParams(next, { replace: true })
+  }
+
+  const query = useQuery({
+    queryKey: ['ratingHistory', playerId, range, timeClass],
+    queryFn: () => getRatingHistory(playerId, range, timeClass),
+  })
+
+  const heading = (
+    <h2 className="text-lg font-semibold mb-1 inline-flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
+      Rating over time
+      <InfoTip label="About the rating line">
+        Your chess.com rating after each game, analysed or not. Every tempo
+        has its own rating pool, so each tempo is shown on its own and never
+        averaged with the others. The change is your rating after the last
+        game in the range minus the rating after the first.
+      </InfoTip>
+    </h2>
+  )
+
+  if (query.isLoading) {
+    return (
+      <section className="mt-10">
+        {heading}
+        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+      </section>
+    )
+  }
+  if (query.isError) {
+    return (
+      <section className="mt-10">
+        {heading}
+        <QueryError
+          message="Couldn't load your rating history."
+          error={query.error}
+          onRetry={() => query.refetch()}
+        />
+      </section>
+    )
+  }
+
+  const data = query.data!
+  const urlTempo = params.get('ratingTempo')
+  const shown = timeClass !== 'all'
+    ? timeClass
+    : urlTempo && data.series[urlTempo] ? urlTempo : data.default
+  const series = shown ? data.series[shown] : undefined
+
+  return (
+    <section className="mt-10">
+      {heading}
+      {timeClass === 'all' && data.time_classes.length > 1 && (
+        <div className="flex items-center gap-3 mb-3 mt-1 flex-wrap">
+          <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            Show
+          </span>
+          <SegmentedControl
+            label="Tempo of the rating line"
+            value={shown ?? ''}
+            onChange={setRatingTempo}
+            options={data.time_classes.map((t) => ({
+              value: t.time_class,
+              label: `${tempoLabel(t.time_class)} (${t.games})`,
+            }))}
+          />
+        </div>
+      )}
+      {!series || !shown ? (
+        <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
+          No rated games in this range{timeClass !== 'all' ? ` for ${timeClass}` : ''}. Pick a
+          wider range or another tempo.
+        </p>
+      ) : (
+        <>
+          <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
+            {tempoLabel(shown)}: {series.points.length.toLocaleString()} rated game
+            {series.points.length === 1 ? '' : 's'} in this range.
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
+            <RatingStat label="Highest" point={series.highest} from={from} />
+            <RatingStat label="Lowest" point={series.lowest} from={from} />
+            <div
+              className="rounded-lg p-4 border"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+            >
+              <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Change over the range</p>
+              <p
+                className="text-2xl font-bold"
+                style={{
+                  color: series.change > 0
+                    ? 'var(--result-win)'
+                    : series.change < 0 ? 'var(--result-loss)' : 'var(--text-primary)',
+                }}
+              >
+                {series.change > 0 ? '+' : series.change < 0 ? '−' : '±'}{Math.abs(series.change)}
+              </p>
+              <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                {series.first.rating} ({formatDate(series.first.played_at)}) → {series.last.rating}{' '}
+                ({formatDate(series.last.played_at)})
+              </p>
+            </div>
+          </div>
+          <div
+            className="rounded-lg p-4 border"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 320 }}
+          >
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart
+                data={series.points.map((p) => ({
+                  date: p.played_at?.slice(0, 10) ?? '',
+                  rating: p.rating,
+                }))}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
+                <XAxis dataKey="date" tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} interval="preserveStartEnd" />
+                <YAxis
+                  domain={['dataMin - 20', 'dataMax + 20']}
+                  allowDecimals={false}
+                  tick={{ fill: 'var(--chart-axis)' }}
+                />
+                <Tooltip
+                  contentStyle={{
+                    background: 'var(--tooltip-bg)',
+                    border: '1px solid var(--tooltip-border)',
+                    color: 'var(--text-primary)',
+                  }}
+                  formatter={(v) => [String(v), `${tempoLabel(shown)} rating`]}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="rating"
+                  stroke="#818cf8"
+                  strokeWidth={2}
+                  dot={series.points.length <= 40 ? { r: 2 } : false}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </>
+      )}
+    </section>
+  )
+}
+
+function RatingStat({ label, point, from }: { label: string; point: RatingPoint; from: string }) {
+  return (
+    <div
+      className="rounded-lg p-4 border"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+    >
+      <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>{label}</p>
+      <p className="text-2xl font-bold text-indigo-400">{point.rating}</p>
+      <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+        after the game of{' '}
+        <Link
+          to={gameHref(point.game_id)}
+          state={{ from }}
+          className="text-indigo-400 hover:text-indigo-300"
+        >
+          {formatDate(point.played_at) || 'unknown date'}
+        </Link>
+      </p>
     </div>
   )
 }

@@ -3,7 +3,7 @@
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,7 +12,11 @@ from chess_review.analytics.accuracy import get_accuracy_trend
 from chess_review.analytics.cache import insights_cache
 from chess_review.analytics.common import ClockedTimeClass, TimeClass
 from chess_review.analytics.endgames import get_endgame_examples, get_endgame_summary
+from chess_review.analytics.endings import get_game_endings
 from chess_review.analytics.motifs import get_motif_examples, get_motif_summary
+from chess_review.analytics.move_times import get_move_times
+from chess_review.analytics.punishment import get_punishment
+from chess_review.analytics.rating_history import get_rating_history
 from chess_review.analytics.opening_tree import build_opening_tree
 from chess_review.analytics.openings_winrate import get_opening_stats
 from chess_review.analytics.phase_split import get_phase_examples, get_phase_performance
@@ -157,6 +161,61 @@ async def time_pressure(
     return await _cached(session, player_id, "time-pressure", {
         "range": range, "time_class": time_class,
     }, lambda: get_time_pressure(session, player_id, time_class, since=cutoff))
+
+
+@router.get("/move-times")
+async def move_times(
+    player_id: uuid.UUID,
+    time_class: ClockedTimeClass = "blitz",
+    range: Range | None = None,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "move-times", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_move_times(session, player_id, time_class, since=cutoff))
+
+
+@router.get("/game-endings")
+async def game_endings(
+    player_id: uuid.UUID,
+    range: Range | None = None,
+    time_class: TimeClass | None = None,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "game-endings", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_game_endings(session, player_id, since=cutoff, time_class=time_class))
+
+
+@router.get("/rating-history")
+async def rating_history(
+    player_id: uuid.UUID,
+    range: Range | None = None,
+    time_class: TimeClass | None = None,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "rating-history", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_rating_history(session, player_id, since=cutoff, time_class=time_class))
+
+
+@router.get("/punishment")
+async def punishment(
+    player_id: uuid.UUID,
+    range: Range | None = None,
+    time_class: TimeClass | None = None,
+    motif: str | None = None,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "punishment", {
+        "range": range, "time_class": time_class, "motif": motif,
+    }, lambda: get_punishment(
+        session, player_id, since=cutoff, time_class=time_class, motif=motif,
+    ))
 
 
 @router.get("/accuracy-trend")

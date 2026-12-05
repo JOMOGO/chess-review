@@ -4,15 +4,21 @@ import { useQuery } from '@tanstack/react-query'
 import {
   LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
 } from 'recharts'
-import { CLOCKED_TIME_CLASSES, getTimePressure, type ClockedTimeClass } from '../api/client'
+import {
+  CLOCKED_TIME_CLASSES, getMoveTimes, getTimePressure,
+  type ClockedTimeClass, type MoveTimes, type TimeRange,
+} from '../api/client'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
+import ExampleCard from '../components/ExampleCard'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
+import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
+import { formatClock, formatSpent } from '../lib/format'
 
 export default function TimePressure() {
   const { id } = useParams<{ id: string }>()
@@ -168,6 +174,235 @@ export default function TimePressure() {
           </div>
         </>
       )}
+
+      <MoveTimeSections playerId={id!} timeClass={timeClass} range={range} />
     </div>
+  )
+}
+
+const PHASE_LABEL: Record<string, string> = {
+  opening: 'Opening',
+  middlegame: 'Middlegame',
+  endgame: 'Endgame',
+}
+
+const rate = (x: number | null) => (x == null ? '–' : `${(x * 100).toFixed(1)}%`)
+const share = (x: number | null | undefined) => (x == null ? '–' : `${Math.round(x * 100)}%`)
+
+// Thinking time per move: how your errors split by the time you took, and
+// how you spend the clock over the game. Its own query, so it shows even
+// when the clock buckets above are empty.
+function MoveTimeSections({
+  playerId,
+  timeClass,
+  range,
+}: {
+  playerId: string
+  timeClass: ClockedTimeClass
+  range: TimeRange
+}) {
+  const query = useQuery({
+    queryKey: ['moveTimes', playerId, timeClass, range],
+    queryFn: () => getMoveTimes(playerId, timeClass, range),
+  })
+
+  if (query.isLoading) {
+    return <p className="mt-8" style={{ color: 'var(--text-secondary)' }}>Loading thinking times...</p>
+  }
+  if (query.isError) {
+    return (
+      <div className="mt-8">
+        <QueryError
+          message="Couldn't load your thinking times."
+          error={query.error}
+          onRetry={() => query.refetch()}
+        />
+      </div>
+    )
+  }
+  const data = query.data!
+  if (data.moves === 0) {
+    return (
+      <p className="mt-8 text-sm" style={{ color: 'var(--text-muted)' }}>
+        No move times for analysed {timeClass} games in this range, so there is
+        nothing to say about your thinking time yet.
+      </p>
+    )
+  }
+  return (
+    <>
+      <ThinkingTime data={data} />
+      <TimeOverTheGame data={data} />
+    </>
+  )
+}
+
+function ThinkingTime({ data }: { data: MoveTimes }) {
+  const from = useFromHere()
+  const quarter = Math.round(data.impulsive_max_ratio * 100)
+  const plenty = Math.round(data.plenty_fraction * 100)
+  return (
+    <section className="mt-10">
+      <h2
+        className="text-lg font-semibold mb-1 inline-flex items-center gap-1.5"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        Thinking time and errors
+        <InfoTip label="About thinking time" wide>
+          <span className="block">
+            <strong>Your usual time</strong> is your average time per move in
+            games of the same time control (in this range), so a 10-minute and
+            a 30-minute game are each measured against their own budget.
+          </span>
+          <span className="block mt-1">
+            Each of your moves is put in a bucket by the time you spent on it
+            relative to that. <strong>Errors</strong> are your mistakes,
+            blunders and misses. Only analysed games count.
+          </span>
+          <span className="block mt-1">
+            Long thinks tend to happen in hard positions, so a higher error rate
+            on slow moves is common; it does not mean that thinking longer hurts.
+          </span>
+        </InfoTip>
+      </h2>
+      <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
+        How your errors split by thinking time, over {data.moves.toLocaleString()} moves in{' '}
+        {data.games.toLocaleString()} analysed {data.time_class} games.
+      </p>
+
+      <div
+        className="rounded-lg border overflow-x-auto mb-3"
+        style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+      >
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-xs text-left" style={{ color: 'var(--text-muted)' }}>
+              <th className="px-3 py-2 font-medium">Time spent (of your usual time)</th>
+              <th className="px-3 py-2 font-medium text-right">Moves</th>
+              <th className="px-3 py-2 font-medium text-right">Errors</th>
+              <th className="px-3 py-2 font-medium text-right">Error rate</th>
+              <th className="px-3 py-2 font-medium text-right">Share of your errors</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.buckets.map((b) => (
+              <tr key={b.bucket} className="border-t" style={{ borderColor: 'var(--border)' }}>
+                <td className="px-3 py-2" style={{ color: 'var(--text-primary)' }}>
+                  <span className="font-mono">{b.bucket}</span>
+                  <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }}>{b.label}</span>
+                </td>
+                <td className="px-3 py-2 text-right" style={{ color: 'var(--text-secondary)' }}>
+                  {b.moves.toLocaleString()}
+                </td>
+                <td className="px-3 py-2 text-right" style={{ color: 'var(--text-secondary)' }}>
+                  {b.errors.toLocaleString()}
+                </td>
+                <td className="px-3 py-2 text-right font-semibold text-indigo-400">{rate(b.error_rate)}</td>
+                <td className="px-3 py-2 text-right" style={{ color: 'var(--text-secondary)' }}>
+                  {share(b.share_of_errors)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {data.usual_times.length > 0 && (
+        <p className="text-xs mb-4" style={{ color: 'var(--text-muted)' }}>
+          Your usual time per move:{' '}
+          {data.usual_times
+            .map((u) => `${formatSpent(u.usual_ms)} in ${u.time_control} (${u.moves.toLocaleString()} moves)`)
+            .join(', ')}
+          .
+        </p>
+      )}
+
+      <h3 className="text-base font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>
+        Quick errors with time to spare
+      </h3>
+      <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
+        {data.errors === 0
+          ? 'No errors with a recorded time in this range.'
+          : <>
+              {data.impulsive_errors.toLocaleString()} of your {data.errors.toLocaleString()} errors
+              {' '}({share(data.impulsive_share)}) took under {quarter}% of your usual time;{' '}
+              {data.impulsive_with_plenty.toLocaleString()} of those with at least {plenty}% of your
+              starting time still on the clock, so the clock gave no reason to hurry.
+            </>}
+      </p>
+      {data.examples.length > 0 && (
+        <div className="space-y-1.5">
+          {data.examples.map((ex) => (
+            <ExampleCard
+              key={`${ex.game_id}-${ex.ply}`}
+              ex={ex}
+              to={gameHref(ex.game_id, beforeMove(ex.ply))}
+              from={from}
+              title="Opens at the position before the move"
+              extra={
+                <>
+                  Took {formatSpent(ex.time_spent_ms)} where your usual time in {ex.time_control} is{' '}
+                  {formatSpent(ex.usual_ms)} · {formatClock(ex.clock_before_ms)} on your clock before the move
+                </>
+              }
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function TimeOverTheGame({ data }: { data: MoveTimes }) {
+  return (
+    <section className="mt-10">
+      <h2
+        className="text-lg font-semibold mb-1 inline-flex items-center gap-1.5"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        Time over the game
+        <InfoTip label="About time over the game">
+          Per phase: your average time per move and your error rate (mistakes,
+          blunders and misses per move). For the middlegame and the endgame
+          also the clock you had at your first move in that phase, as a share
+          of the starting time and in minutes, averaged over the games that
+          reached it.
+        </InfoTip>
+      </h2>
+      <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
+        Where your clock goes in {data.time_class}.
+      </p>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {data.phases.map((ph) => (
+          <div
+            key={ph.phase}
+            className="rounded-lg p-4 border"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+          >
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+              {PHASE_LABEL[ph.phase] ?? ph.phase}
+            </p>
+            <p className="text-2xl font-bold text-indigo-400">
+              {ph.avg_spent_ms == null ? '–' : formatSpent(ph.avg_spent_ms)}
+              <span className="text-xs font-normal ml-1" style={{ color: 'var(--text-muted)' }}>per move</span>
+            </p>
+            <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
+              Error rate {rate(ph.error_rate)} · {ph.moves.toLocaleString()} moves
+            </p>
+            {ph.phase !== 'opening' && (
+              <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                {ph.clock_at_start_fraction == null
+                  ? 'Not reached in these games.'
+                  : <>
+                      Clock at the start: {share(ph.clock_at_start_fraction)} of the starting time
+                      {ph.clock_at_start_ms != null && ` (about ${formatClock(ph.clock_at_start_ms)})`}
+                      {ph.games_reached != null && `, over ${ph.games_reached.toLocaleString()} games`}
+                    </>}
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
   )
 }

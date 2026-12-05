@@ -59,6 +59,7 @@ _INSIGHTS = [
     "opening-tree", "phase-performance", "phase-performance/middlegame",
     "time-pressure", "accuracy-trend", "opening-stats", "rating-performance",
     "recommendations", "motifs", "motifs/fork", "endgames", "endgames/KRvK",
+    "move-times", "game-endings", "rating-history", "punishment",
 ]
 
 
@@ -127,6 +128,10 @@ async def test_game_list_unreadable_date_is_422(
     ("recommendations", {"range": "decade"}),
     ("accuracy-trend", {"range": "ALL"}),
     ("phase-performance", {"since": "last tuesday"}),
+    ("move-times", {"time_class": "daily"}),
+    ("game-endings", {"range": "decade"}),
+    ("rating-history", {"time_class": "classical"}),
+    ("punishment", {"range": "ALL"}),
 ])
 async def test_insights_reject_out_of_bounds_parameters(
     http: httpx.AsyncClient, player_id: str, path: str, params: dict[str, str],

@@ -1,12 +1,15 @@
-import { useParams, useSearchParams } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
 } from 'recharts'
 import {
-  getMotifs, getMotifExamples,
-  type MotifSummary,
+  getMotifs, getMotifExamples, getPunishment,
+  type MotifSummary, type PunishExample, type PunishTally, type TimeClassFilter, type TimeRange,
 } from '../api/client'
+import ClassificationBadge from '../components/ClassificationBadge'
+import ResultBadge from '../components/ResultBadge'
+import { formatDate } from '../lib/format'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
@@ -242,6 +245,361 @@ export default function TacticalPatterns() {
           </p>
         </>
       )}
+
+      <PunishmentSection playerId={id!} range={range} timeClass={timeClass} />
     </div>
+  )
+}
+
+const PHASE_LABEL: Record<string, string> = {
+  opening: 'Opening',
+  middlegame: 'Middlegame',
+  endgame: 'Endgame',
+}
+const SEVERITY_LABEL: Record<string, string> = {
+  blunder: 'Blunders and misses',
+  mistake: 'Mistakes',
+}
+const OUTCOME_COLOR = {
+  punished: 'var(--cls-best)',
+  partly: 'var(--cls-inaccuracy)',
+  missed: 'var(--cls-blunder)',
+}
+
+const shareText = (x: number | null) => (x == null ? '–' : `${Math.round(x * 100)}%`)
+
+/** "12. Nf3" / "12... Nc6" for a move at `ply`. */
+function moveText(ply: number, san: string): string {
+  return `${Math.floor((ply + 1) / 2)}${ply % 2 === 1 ? '.' : '...'} ${san}`
+}
+
+// Do you punish your opponents' errors? Its own query and its own URL
+// selection (?punish=<motif>, also used by recommendation links), so it shows
+// even when you have no missed tactics of your own.
+function PunishmentSection({
+  playerId,
+  range,
+  timeClass,
+}: {
+  playerId: string
+  range: TimeRange
+  timeClass: TimeClassFilter
+}) {
+  const [params, setParams] = useSearchParams()
+  const punish = params.get('punish')
+  const setPunish = (motif: string | null) => {
+    const next = new URLSearchParams(params)
+    if (motif) next.set('punish', motif)
+    else next.delete('punish')
+    setParams(next, { replace: true })
+  }
+  const from = useFromHere()
+
+  const query = useQuery({
+    queryKey: ['punishment', playerId, range, timeClass, punish],
+    queryFn: () => getPunishment(playerId, range, timeClass, punish ?? undefined),
+    placeholderData: keepPreviousData,
+  })
+
+  const heading = (
+    <h2
+      className="text-lg font-semibold mb-1 inline-flex items-center gap-1.5"
+      style={{ color: 'var(--text-primary)' }}
+    >
+      Punishing your opponents&apos; errors
+      <InfoTip label="How punishing is counted" wide>
+        <span className="block">
+          An <strong>opportunity</strong> is an opponent move graded mistake,
+          blunder or miss that you had to answer.
+        </span>
+        <span className="block mt-1">
+          <strong>Punished</strong>: your very next move was graded best or
+          good, so you kept (nearly) all of what the error gave you.{' '}
+          <strong>Partly</strong>: your reply was an inaccuracy.{' '}
+          <strong>Missed</strong>: your reply was itself a mistake, blunder or
+          miss.
+        </span>
+        <span className="block mt-1">
+          Not counted: an error that ended the game, and a reply that was your
+          only legal move.
+        </span>
+        <span className="block mt-1">
+          <strong>Motif</strong>: the tactic in the engine&apos;s punishing line
+          (the same detector as the missed tactics above), whether or not you
+          found it.
+        </span>
+      </InfoTip>
+    </h2>
+  )
+
+  if (query.isLoading) {
+    return (
+      <section className="mt-10">
+        {heading}
+        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+      </section>
+    )
+  }
+  if (query.isError) {
+    return (
+      <section className="mt-10">
+        {heading}
+        <QueryError
+          message="Couldn't load how you punish your opponents' errors."
+          error={query.error}
+          onRetry={() => query.refetch()}
+        />
+      </section>
+    )
+  }
+
+  const data = query.data!
+  if (data.opportunities === 0) {
+    return (
+      <section className="mt-10">
+        {heading}
+        <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
+          No opponent errors to answer in your analysed games in this range and
+          tempo. Pick a wider range or another tempo.
+        </p>
+      </section>
+    )
+  }
+
+  const punishLabel = punish ? MOTIF_LABEL[punish] ?? punish.replace(/_/g, ' ') : null
+
+  return (
+    <section className="mt-10">
+      {heading}
+      <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
+        When your opponent made a mistake, blunder or miss, did your reply take
+        advantage of it?
+      </p>
+
+      <div
+        className="rounded-lg p-4 border mb-4"
+        style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+      >
+        <p className="text-sm mb-2" style={{ color: 'var(--text-secondary)' }}>
+          You punished{' '}
+          <b style={{ color: 'var(--text-primary)' }}>
+            {data.punished.toLocaleString()} of {data.opportunities.toLocaleString()}
+          </b>{' '}
+          opponent errors ({shareText(data.punished_share)}); partly {data.partly.toLocaleString()},
+          missed {data.missed.toLocaleString()}.
+        </p>
+        <OutcomeBar t={data} />
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
+        <TallyTable
+          title="By the opponent's error"
+          rows={data.by_severity.map((r) => ({ key: r.severity, label: SEVERITY_LABEL[r.severity] ?? r.severity, t: r }))}
+        />
+        <TallyTable
+          title="By phase"
+          rows={data.by_phase.map((r) => ({ key: r.phase, label: PHASE_LABEL[r.phase] ?? r.phase, t: r }))}
+        />
+      </div>
+
+      {data.by_motif.length > 0 && (
+        <div
+          className="rounded-lg border mb-4"
+          style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+        >
+          <p className="text-xs uppercase tracking-wide px-3 pt-3 pb-1" style={{ color: 'var(--text-muted)' }}>
+            By motif in the punishing line
+          </p>
+          <p className="text-xs px-3 pb-2" style={{ color: 'var(--text-muted)' }}>
+            {data.with_motif.toLocaleString()} of the {data.opportunities.toLocaleString()} opportunities
+            had a recognised tactic in the engine&apos;s line. A motif with only a few
+            opportunities says little on its own; the recommendations only compare
+            motifs with at least 20. Pick a motif to see where you missed it.
+          </p>
+          <div>
+            {data.by_motif.map((r) => {
+              const label = MOTIF_LABEL[r.motif] ?? r.motif.replace(/_/g, ' ')
+              const isSelected = punish === r.motif
+              return (
+                <button
+                  key={r.motif}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => setPunish(isSelected ? null : r.motif)}
+                  className={`w-full grid grid-cols-[1fr_auto_auto] md:grid-cols-[1fr_140px_auto_auto] gap-3 items-center px-3 py-2 border-t text-left text-sm transition-colors ${
+                    isSelected ? '' : 'hover:bg-gray-700/50'
+                  }`}
+                  style={{
+                    borderColor: 'var(--border)',
+                    background: isSelected ? 'var(--bg-hover)' : undefined,
+                    boxShadow: isSelected ? 'inset 3px 0 0 var(--accent-bg)' : undefined,
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: motifColor(r.motif) }} aria-hidden />
+                    <span className="truncate" style={{ color: motifColor(r.motif) }}>{label}</span>
+                  </span>
+                  <span className="hidden md:block"><OutcomeBar t={r} compact /></span>
+                  <span className="text-xs whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
+                    {r.punished}/{r.opportunities} punished · {r.partly} partly · {r.missed} missed
+                  </span>
+                  <span className="font-semibold w-12 text-right" style={{ color: 'var(--text-primary)' }}>
+                    {shareText(r.punished_share)}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="flex items-center gap-3 mb-2 flex-wrap">
+        <h3 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
+          Missed opportunities{punishLabel ? `: ${punishLabel}` : ''}
+        </h3>
+        {punish && (
+          <button
+            type="button"
+            onClick={() => setPunish(null)}
+            className="text-xs px-2 py-0.5 rounded border hover:border-indigo-500"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+          >
+            Show all motifs
+          </button>
+        )}
+        {query.isFetching && (
+          <span className="text-xs" style={{ color: 'var(--text-muted)' }}>Updating…</span>
+        )}
+      </div>
+      {data.examples.length === 0 ? (
+        <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
+          {punish
+            ? `No missed opportunities with ${punishLabel} in this range.`
+            : 'No missed opportunities in this range: you answered every opponent error at least partly.'}
+        </p>
+      ) : (
+        <div className="space-y-1.5">
+          {data.examples.map((ex) => (
+            <PunishCard key={`${ex.game_id}-${ex.ply}`} ex={ex} from={from} />
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function OutcomeBar({ t, compact = false }: { t: PunishTally; compact?: boolean }) {
+  const parts = [
+    { key: 'punished', label: 'Punished', n: t.punished, color: OUTCOME_COLOR.punished },
+    { key: 'partly', label: 'Partly', n: t.partly, color: OUTCOME_COLOR.partly },
+    { key: 'missed', label: 'Missed', n: t.missed, color: OUTCOME_COLOR.missed },
+  ]
+  const total = t.opportunities || 1
+  return (
+    <div>
+      <div
+        className={`${compact ? 'h-1.5' : 'h-2.5'} rounded overflow-hidden flex`}
+        style={{ background: 'var(--bg-hover)' }}
+        aria-hidden
+      >
+        {parts.map((p) => p.n > 0 && (
+          <div key={p.key} style={{ width: `${(p.n / total) * 100}%`, background: p.color }} />
+        ))}
+      </div>
+      {!compact && (
+        <div className="flex gap-4 mt-1.5 text-xs flex-wrap">
+          {parts.map((p) => (
+            <span key={p.key} className="inline-flex items-center gap-1">
+              <span className="inline-block w-2 h-2 rounded-sm" style={{ background: p.color }} aria-hidden />
+              <span style={{ color: p.color }}>{p.label}</span>
+              <span style={{ color: 'var(--text-secondary)' }}>{p.n.toLocaleString()}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function TallyTable({
+  title,
+  rows,
+}: {
+  title: string
+  rows: { key: string; label: string; t: PunishTally }[]
+}) {
+  return (
+    <div
+      className="rounded-lg p-3 border"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+    >
+      <p className="text-xs uppercase tracking-wide mb-2" style={{ color: 'var(--text-muted)' }}>{title}</p>
+      <div className="space-y-2">
+        {rows.map((r) => (
+          <div key={r.key}>
+            <div className="flex justify-between text-sm">
+              <span style={{ color: 'var(--text-primary)' }}>{r.label}</span>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {r.t.punished}/{r.t.opportunities} punished
+                <b className="ml-2" style={{ color: 'var(--text-primary)' }}>{shareText(r.t.punished_share)}</b>
+              </span>
+            </div>
+            <div className="mt-1"><OutcomeBar t={r.t} compact /></div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/** A missed opportunity, opening at the position you faced (after the opponent's error). */
+function PunishCard({ ex, from }: { ex: PunishExample; from: string }) {
+  return (
+    <Link
+      to={gameHref(ex.game_id, beforeMove(ex.ply))}
+      state={{ from }}
+      title="Opens at the position after your opponent's error"
+      className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+    >
+      <div className="flex justify-between items-center gap-3">
+        <div className="flex items-center gap-2 flex-wrap text-sm">
+          <span style={{ color: 'var(--text-muted)' }}>Opponent</span>
+          <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
+            {moveText(ex.ply - 1, ex.opponent_san)}
+          </span>
+          <ClassificationBadge classification={ex.opponent_classification} size="xs" />
+          <span className="ml-2" style={{ color: 'var(--text-muted)' }}>you</span>
+          <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
+            {moveText(ex.ply, ex.san)}
+          </span>
+          {ex.classification && <ClassificationBadge classification={ex.classification} size="xs" />}
+          {ex.best_move_san && (
+            <>
+              <span className="ml-2" style={{ color: 'var(--text-muted)' }}>engine</span>
+              <span className="font-mono" style={{ color: 'var(--text-primary)' }}>{ex.best_move_san}</span>
+            </>
+          )}
+        </div>
+        <ResultBadge result={ex.user_result} className="text-sm" />
+      </div>
+      <div className="flex justify-between text-xs mt-1 gap-3" style={{ color: 'var(--text-muted)' }}>
+        <span className="truncate">
+          {ex.opening_name ?? '?'}
+          {ex.motifs.length > 0 && (
+            <>
+              {' · '}
+              {ex.motifs.map((m, i) => (
+                <span key={m} style={{ color: motifColor(m) }}>
+                  {i > 0 && ', '}
+                  {MOTIF_LABEL[m] ?? m.replace(/_/g, ' ')}
+                </span>
+              ))}
+            </>
+          )}
+        </span>
+        <span className="flex-shrink-0">{formatDate(ex.played_at)}</span>
+      </div>
+    </Link>
   )
 }

@@ -1,7 +1,7 @@
 import { useEffect, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation } from '@tanstack/react-query'
-import { BookOpen, Clock, Crown, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
+import { BookOpen, Clock, Crown, Flag, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
 import {
   listGames, startImport, isApiError,
   getAccuracyTrend,
@@ -290,6 +290,7 @@ export default function PlayerDashboard() {
         <NavCard to={`/players/${id}/ratings`} Icon={Trophy} label="By Rating" desc="vs opponent strength" />
         <NavCard to={`/players/${id}/tactics`} Icon={Zap} label="Tactics" desc="Forks, pins, missed mates" />
         <NavCard to={`/players/${id}/endgames`} Icon={Crown} label="Endgames" desc="Conversion of won endgames" />
+        <NavCard to={`/players/${id}/endings`} Icon={Flag} label="Game Endings" desc="On time, resigned, drawn" />
       </div>
 
       <div>

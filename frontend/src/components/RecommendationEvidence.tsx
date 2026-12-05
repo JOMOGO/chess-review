@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import type {
+  EndingSample,
   Recommendation,
   SampleGame,
   TentativeEvidence,
@@ -175,6 +176,29 @@ function KindEvidence({ rec }: { rec: Recommendation }) {
     }
     case 'tactic_blindspot': {
       const e = rec.evidence
+      if (e.tested && e.opportunities != null && e.found != null && e.found_rate != null) {
+        const label = motifLabel(e.motif)
+        return (
+          <>
+            <p>
+              When an opponent&apos;s error left {label} on the board, you punished it{' '}
+              <b>{e.found} of {plural(e.opportunities, 'time')}</b> ({pct(e.found_rate)}
+              {e.found_rate_ci && `, plausible range ${range(e.found_rate_ci)}`}), against{' '}
+              <b>{e.other_found_rate != null ? pct(e.other_found_rate) : '?'}</b> in your other
+              chances to punish an error.
+              {e.tests_in_family != null && e.tests_in_family > 1 &&
+                ` ${e.tests_in_family} motifs were checked at once.`}
+            </p>
+            {e.moves > 0 && (
+              <p>
+                Among your own missed tactics, {label} were on the board in {e.moves} of{' '}
+                {e.total_missed_tactic_moves} moves ({pct(e.share_of_missed_tactic_moves)}).
+              </p>
+            )}
+            <Samples title="Where you missed it" samples={e.sample_games} />
+          </>
+        )
+      }
       const rest = Object.entries(e.moves_per_motif).filter(([m]) => m !== e.motif).slice(0, 4)
       return (
         <>
@@ -223,6 +247,25 @@ function KindEvidence({ rec }: { rec: Recommendation }) {
           {one(e.gap_points)} points lower, counting games less than {e.session_gap_minutes} minutes
           apart.
         </p>
+      )
+    }
+    case 'time_losses': {
+      const e = rec.evidence
+      return (
+        <>
+          <p>
+            Of your <b>{plural(e.decided_on_time, 'game')}</b> decided on time you lost{' '}
+            <b>{e.time_losses}</b> and your opponents lost {e.time_wins}: you lost{' '}
+            <b>{pct(e.loss_share)}</b> of them (plausible range {range(e.loss_share_ci)}), where an
+            even split would be {pct(e.reference_share)}. Out of{' '}
+            {plural(e.clocked_games, 'analysed game')} with a running clock in this range.
+          </p>
+          <p>
+            <b>{e.holdable_time_losses} of your {e.time_losses}</b> losses on time came in a
+            position that was not lost when the flag fell (eval after the last move above -2.0).
+          </p>
+          <EndingSamples title="Not lost at the flag" samples={e.holdable_samples} />
+        </>
       )
     }
     default:
@@ -277,7 +320,7 @@ function Samples({ title, samples }: { title: string; samples: SampleGame[] }) {
     <p>
       {title}:{' '}
       {samples.map((s, i) => (
-        <span key={s.game_id}>
+        <span key={`${s.game_id}-${s.move_ply}`}>
           {i > 0 && ' · '}
           <Link
             to={gameHref(s.game_id, beforeMove(s.move_ply))}
@@ -285,6 +328,29 @@ function Samples({ title, samples }: { title: string; samples: SampleGame[] }) {
             className="text-indigo-400 hover:text-indigo-300"
           >
             game {i + 1}, move {Math.ceil(s.move_ply / 2)}
+          </Link>
+        </span>
+      ))}
+    </p>
+  )
+}
+
+/** Games opened at their final position (how the game ended). */
+function EndingSamples({ title, samples }: { title: string; samples: EndingSample[] }) {
+  const from = useFromHere()
+  if (samples.length === 0) return null
+  return (
+    <p>
+      {title}:{' '}
+      {samples.map((s, i) => (
+        <span key={s.game_id}>
+          {i > 0 && ' · '}
+          <Link
+            to={gameHref(s.game_id, s.final_ply)}
+            state={{ from }}
+            className="text-indigo-400 hover:text-indigo-300"
+          >
+            game {i + 1}, final position
           </Link>
         </span>
       ))}

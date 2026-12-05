@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from chess_review import app_settings
 from chess_review.config import settings
-from chess_review.db import _set_sqlite_pragma, async_session
+from chess_review.db import _set_sqlite_pragma, async_session, optimize_database
 from chess_review.db_backup import BackupError, backup_before_migrations
 from chess_review.engine import sf_download
 from chess_review.engine.stockfish_pool import StockfishPool, auto_hash_mb
@@ -93,7 +93,12 @@ def _migrate_blocking() -> int:
             async with eng.connect() as conn:
                 current = await get_user_version(conn)
             await backup_before_migrations(eng, current, [v for v, _, _ in MIGRATIONS])
-            return await run_migrations(eng)
+            version = await run_migrations(eng)
+            # Statistics for the query planner (missing on a database that
+            # was never analysed, stale after a migration added indexes or
+            # rows). A no-op when nothing changed.
+            await optimize_database(eng)
+            return version
         finally:
             await eng.dispose()
 

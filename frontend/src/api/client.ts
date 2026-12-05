@@ -181,6 +181,7 @@ export function listGames(playerId: string, params?: GameListParams) {
   if (params?.endgame) search.set('endgame', params.endgame);
   if (params?.motif) search.set('motif', params.motif);
   if (params?.position) search.set('position', params.position);
+  if (params?.termination) search.set('termination', params.termination);
   if (params?.played_from) search.set('played_from', params.played_from);
   if (params?.played_to) search.set('played_to', params.played_to);
   if (params?.analyzed != null) search.set('analyzed', String(params.analyzed));
@@ -341,6 +342,53 @@ export function getEndgameExamples(
   );
 }
 
+// How your games ended: reasons per result, losses on time, resignations in
+// a holdable position, draws from a won position.
+export function getGameEndings(
+  playerId: string,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
+  const qs = buildQs(rangeQs(range), timeClassQs(timeClass));
+  return request<GameEndings>(`/players/${playerId}/insights/game-endings${qs}`);
+}
+
+// Thinking time per move (clocked tempos only; daily is a 422).
+export function getMoveTimes(
+  playerId: string,
+  timeClass: ClockedTimeClass = 'blitz',
+  range?: TimeRange,
+) {
+  const qs = buildQs(`time_class=${timeClass}`, rangeQs(range));
+  return request<MoveTimes>(`/players/${playerId}/insights/move-times${qs}`);
+}
+
+// Your rating after each game, one series per tempo (never mixed).
+export function getRatingHistory(
+  playerId: string,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+) {
+  const qs = buildQs(rangeQs(range), timeClassQs(timeClass));
+  return request<RatingHistory>(`/players/${playerId}/insights/rating-history${qs}`);
+}
+
+// How often you punish your opponents' errors. `motif` only narrows the
+// examples (to opportunities whose punishing line has that motif).
+export function getPunishment(
+  playerId: string,
+  range?: TimeRange,
+  timeClass?: TimeClassFilter,
+  motif?: string,
+) {
+  const qs = buildQs(
+    rangeQs(range),
+    timeClassQs(timeClass),
+    motif ? `motif=${encodeURIComponent(motif)}` : undefined,
+  );
+  return request<Punishment>(`/players/${playerId}/insights/punishment${qs}`);
+}
+
 // Health
 export function getHealth() {
   return request<HealthStatus>('/health');
@@ -439,6 +487,8 @@ export interface GameListParams {
   motif?: string;
   /** FEN or fen_key of a position the game passes through. */
   position?: string;
+  /** How the game ended; 'unknown' also matches games without a stored reason. */
+  termination?: Termination;
   played_from?: string;
   played_to?: string;
   analyzed?: boolean;
@@ -464,6 +514,8 @@ export interface GameListItem {
   user_result: string;
   time_control: string;
   time_class: string;
+  /** How the game ended (a Termination key; 'unknown' when not stored). */
+  termination: string;
   eco: string | null;
   opening_name: string | null;
   played_at: string;
@@ -504,6 +556,8 @@ export interface GameDetail {
   user_result: string;
   time_control: string;
   time_class: string;
+  /** How the game ended (a Termination key; 'unknown' when not stored). */
+  termination: string;
   eco: string | null;
   opening_name: string | null;
   played_at: string;
@@ -622,6 +676,21 @@ export interface OpeningStat {
   score_rate: number;
   avg_cpl: number;
   last_played_at: string | null;
+  /** Mean opponent rating over the rated games; null without any. */
+  avg_opponent_rating: number | null;
+  /** Sum of opponent ratings and the games that have one (to merge rows). */
+  opponent_rating_total: number;
+  rated_games: number;
+  /** Last 5 games in the opening against the row's score; null under 10 games. */
+  recent_form: RecentForm | null;
+}
+
+/** Descriptive only: the last 5 games against the row's overall score. */
+export interface RecentForm {
+  games: number;
+  points: number;
+  score_rate: number;
+  direction: 'up' | 'down' | 'flat';
 }
 
 export interface RatingBucket {
@@ -874,6 +943,45 @@ export interface TacticBlindspotEvidence {
   total_missed_tactic_moves: number;
   avg_cp_loss: number;
   moves_per_motif: Record<string, number>;
+  /** True: a found-versus-missed comparison (the fields below are filled);
+   * false: the descriptive item (they are null, sample_games empty). */
+  tested: boolean;
+  opportunities_per_motif: Record<string, { opportunities: number; punished: number; partly: number; missed: number }>;
+  /** Opponent errors that left this motif on the board, and how many you punished. */
+  opportunities: number | null;
+  found: number | null;
+  found_rate: number | null;
+  /** Your punish rate in the opportunities without this motif. */
+  other_found_rate: number | null;
+  found_rate_ci: [number, number] | null;
+  ci_confidence: number | null;
+  tests_in_family: number | null;
+  /** Missed opportunities, opened at the position you faced. */
+  sample_games: SampleGame[];
+  tentative?: TentativeEvidence;
+}
+
+/** A game opened at its final position (after move `final_ply`). */
+export interface EndingSample {
+  game_id: string;
+  final_ply: number;
+}
+
+export interface TimeLossesEvidence {
+  time_losses: number;
+  time_wins: number;
+  decided_on_time: number;
+  loss_share: number;
+  loss_share_ci: [number, number];
+  ci_confidence: number;
+  reference_share: number;
+  min_share: number;
+  /** Analysed games in the clocked tempos of the period. */
+  clocked_games: number;
+  /** Time losses in a position that was not clearly lost at the flag. */
+  holdable_time_losses: number;
+  holdable_samples: EndingSample[];
+  tentative?: TentativeEvidence;
 }
 
 export interface BlunderPatternEvidence {
@@ -953,6 +1061,7 @@ export type Recommendation = RecommendationBase & (
   | { kind: 'blunder_pattern'; evidence: BlunderPatternEvidence }
   | { kind: 'time_of_day'; evidence: TimeOfDayEvidence }
   | { kind: 'tilt'; evidence: TiltEvidence }
+  | { kind: 'time_losses'; evidence: TimeLossesEvidence }
 );
 
 export type RecommendationKind = Recommendation['kind'];
@@ -1022,6 +1131,191 @@ export interface EndgameExample {
   user_color: string;
   time_class: string;
   played_at: string;
+}
+
+// How a game ended (the stored reason). 'unknown' also stands for games
+// without a stored reason.
+export type Termination =
+  | 'checkmate' | 'resignation' | 'timeout' | 'abandoned' | 'stalemate' | 'agreement'
+  | 'repetition' | 'insufficient_material' | 'fifty_move' | 'timeout_vs_insufficient'
+  | 'unknown';
+
+export const TERMINATIONS: Termination[] = [
+  'checkmate', 'resignation', 'timeout', 'abandoned', 'stalemate', 'agreement',
+  'repetition', 'insufficient_material', 'fifty_move', 'timeout_vs_insufficient',
+  'unknown',
+];
+
+export type DecidedResult = 'win' | 'draw' | 'loss';
+
+/** A game worth a second look on the Game Endings page; opens at `final_ply`. */
+export interface EndingExample {
+  game_id: string;
+  played_at: string | null;
+  user_result: DecidedResult;
+  termination: string;
+  time_class: string;
+  opening_name: string | null;
+  opponent_rating: number | null;
+  user_color: 'white' | 'black';
+  final_ply: number;
+  /** Your point of view, centipawns; mate is ±(10000 - 10n), checkmated ±10000. */
+  final_eval_cp: number | null;
+}
+
+export interface GameEndings {
+  /** Games with a result in range and tempo (analysed or not). */
+  games: number;
+  analyzed_games: number;
+  /** Always win, draw, loss in that order; only reasons with a count. */
+  outcomes: { result: DecidedResult; games: number; reasons: { reason: string; count: number }[] }[];
+  unknown_reason_games: number;
+  time_losses: {
+    /** All your losses (every reason). */
+    losses: number;
+    /** Losses on time, all tempos. */
+    count: number;
+    /** Of those, daily games (no flag moment, so no eval). */
+    daily: number;
+    time_wins: number;
+    /** Clocked, analysed losses on time with an eval at the flag. */
+    analyzed: number;
+    winning: number;
+    balanced: number;
+    lost: number;
+    /** winning + balanced */
+    holdable: number;
+    examples: EndingExample[];
+  };
+  resigned_holdable: { resignations: number; analyzed: number; count: number; examples: EndingExample[] };
+  /** Draws by agreement, repetition or stalemate. */
+  drawn_from_won: { draws: number; analyzed: number; count: number; examples: EndingExample[] };
+  thresholds: { winning_cp: number; won_min_plies: number };
+}
+
+export interface MoveTimeBucket {
+  bucket: '<25%' | '25-50%' | '50-100%' | '100-200%' | '>200%';
+  label: string;
+  min_ratio: number;
+  max_ratio: number | null;
+  moves: number;
+  errors: number;
+  error_rate: number | null;
+  share_of_errors: number | null;
+}
+
+export interface MoveTimePhase {
+  phase: 'opening' | 'middlegame' | 'endgame';
+  moves: number;
+  avg_spent_ms: number | null;
+  errors: number;
+  error_rate: number | null;
+  /** Middlegame and endgame only: games that reached it, and the mean clock
+   * at your first move in it (share of the starting time, and ms). */
+  games_reached?: number;
+  clock_at_start_fraction?: number | null;
+  clock_at_start_ms?: number | null;
+}
+
+export interface MoveTimeExample {
+  game_id: string;
+  ply: number;
+  san: string;
+  classification: string | null;
+  cp_loss: number | null;
+  phase: string | null;
+  opening_name: string | null;
+  user_result: string;
+  played_at: string | null;
+  time_spent_ms: number;
+  usual_ms: number;
+  clock_before_ms: number;
+  time_control: string;
+}
+
+export interface MoveTimes {
+  time_class: ClockedTimeClass;
+  games: number;
+  moves: number;
+  /** "Your usual time": mean time per move per time control. */
+  usual_times: { time_control: string; moves: number; usual_ms: number }[];
+  /** Your mistakes, blunders and misses with a time. */
+  errors: number;
+  /** Errors made in under `impulsive_max_ratio` of your usual time. */
+  impulsive_errors: number;
+  impulsive_share: number | null;
+  /** Of those, with at least `plenty_fraction` of the starting time left. */
+  impulsive_with_plenty: number;
+  plenty_fraction: number;
+  impulsive_max_ratio: number;
+  /** Always 5, quickest first. */
+  buckets: MoveTimeBucket[];
+  /** Always 3: opening, middlegame, endgame. */
+  phases: MoveTimePhase[];
+  /** Quick errors with plenty of time on the clock, newest first. */
+  examples: MoveTimeExample[];
+}
+
+export interface RatingPoint {
+  game_id: string;
+  played_at: string | null;
+  rating: number;
+  user_result: string;
+}
+
+export interface RatingSeries {
+  /** Oldest first; the rating after each game. */
+  points: RatingPoint[];
+  first: RatingPoint;
+  last: RatingPoint;
+  change: number;
+  highest: RatingPoint;
+  lowest: RatingPoint;
+}
+
+export interface RatingHistory {
+  /** Tempos with a rated game, most games first. */
+  time_classes: { time_class: string; games: number }[];
+  /** The tempo to show first; null without data. */
+  default: string | null;
+  series: Record<string, RatingSeries>;
+}
+
+export interface PunishTally {
+  opportunities: number;
+  punished: number;
+  partly: number;
+  missed: number;
+  punished_share: number | null;
+}
+
+export interface PunishExample {
+  game_id: string;
+  /** Your reply. The position you faced is the one before it. */
+  ply: number;
+  san: string;
+  classification: string | null;
+  cp_loss: number | null;
+  phase: string | null;
+  opening_name: string | null;
+  user_result: string;
+  played_at: string | null;
+  opponent_san: string;
+  opponent_classification: string;
+  opponent_cp_loss: number | null;
+  best_move_san: string | null;
+  motifs: string[];
+}
+
+export interface Punishment extends PunishTally {
+  /** 'blunder' includes the opponent's misses. */
+  by_severity: (PunishTally & { severity: 'blunder' | 'mistake' })[];
+  by_phase: (PunishTally & { phase: 'opening' | 'middlegame' | 'endgame' })[];
+  /** Most opportunities first. */
+  by_motif: (PunishTally & { motif: string })[];
+  with_motif: number;
+  /** Missed opportunities, newest first (only the motif's with ?motif=). */
+  examples: PunishExample[];
 }
 
 export type SettingKey =

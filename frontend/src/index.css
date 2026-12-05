@@ -87,6 +87,8 @@
   --kind-blunder_pattern: #fb5f7a;
   --kind-time_of_day: #22d3ee;
   --kind-tilt: #fb7185;
+  /* Same pair as --motif-pin (checked at 4.5:1 there). */
+  --kind-time_losses: #e879f9;
   --kind-unknown: #94a3b8;
 }
 
@@ -150,6 +152,7 @@
   --kind-blunder_pattern: #be123c;
   --kind-time_of_day: #155e75;
   --kind-tilt: #9d174d;
+  --kind-time_losses: #a21caf;
   --kind-unknown: #475569;
 }
 

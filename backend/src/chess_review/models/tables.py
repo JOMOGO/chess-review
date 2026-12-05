@@ -89,6 +89,11 @@ class Game(Base):
     black_accuracy: Mapped[float | None] = mapped_column(Float, nullable=True)
     white_avg_cpl: Mapped[float | None] = mapped_column(Float, nullable=True)
     black_avg_cpl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # How the game ended, one of ``ingestion.termination.TERMINATIONS``
+    # (checkmate, resignation, timeout, ...; "unknown" when chess.com's text
+    # is not recognised). Set at import; added and filled from the stored
+    # PGN by migration 10 on existing databases. NULL reads as "unknown".
+    termination: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     player: Mapped["Player"] = relationship(back_populates="games")
     moves: Mapped[list["GameMove"]] = relationship(
@@ -169,6 +174,11 @@ class GameMove(Base):
         Uuid, ForeignKey("positions.id"), nullable=False
     )
     clock_remaining_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Thinking time spent on this move (ms), from this and the mover's
+    # previous clock reading plus the increment (``util.time_control.
+    # move_times``). NULL for daily games and where a reading is missing.
+    # Set at import; added and filled by migration 11 on existing databases.
+    time_spent_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     eval_before_cp: Mapped[int | None] = mapped_column(Integer, nullable=True)
     eval_after_cp: Mapped[int | None] = mapped_column(Integer, nullable=True)
     cp_loss: Mapped[int | None] = mapped_column(Integer, nullable=True)

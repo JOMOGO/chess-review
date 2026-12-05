@@ -49,6 +49,8 @@ interface Aggregate {
   losses: number
   score_rate: number
   avg_cpl: number
+  /** Over the rated games of all merged rows; null without any. */
+  avg_opponent_rating: number | null
 }
 
 function aggregate(items: OpeningStat[]): Aggregate {
@@ -59,7 +61,38 @@ function aggregate(items: OpeningStat[]): Aggregate {
   const score_rate = games > 0 ? (wins + 0.5 * draws) / games : 0
   const totalCpl = items.reduce((s, o) => s + o.avg_cpl * o.games, 0)
   const avg_cpl = games > 0 ? totalCpl / games : 0
-  return { games, wins, draws, losses, score_rate, avg_cpl }
+  const ratingTotal = items.reduce((s, o) => s + (o.opponent_rating_total ?? 0), 0)
+  const rated = items.reduce((s, o) => s + (o.rated_games ?? 0), 0)
+  const avg_opponent_rating = rated > 0 ? ratingTotal / rated : null
+  return { games, wins, draws, losses, score_rate, avg_cpl, avg_opponent_rating }
+}
+
+function AvgOpp({ rating }: { rating: number | null }) {
+  return (
+    <span className="w-20 text-right" style={{ color: 'var(--text-muted)' }} title="Average opponent rating">
+      {rating == null ? '–' : `avg opp ${Math.round(rating)}`}
+    </span>
+  )
+}
+
+const FORM_GLYPH = { up: '↑', down: '↓', flat: '→' } as const
+const FORM_WORD = { up: 'up', down: 'down', flat: 'level' } as const
+const FORM_COLOR = { up: 'var(--success)', down: 'var(--text-danger)', flat: 'var(--text-muted)' } as const
+
+/** Recent form of one (unmerged) opening: the last 5 games against its overall score. */
+function RecentFormArrow({ opening }: { opening: OpeningStat }) {
+  const f = opening.recent_form
+  if (!f) return <span className="w-4" />
+  const points = Number.isInteger(f.points) ? String(f.points) : f.points.toFixed(1)
+  const text =
+    `Last ${f.games} games: ${points}/${f.games} (${Math.round(f.score_rate * 100)}%) vs ` +
+    `${Math.round(opening.score_rate * 100)}% overall. Descriptive, not a significance test.`
+  return (
+    <span className="w-4 text-center font-bold" style={{ color: FORM_COLOR[f.direction] }} title={text}>
+      <span aria-hidden>{FORM_GLYPH[f.direction]}</span>
+      <span className="sr-only">Recent form {FORM_WORD[f.direction]}. {text}</span>
+    </span>
+  )
 }
 
 function buildNameGroups(rows: OpeningStat[]): Array<{ key: string; label: string; items: OpeningStat[] }> {
@@ -401,10 +434,12 @@ function OpeningRow({
         <div className="flex items-center gap-4 text-sm">
           <span style={{ color: 'var(--text-muted)' }}>{opening.games} games</span>
           <span style={{ color: 'var(--text-muted)' }}>{opening.avg_cpl} CPL</span>
+          <AvgOpp rating={opening.avg_opponent_rating} />
           <WdlBar wins={opening.wins} draws={opening.draws} losses={opening.losses} />
           <span className={`font-bold w-12 text-right ${scoreColor(opening.score_rate)}`}>
             {Math.round(opening.score_rate * 100)}%
           </span>
+          <RecentFormArrow opening={opening} />
           <span className="text-xs w-16 text-right" style={{ color: 'var(--text-muted)' }}>
             {relativeDate(opening.last_played_at)}
           </span>
@@ -483,10 +518,13 @@ function GroupBlock({
         <div className="flex items-center gap-4 text-sm">
           <span style={{ color: 'var(--text-muted)' }}>{agg.games} games</span>
           <span style={{ color: 'var(--text-muted)' }}>{agg.avg_cpl.toFixed(1)} CPL</span>
+          <AvgOpp rating={agg.avg_opponent_rating} />
           <WdlBar wins={agg.wins} draws={agg.draws} losses={agg.losses} />
           <span className={`font-bold w-12 text-right ${scoreColor(agg.score_rate)}`}>
             {Math.round(agg.score_rate * 100)}%
           </span>
+          {/* No recent-form arrow on a merged group: it describes one opening. */}
+          <span className="w-4" />
           <span className="w-16" />
           <span className="w-5" />
         </div>

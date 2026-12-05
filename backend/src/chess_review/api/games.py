@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 import chess
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,10 +13,18 @@ from sqlalchemy.orm import defer, selectinload
 from chess_review.analytics.common import user_accuracy_sql, user_avg_cpl_sql
 from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
+from chess_review.ingestion.termination import UNKNOWN as UNKNOWN_TERMINATION
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position, PositionEval
 from chess_review.util.fen import fen_key
 
 router = APIRouter(tags=["games"])
+
+# ``ingestion.termination.TERMINATIONS``; any other value is a 422.
+Termination = Literal[
+    "checkmate", "resignation", "timeout", "abandoned", "stalemate", "agreement",
+    "repetition", "insufficient_material", "fifty_move", "timeout_vs_insufficient",
+    "unknown",
+]
 
 # Moves of the engine's main line returned per position (the stored line is
 # at most 5 moves; see engine/analysis_orchestrator.py).
@@ -75,6 +84,11 @@ async def list_games(
         description="FEN or fen_key: games that pass through this position "
         "(after any move).",
     ),
+    termination: Termination | None = Query(
+        None,
+        description="How the game ended (checkmate, resignation, timeout, ...). "
+        "'unknown' also matches games without a stored reason.",
+    ),
     played_from: str | None = Query(
         None,
         description="ISO timestamp. Only include games with played_at >= this.",
@@ -127,6 +141,10 @@ async def list_games(
             .join(Position, Position.id == GameMove.position_after_id)
             .where(Position.fen_key == position_key)
         ))
+    if termination == UNKNOWN_TERMINATION:
+        filters.append(or_(Game.termination.is_(None), Game.termination == UNKNOWN_TERMINATION))
+    elif termination is not None:
+        filters.append(Game.termination == termination)
     if analyzed is True:
         filters.append(Game.analyzed_at.isnot(None))
     elif analyzed is False:
@@ -242,6 +260,7 @@ async def list_games(
                 "user_result": g.user_result,
                 "time_control": g.time_control,
                 "time_class": g.time_class,
+                "termination": g.termination or UNKNOWN_TERMINATION,
                 "eco": g.eco,
                 "opening_name": g.opening_name,
                 "played_at": g.played_at.isoformat(),
@@ -342,6 +361,7 @@ async def get_game(
         "user_result": game.user_result,
         "time_control": game.time_control,
         "time_class": game.time_class,
+        "termination": game.termination or UNKNOWN_TERMINATION,
         "eco": game.eco,
         "opening_name": game.opening_name,
         "played_at": game.played_at.isoformat(),

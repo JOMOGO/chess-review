@@ -24,7 +24,7 @@ from chess_review.analysis.game_classification import (
     replace_game_findings,
 )
 from chess_review.config import settings
-from chess_review.db import async_session
+from chess_review.db import async_session, optimize_database
 from chess_review.engine.analysis_orchestrator import TERMINAL_ENGINE
 from chess_review.ingestion.chesscom import ChessComClient, Month, archive_month
 from chess_review.ingestion.pgn_parser import chesscom_game_id, parse_chesscom_game
@@ -365,6 +365,9 @@ async def _import_and_analyze_locked(
             job.deep_total_positions = stats.deep_total
             job.completed_at = datetime.now(timezone.utc)
             await session.commit()
+        # New games and moves can change which plan is best; refresh the
+        # planner statistics where they are missing or stale (cheap).
+        await optimize_database()
 
         logger.info(
             "All done: %d games imported, %d analyzed, %d left unanalyzed, %d positions evaluated",
@@ -505,6 +508,7 @@ async def _reanalyze_locked(
             if stats.games_incomplete:
                 job.error = _incomplete_message(stats.games_incomplete)
             await session.commit()
+        await optimize_database()
         logger.info(
             "Reanalysis done for player %s: %d games analyzed, %d left unanalyzed, %d positions",
             pid, stats.games_done, stats.games_incomplete, stats.analyzed,
@@ -761,6 +765,7 @@ async def _store_game(
         user_result=parsed["user_result"],
         time_control=parsed["time_control"],
         time_class=parsed["time_class"],
+        termination=parsed.get("termination"),
         eco=parsed["eco"],
         opening_name=parsed["opening_name"],
         played_at=parsed["played_at"],
@@ -778,6 +783,7 @@ async def _store_game(
             position_before_id=pos_before.id,
             position_after_id=pos_after.id,
             clock_remaining_ms=move_data["clock_remaining_ms"],
+            time_spent_ms=move_data.get("time_spent_ms"),
             is_user_move=move_data["is_user_move"],
         ))
 

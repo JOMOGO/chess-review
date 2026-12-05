@@ -9,7 +9,9 @@ from typing import Any
 import chess
 import chess.pgn
 
+from chess_review.ingestion.termination import game_termination
 from chess_review.util.fen import fen_key
+from chess_review.util.time_control import move_times
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +141,10 @@ def parse_chesscom_game(
 
         node = next_node
 
+    spent = move_times([m["clock_remaining_ms"] for m in moves_data], time_control)
+    for move_data, ms in zip(moves_data, spent):
+        move_data["time_spent_ms"] = ms
+
     return {
         "provider_game_id": provider_game_id,
         "pgn": pgn_text,
@@ -151,6 +157,7 @@ def parse_chesscom_game(
         "user_result": user_result,
         "time_control": time_control,
         "time_class": time_class,
+        "termination": game_termination(raw, headers.get("Termination")),
         "eco": headers.get("ECO"),
         "opening_name": _parse_opening_name(headers.get("ECOUrl", "")),
         "played_at": played_at,

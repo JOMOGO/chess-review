@@ -1,13 +1,89 @@
-"""Win rate breakdown by opening."""
+"""Win rate breakdown by opening.
+
+Besides the W/D/L split and CPL, each opening carries the average rating of
+the opponents met in it and, with enough games, a *recent form* note: the
+score over the last ``RECENT_FORM_GAMES`` games in that opening against the
+score over all its games in the range. Recent form is descriptive: five
+games are far too few for a test, so it only says which way the last games
+went, and only when the opening has at least ``RECENT_FORM_MIN_GAMES``
+games (the last five are then at most half of them).
+"""
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql, count_decided_sql, time_class_filter
+from chess_review.analytics.common import (
+    capped_cpl_sql,
+    count_decided_sql,
+    decided_sql,
+    time_class_filter,
+)
 from chess_review.models import Game, GameMove
+
+RECENT_FORM_GAMES = 5
+RECENT_FORM_MIN_GAMES = 10
+# Recent score this far above / below the overall score points up / down
+# (0.15 of a point per game is three-quarters of a point over five games).
+RECENT_FORM_MIN_GAP = 0.15
+
+_POINTS = {"win": 1.0, "draw": 0.5}
+
+
+def _opponent_rating_sql() -> Any:
+    return case((Game.user_color == "white", Game.black_rating), else_=Game.white_rating)
+
+
+def recent_form(recent_results: list[str], games: int, score_rate: float) -> dict[str, Any] | None:
+    """Recent-form note for one opening, or ``None`` with too few games.
+
+    ``recent_results`` are the user results of its newest games (at most
+    ``RECENT_FORM_GAMES``, newest first); ``games`` and ``score_rate`` are
+    over all its decided games in the range."""
+    if games < RECENT_FORM_MIN_GAMES or not recent_results:
+        return None
+    n = len(recent_results)
+    points = sum(_POINTS.get(r, 0.0) for r in recent_results)
+    rate = points / n
+    gap = rate - score_rate
+    direction = "up" if gap >= RECENT_FORM_MIN_GAP else "down" if gap <= -RECENT_FORM_MIN_GAP else "flat"
+    return {
+        "games": n,
+        "points": points,
+        "score_rate": round(rate, 3),
+        "direction": direction,
+    }
+
+
+async def _recent_results(
+    session: AsyncSession, filters: list[Any],
+) -> dict[tuple[str | None, str, str], list[str]]:
+    """The newest ``RECENT_FORM_GAMES`` decided results per (eco, opening,
+    colour), newest first, in one query."""
+    rn = func.row_number().over(
+        partition_by=(Game.eco, Game.opening_name, Game.user_color),
+        order_by=(Game.played_at.desc(), Game.id.desc()),
+    ).label("rn")
+    ranked = (
+        select(
+            Game.eco, Game.opening_name, Game.user_color, Game.user_result,
+            Game.played_at, rn,
+        )
+        .where(and_(*filters, decided_sql()))
+        .subquery()
+    )
+    rows = (await session.execute(
+        select(ranked.c.eco, ranked.c.opening_name, ranked.c.user_color, ranked.c.user_result)
+        .where(ranked.c.rn <= RECENT_FORM_GAMES)
+        .order_by(ranked.c.rn)
+    )).all()
+    out: dict[tuple[str | None, str, str], list[str]] = {}
+    for eco, name, colour, result in rows:
+        out.setdefault((eco, name, colour), []).append(result)
+    return out
 
 
 async def get_opening_stats(
@@ -56,6 +132,11 @@ async def get_opening_stats(
             func.sum(case((Game.user_result == "draw", 1), else_=0)).label("draws"),
             func.sum(case((Game.user_result == "loss", 1), else_=0)).label("losses"),
             func.max(Game.played_at).label("last_played_at"),
+            # Opponent ratings over the games that have one (sum and count
+            # skip NULL), so a page that merges rows can still average them;
+            # all games of the group, like the CPL column.
+            func.sum(_opponent_rating_sql()).label("opponent_rating_total"),
+            func.count(_opponent_rating_sql()).label("rated_games"),
         )
         .where(and_(*filters))
         .group_by(Game.eco, Game.opening_name, Game.user_color)
@@ -82,11 +163,13 @@ async def get_opening_stats(
         .group_by(Game.eco, Game.opening_name, Game.user_color)
     )).all()
     cpl_by_group = {(c.eco, c.opening_name, c.user_color): c.avg_cpl for c in cpl_rows}
+    recent = await _recent_results(session, filters) if rows else {}
 
     results = []
     for r in rows:
         n = r.games
         cpl_row = cpl_by_group.get((r.eco, r.opening_name, r.user_color))
+        score_rate = (r.wins + 0.5 * r.draws) / n
 
         results.append({
             "eco": r.eco,
@@ -101,9 +184,17 @@ async def get_opening_stats(
             "losses": r.losses,
             "win_rate": round(r.wins / n, 3),
             # Chess-standard performance score: win=1, draw=0.5, loss=0.
-            "score_rate": round((r.wins + 0.5 * r.draws) / n, 3),
+            "score_rate": round(score_rate, 3),
             "avg_cpl": round(float(cpl_row or 0), 1),
             "last_played_at": r.last_played_at.isoformat() if r.last_played_at else None,
+            "avg_opponent_rating": (
+                round(r.opponent_rating_total / r.rated_games) if r.rated_games else None
+            ),
+            "opponent_rating_total": int(r.opponent_rating_total or 0),
+            "rated_games": int(r.rated_games or 0),
+            "recent_form": recent_form(
+                recent.get((r.eco, r.opening_name, r.user_color), []), n, score_rate,
+            ),
         })
 
     return results

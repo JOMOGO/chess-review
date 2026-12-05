@@ -35,6 +35,7 @@ const KIND_LABELS: Record<RecommendationKind, string> = {
   blunder_pattern: 'Blunder kind',
   time_of_day: 'Time of day',
   tilt: 'Tilt',
+  time_losses: 'Lost on time',
 }
 
 // Kind colours: lib/palette.ts (kindColor), values per theme in index.css.
@@ -304,7 +305,8 @@ function BarDistance({ rec }: { rec: Recommendation }) {
       }
     >
       <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-        {tooFew ? 'games' : 'z / needed'}
+        {/* First word of the unit: "games", "opportunities", ... */}
+        {tooFew ? t.sample_unit.split(' ')[0] || 'games' : 'z / needed'}
       </span>
       <span className="text-sm font-bold" style={{ color: 'var(--text-secondary)' }}>
         {tooFew ? `${t.sample}/${t.sample_needed}` : `${t.z.toFixed(1)}/${t.z_needed.toFixed(1)}`}
@@ -446,13 +448,13 @@ const CATALOGUE: Record<RecommendationKind, CatalogueEntry> = {
   tactic_blindspot: {
     title: 'Most-missed tactic',
     what:
-      'Which tactical motif (fork, pin, skewer, …) shows up most among the tactics you missed. This describes your own misses; it is not a comparison: there is no reliable figure for how often players at your level miss each motif, so it does not claim you miss it more than others. It is ranked only on how many of your games it touches.',
+      'Which tactical motif (fork, pin, skewer, …) you miss. It comes in two forms. The comparison: when an opponent\'s error left a tactic on the board, how often you punished it, per motif of the engine\'s punishing line, against how often you punished the other errors your opponents made. A motif you clearly find less often than the rest is a real blind spot. Without such a motif it stays a description: which motif shows up most among the tactics you missed. That description is not a comparison (there is no reliable figure for how often players at your level miss each motif), so it does not claim you miss it more than others, and it is ranked only on how many of your games it touches.',
     when_triggered:
-      'The most common motif among your missed-tactic moves appears in at least 10 of them. A move is counted once even when it carries several motifs.',
+      'Comparison: a motif with at least 20 opportunities (opponent errors whose punishing line has it; 10 for a possible pattern) where your punish rate is at least 15 points below your punish rate in your other opportunities, and the gap is too large to be chance. The bar is raised for the number of motifs checked. Description: the most common motif among your missed-tactic moves appears in at least 10 of them; a move is counted once even when it carries several motifs.',
     evidence:
-      'Motif, number of missed-tactic moves with it, games affected, its share of all your missed-tactic moves, average cp loss, and the count for every motif.',
+      'Comparison: how many of the opponent errors that left the motif on the board you punished, that rate with its plausible range, your rate in the other opportunities, and up to three games where you missed it, each opening at the position you faced. Description: motif, number of missed-tactic moves with it, games affected, its share of all your missed-tactic moves, average cp loss, and the count for every motif.',
     actions:
-      'Solve Lichess puzzles tagged with the motif (when there\'s a matching theme); review the games where you missed it (the filtered game list); open the Tactical Patterns page on that motif, where each example opens at the missed move.',
+      'Solve Lichess puzzles tagged with the motif (when there\'s a matching theme); open the Tactical Patterns page on that motif (for the comparison: its section on punishing your opponents\' errors); review the games where you missed it (the filtered game list).',
   },
   blunder_pattern: {
     title: 'Blunder pattern (hung pieces)',
@@ -487,6 +489,17 @@ const CATALOGUE: Record<RecommendationKind, CatalogueEntry> = {
     actions:
       'Hard rule: stop playing after 2 consecutive losses; open Accuracy Trend to see the dip in context.',
   },
+  time_losses: {
+    title: 'Losing on time',
+    what:
+      'Of the games that were decided on time, you lose clearly more than your opponents do. It compares your losses on time with your opponents\' losses on time in the same games (bullet, blitz and rapid games that were analysed; daily games have no running clock), so it is about your clock handling, not about how often games end on time in your tempo.',
+    when_triggered:
+      'At least 10 games decided on time (6 for a possible pattern), you lost at least 60% of them, and a sign test against an even split (50%) shows the share is too large to be chance: even the most favourable plausible share is still above 50%.',
+    evidence:
+      'Games decided on time, your losses and wins on time, your share of the losses with its plausible range against 50%, and how many of those losses came in a position that was not lost when the flag fell (eval after the last move above -2.0), with up to three of those games, each opening at the final position.',
+    actions:
+      'Open the Game Endings page (lost on time, with the outlook at the flag); review your losses on time (the filtered game list); keep a time reserve.',
+  },
 }
 
 const CATALOGUE_KINDS = Object.entries(CATALOGUE) as [RecommendationKind, CatalogueEntry][]
@@ -513,14 +526,16 @@ function Catalogue() {
           (your overall score, your other phases, your calm clock, what the
           ratings predict, your opponents in the same games) and only show up
           when the gap is both large enough to matter and too large to be
-          chance. Two use a fixed reference instead (missed wins: 60%
-          converted; hung pieces: 40% of blunders), and the most-missed
-          tactic is a description without any comparison. Each shows the
+          chance. Three use a fixed reference instead (missed wins: 60%
+          converted; hung pieces: 40% of blunders; losses on time: an even
+          split with your opponents), and the most-missed tactic compares
+          the motifs you punish when your opponents allow them, or, when no
+          motif stands out, is a description without any comparison. Each shows the
           evidence behind it and proposes one or more concrete training
           actions. Priority is{' '}
           <strong>0.65·severity + 0.35·volume</strong>:
           <em> severity</em> measures how big the gap is, on one scale for
-          every kind (0 for the description);{' '}
+          every kind (0 for the description of your missed tactics);{' '}
           <em>volume</em> is the share of your games or moves it concerns.
         </p>
         <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>

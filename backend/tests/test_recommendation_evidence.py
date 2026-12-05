@@ -76,6 +76,14 @@ EXPECTED: dict[str, set[str]] = {
     "tactic_blindspot": {
         "motif", "moves", "games_affected", "share_of_missed_tactic_moves",
         "total_missed_tactic_moves", "avg_cp_loss", "moves_per_motif",
+        "tested", "opportunities_per_motif", "opportunities", "found", "found_rate",
+        "other_found_rate", "found_rate_ci", "ci_confidence", "tests_in_family",
+        "sample_games",
+    },
+    "time_losses": {
+        "time_losses", "time_wins", "decided_on_time", "loss_share", "loss_share_ci",
+        "ci_confidence", "reference_share", "min_share", "clocked_games",
+        "holdable_time_losses", "holdable_samples",
     },
     "blunder_pattern": {
         "total_blunders", "hung_piece_blunders", "hung_rate", "hung_rate_ci",
@@ -101,7 +109,7 @@ _TENTATIVE_KEYS = {
 # Pages of the app (App.tsx) an in-app action may point at.
 _APP_PAGES = {
     "games", "openings", "phases", "time", "accuracy", "ratings",
-    "recommendations", "tactics", "endgames",
+    "recommendations", "tactics", "endgames", "endings",
 }
 
 _REC_SOURCE = Path(rec.__file__).read_text(encoding="utf-8")
@@ -323,6 +331,23 @@ async def _tilt(s: AsyncSession) -> tuple[uuid.UUID, list[dict]]:
     return pid, out + t
 
 
+async def _time_losses(s: AsyncSession) -> tuple[uuid.UUID, list[dict]]:
+    """12 games decided on time, 10 of them lost; every loss ends level."""
+    pid, pos = await _player(s)
+    for i in range(12):
+        g = await _game(s, pid, pos, result="loss" if i < 10 else "win",
+                        played_at=T0 + timedelta(hours=i))
+        g.termination = "timeout"
+        g.ply_count = 7  # the last stored move (user, eval -0.20)
+    for i in range(5):
+        g = await _game(s, pid, pos, played_at=T0 + timedelta(days=2, hours=i))
+        g.termination = "checkmate"
+    await s.flush()
+    t: list[dict] = []
+    out = await rec._detect_time_losses(s, pid, since=None, tentative=t)
+    return pid, out + t
+
+
 _SCENARIOS = {
     "opening_leak": _opening_leak,
     "anti_repertoire": _anti_repertoire,
@@ -337,6 +362,7 @@ _SCENARIOS = {
     "blunder_pattern": _blunder_pattern,
     "time_of_day": _time_of_day,
     "tilt": _tilt,
+    "time_losses": _time_losses,
 }
 
 
@@ -363,6 +389,11 @@ async def test_evidence_shape(mem_session: AsyncSession, kind: str) -> None:  # 
         if kind == "color_asymmetry":
             assert set(ev["white"]) == _COLOR_KEYS
             assert set(ev["black"]) == _COLOR_KEYS
+        if kind == "time_losses":
+            assert ev["holdable_samples"]
+            for sample in ev["holdable_samples"]:
+                assert set(sample) == {"game_id", "final_ply"}
+                uuid.UUID(sample["game_id"])
         if kind in ("missed_wins", "blunder_pattern"):
             assert ev["sample_games"]
             for sample in ev["sample_games"]:
@@ -413,6 +444,9 @@ async def test_group_links_filter_the_game_list(mem_session: AsyncSession) -> No
     _, (tactic,) = await _tactic_blindspot(mem_session)
     assert _games_link(tactic) == {"motif": ["fork"]}
 
+    _, (losses,) = await _time_losses(mem_session)
+    assert _games_link(losses) == {"termination": ["timeout"], "result": ["loss"]}
+
 
 async def test_missed_wins_samples_are_missed_games_at_the_slip(mem_session: AsyncSession) -> None:  # noqa: F811
     _, (item,) = await _missed_wins(mem_session)
@@ -458,3 +492,4 @@ def test_typescript_evidence_types_match() -> None:
     assert _ts_interface_fields(source, "ColorSplitEvidence") == _COLOR_KEYS
     assert _ts_interface_fields(source, "TentativeEvidence") == _TENTATIVE_KEYS | {"arm"}
     assert _ts_interface_fields(source, "SampleGame") == {"game_id", "move_ply"}
+    assert _ts_interface_fields(source, "EndingSample") == {"game_id", "final_ply"}

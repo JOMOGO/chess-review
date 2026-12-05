@@ -13,6 +13,7 @@ import RatingPerformance from './pages/RatingPerformance'
 import Recommendations from './pages/Recommendations'
 import TacticalPatterns from './pages/TacticalPatterns'
 import EndgameConversion from './pages/EndgameConversion'
+import GameEndings from './pages/GameEndings'
 import Settings from './pages/Settings'
 import NotFound from './pages/NotFound'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -148,6 +149,7 @@ function AppRoutes() {
       <Route path="/players/:id/recommendations" element={<Recommendations />} />
       <Route path="/players/:id/tactics" element={<TacticalPatterns />} />
       <Route path="/players/:id/endgames" element={<EndgameConversion />} />
+      <Route path="/players/:id/endings" element={<GameEndings />} />
       <Route path="/settings" element={<Settings />} />
       <Route path="*" element={<NotFound />} />
     </Routes>

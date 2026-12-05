@@ -62,3 +62,27 @@ def won_run_starts(evals: Sequence[tuple[int, int | None]]) -> list[int | None]:
 def held_won_position(evals: Sequence[tuple[int, int | None]]) -> bool:
     """True if the player held a won position at any point."""
     return any(start is not None for start in won_run_starts(evals))
+
+
+def is_clearly_lost(user_cp: int) -> bool:
+    """A single eval, from the player's point of view, that is clearly lost:
+    at most ``-WINNING_CP``, the mirror of the winning threshold. A forced
+    mate against the player (``-(10000 - 10 n)`` on the ``eval_to_cp``
+    scale, ``engine/scores.py``) and a tablebase loss are far below it, so
+    they count as lost too.
+
+    This is a judgement on one position (the last one of a game, for the
+    end-of-game insights); a *won position* needs the sustained run above.
+    """
+    return user_cp <= -WINNING_CP
+
+
+def eval_outlook(user_cp: int) -> str:
+    """``"winning"`` (at least ``WINNING_CP``), ``"lost"``
+    (:func:`is_clearly_lost`) or ``"balanced"`` (anything in between) for
+    one eval from the player's point of view."""
+    if user_cp >= WINNING_CP:
+        return "winning"
+    if is_clearly_lost(user_cp):
+        return "lost"
+    return "balanced"

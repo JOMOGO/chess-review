@@ -24,7 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from chess_review.analysis.motifs import _PIECE_VALUE
-from chess_review.analysis.winning import WINNING_CP, WON_MIN_PLIES, won_run_starts
+from chess_review.analysis.winning import (
+    WINNING_CP,
+    WON_MIN_PLIES,
+    is_clearly_lost,
+    won_run_starts,
+)
 from chess_review.analytics.common import (
     capped_cpl_sql,
     CLOCKED_TIME_CLASSES,
@@ -35,6 +40,7 @@ from chess_review.analytics.common import (
 )
 from chess_review.analytics.openings_winrate import get_opening_stats
 from chess_review.analytics.phase_split import get_phase_performance
+from chess_review.analytics.punishment import get_punishment
 from chess_review.analytics.rating_performance import RATING_BUCKETS
 from chess_review.analytics.stats import (
     ClusteredMean,
@@ -53,6 +59,7 @@ from chess_review.analytics.stats import (
     z_for_one_sided,
 )
 from chess_review.analytics.time_pressure import get_time_pressure_by_class
+from chess_review.ingestion.termination import TIMEOUT as TERMINATION_TIMEOUT
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
 
 logger = logging.getLogger(__name__)
@@ -75,7 +82,8 @@ logger = logging.getLogger(__name__)
 #
 # References are the player's own numbers (overall score, overall CPL, the
 # other phases, the calmest clock bucket, the Elo expectation from both
-# ratings, the opponents in the same games), never absolute floors — with
+# ratings, the opponents in the same games — also for losses on time),
+# never absolute floors — with
 # two exceptions that have no natural own reference and say so: the
 # conversion of won positions (missed wins) and the share of blunders that
 # hang a piece.
@@ -183,6 +191,16 @@ SESSION_GAP_SECONDS = 60 * 60  # 60 minutes between games = new session
 # "common motif"). The detector therefore describes the distribution and
 # makes no "more than expected" claim; its severity is 0.
 BLINDSPOT_MIN_MISSES = 10
+# The found-versus-missed comparison (analytics/punishment.py): when an
+# opponent's error left a tactic on the board, how often you punished it, per
+# motif of the engine's punishing line. Reference: your punish rate in the
+# other opportunities (those without that motif). One BH family over the
+# motifs. When a motif clearly falls short the item becomes a tested one;
+# otherwise the descriptive item above stays as it was.
+BLINDSPOT_MIN_OPPORTUNITIES = 20
+BLINDSPOT_TENTATIVE_MIN_OPPORTUNITIES = 10
+BLINDSPOT_MIN_GAP = 0.15        # punish rate at least 15 points under the rest
+BLINDSPOT_SAMPLES = 3
 _MOTIF_HUMAN_LABEL = {
     "fork": "forks",
     "pin": "pins",
@@ -219,6 +237,18 @@ ENDGAME_PATTERN_MIN_GAP = 0.10
 # phase of the same games.
 PHASE_VS_PEER_MIN_OPP_MOVES = 50
 PHASE_VS_PEER_MIN_RATIO = 1.15  # your CPL >= 1.15x theirs
+
+# Time losses: of your clocked games decided on time, the share you lost
+# (your flag fell) against 50 % (your opponents' flags fall as often). Each
+# such game is one trial of a sign test, so the test needs no assumption about
+# how often games are decided on time at all. Own reference: the opponents in
+# the same games. Daily games are left out (a daily timeout means not moving
+# for days, not a falling flag).
+TIME_LOSS_MIN_GAMES = 10           # games decided on time
+TIME_LOSS_TENTATIVE_MIN_GAMES = 6
+TIME_LOSS_MIN_SHARE = 0.60         # you lose at least 60 % of them (3 to 2)
+TIME_LOSS_REFERENCE = 0.50
+TIME_LOSS_SAMPLES = 3
 
 # Top-N returned to the page
 TOP_N = 12
@@ -630,7 +660,8 @@ def _games_href(player_id: uuid.UUID, **filters: str | int | None) -> str:
     The keys are the game list's URL parameters (``pages/GameList.tsx``):
     ``openingName`` (exact name), ``eco``, ``color``, ``result``,
     ``oppMin``/``oppMax`` (opponent rating, ``[min, max)``), ``endgame``
-    (won-endgame bucket) and ``motif`` (missed tactic). Every detector only
+    (won-endgame bucket), ``motif`` (missed tactic) and ``termination``
+    (how the game ended). Every detector only
     counts analysed games, so the link does too. The page adds the
     app-wide range and tempo, so the list shows the games the item rests on.
     ``None`` values are left out.
@@ -2285,6 +2316,196 @@ async def _detect_tilt(
     return []
 
 
+async def _detect_time_losses(
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    since: datetime | None,
+    until: datetime | None = None,
+    time_class: str | None = None,
+    tentative: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """You lose clearly more of your games decided on time than your
+    opponents do (sign test against 50 %, see the tunables).
+
+    Context in the evidence: how many of those time losses came in a
+    position that was not clearly lost at the moment the flag fell (the
+    eval after the last move, ``analysis/winning.py::is_clearly_lost``).
+    """
+    classes = [c for c in CLOCKED_TIME_CLASSES if time_class is None or c == time_class]
+    if not classes:
+        return []
+    base = [
+        Game.player_id == player_id,
+        Game.analyzed_at.isnot(None),
+        Game.time_class.in_(classes),
+    ]
+    base += _window(since, until)
+    clocked_games = int((await session.execute(
+        select(func.count()).select_from(Game).where(and_(*base))
+    )).scalar_one())
+    rows = (await session.execute(
+        select(Game.id, Game.user_result, Game.user_color, Game.ply_count)
+        .where(and_(
+            *base, Game.termination == TERMINATION_TIMEOUT,
+            Game.user_result.in_(("win", "loss")),
+        ))
+        .order_by(Game.played_at.desc(), Game.id)
+    )).all()
+    losses = [r for r in rows if r.user_result == "loss"]
+    wins = len(rows) - len(losses)
+    n = len(rows)
+    if n < TIME_LOSS_TENTATIVE_MIN_GAMES:
+        return []
+
+    share = len(losses) / n
+    lo, hi = wilson_interval(len(losses), n, z_for_one_sided(ALPHA))
+    p = p_upper(proportion_score_test(len(losses), n, TIME_LOSS_REFERENCE))
+    big_enough = share >= TIME_LOSS_MIN_SHARE
+    confirmed = n >= TIME_LOSS_MIN_GAMES and lo > TIME_LOSS_REFERENCE and big_enough
+    if not confirmed and (tentative is None or not big_enough or p >= TENTATIVE_MAX_P):
+        return []
+
+    # The eval after the last move of each time loss (user's point of view).
+    final_evals: dict[uuid.UUID, int] = {}
+    if losses:
+        last = (await session.execute(
+            select(GameMove.game_id, GameMove.eval_after_cp)
+            .join(Game, Game.id == GameMove.game_id)
+            .where(
+                Game.id.in_([r.id for r in losses]),
+                GameMove.ply == Game.ply_count,
+                GameMove.eval_after_cp.isnot(None),
+            )
+        )).all()
+        colour = {r.id: r.user_color for r in losses}
+        final_evals = {
+            gid: (cp if colour[gid] == "white" else -cp) for gid, cp in last
+        }
+    holdable = [r for r in losses if r.id in final_evals and not is_clearly_lost(final_evals[r.id])]
+
+    severity = _severity(cohens_h(share, TIME_LOSS_REFERENCE))
+    volume = _share(len(losses), clocked_games)
+    item = {
+        "id": "time_losses",
+        "kind": "time_losses",
+        "title": "You lose on time more often than your opponents",
+        "summary": (
+            f"Of your {n} games decided on time you lost {len(losses)} "
+            f"({share * 100:.0f}%, plausible range {lo * 100:.0f}-{hi * 100:.0f}%) "
+            f"where an even split would be 50%. {len(holdable)} of those losses "
+            f"came in a position that was not lost when the flag fell."
+        ),
+        "score": _score(severity, volume),
+        "severity": round(severity, 3),
+        "volume": round(volume, 3),
+        "evidence": {
+            "time_losses": len(losses),
+            "time_wins": wins,
+            "decided_on_time": n,
+            "loss_share": round(share, 3),
+            "loss_share_ci": [round(lo, 3), round(hi, 3)],
+            "ci_confidence": _confidence(ALPHA),
+            "reference_share": TIME_LOSS_REFERENCE,
+            "min_share": TIME_LOSS_MIN_SHARE,
+            "clocked_games": clocked_games,
+            "holdable_time_losses": len(holdable),
+            "holdable_samples": [
+                {"game_id": str(r.id), "final_ply": r.ply_count}
+                for r in holdable[:TIME_LOSS_SAMPLES]
+            ],
+        },
+        "actions": [
+            {
+                "kind": "view_endings",
+                "label": "Open Game Endings (lost on time)",
+                "href": _page_href(player_id, "endings"),
+            },
+            {
+                "kind": "review_games",
+                # No count: the list has no "clocked only" filter, so with
+                # every tempo selected it also shows daily timeouts.
+                "label": "Review your losses on time",
+                "href": _games_href(player_id, termination=TERMINATION_TIMEOUT, result="loss"),
+            },
+            {
+                "kind": "habit",
+                "label": "Keep a time reserve: move faster in the opening and in simple positions.",
+            },
+        ],
+    }
+    if confirmed:
+        return [item]
+    assert tentative is not None
+    info = _tentative_evidence(
+        p_value=p, p_needed=ALPHA, sample=n, sample_needed=TIME_LOSS_MIN_GAMES,
+        unit="games decided on time",
+    )
+    tentative.append(_as_tentative(
+        item, info, title="You may lose on time more often than your opponents",
+    ))
+    return []
+
+
+def _motif_label(motif: str) -> str:
+    return _MOTIF_HUMAN_LABEL.get(motif, motif.replace("_", " "))
+
+
+async def _punish_comparison(
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    since: datetime | None,
+    until: datetime | None,
+    time_class: str | None,
+) -> tuple[dict[str, dict[str, int]], list[_Test], float, dict[str, dict[str, Any]]]:
+    """Found versus missed per motif in the opportunities your opponents'
+    errors gave you (see the tunables). Returns the counts per motif, the
+    tests (one per motif with enough opportunities), the BH level and the
+    per-motif statistics of the tested motifs."""
+    data = await get_punishment(
+        session, player_id, since=since, until=until, time_class=time_class, examples=0,
+    )
+    per_motif = {
+        r["motif"]: {k: r[k] for k in ("opportunities", "punished", "partly", "missed")}
+        for r in data["by_motif"]
+    }
+    n_all, found_all = data["opportunities"], data["punished"]
+    tests: list[_Test] = []
+    stats_by_motif: dict[str, dict[str, Any]] = {}
+    for motif, c in per_motif.items():
+        n = c["opportunities"]
+        rest_n, rest_found = n_all - n, found_all - c["punished"]
+        if n < BLINDSPOT_TENTATIVE_MIN_OPPORTUNITIES or rest_n < BLINDSPOT_MIN_OPPORTUNITIES:
+            continue
+        rest_rate = rest_found / rest_n
+        if not 0.0 < rest_rate < 1.0:
+            continue
+        rate = c["punished"] / n
+        z = proportion_score_test(c["punished"], n, rest_rate)
+        stats_by_motif[motif] = {"n": n, "found": c["punished"], "rate": rate, "rest_rate": rest_rate}
+        tests.append(_Test(
+            key=motif, p_value=p_lower(z),
+            passes_min_effect=rest_rate - rate >= BLINDSPOT_MIN_GAP,
+            in_family=n >= BLINDSPOT_MIN_OPPORTUNITIES,
+        ))
+    level = _run_family(tests)
+    return per_motif, tests, level, stats_by_motif
+
+
+async def _missed_opportunity_samples(
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    motif: str,
+    since: datetime | None,
+    until: datetime | None,
+    time_class: str | None,
+) -> list[dict[str, Any]]:
+    data = await get_punishment(
+        session, player_id, since=since, until=until, time_class=time_class,
+        examples=BLINDSPOT_SAMPLES, motif=motif,
+    )
+    return [{"game_id": e["game_id"], "move_ply": e["ply"]} for e in data["examples"]]
+
+
 async def _detect_tactic_blindspot(
     session: AsyncSession,
     player_id: uuid.UUID,
@@ -2292,16 +2513,30 @@ async def _detect_tactic_blindspot(
     until: datetime | None = None,
     time_class: str | None = None,
     queries: _PeriodQueries | None = None,
-) -> list[dict]:
-    """Which tactical motifs your missed tactics contain (descriptive).
+    tentative: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Which tactical motifs your missed tactics contain, and whether you
+    find one kind clearly less often than the others.
 
-    Counts *moves*: one missed tactic can carry several motifs (a fork that
-    is also a discovered attack), so the denominator is the number of moves
-    with at least one motif, and per motif the number of moves with it.
-    There is no reference for how often other players miss each motif (see
-    the tunables), so this item reports the distribution and is ranked on
-    volume only (severity 0, no trend chip).
+    Descriptive part: counts *moves*: one missed tactic can carry several
+    motifs (a fork that is also a discovered attack), so the denominator is
+    the number of moves with at least one motif, and per motif the number
+    of moves with it. There is no reference for how often other players miss
+    each motif (see the tunables), so on its own this item reports the
+    distribution and is ranked on volume only (severity 0, no trend chip).
+
+    Tested part (the found-versus-missed comparison, see the tunables): a
+    motif whose punish rate is clearly below your punish rate in the other
+    opportunities replaces the descriptive item (confirmed), or becomes a
+    second-layer item next to it (tentative). The evidence has the same
+    fields either way; the comparison fields are ``None`` when the item is
+    descriptive.
     """
+    per_motif, tests, level, cmp_stats = await _punish_comparison(
+        session, player_id, since, until, time_class,
+    )
+    confirmed_tests = [t for t in tests if _is_confirmed(t)]
+    tentative_tests = [t for t in tests if _is_tentative(t)] if tentative is not None else []
     filters = [
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
@@ -2325,12 +2560,110 @@ async def _detect_tactic_blindspot(
             func.avg(capped_cpl_sql()).label("avg_cp_loss"),
         ).group_by(MoveTactic.motif)
     )).all()
-    if not rows:
-        return []
     total_moves = int((await session.execute(
         _base(func.count(func.distinct(MoveTactic.game_move_id)))
-    )).scalar_one())
+    )).scalar_one()) if rows else 0
+    rows_by_motif = {r.motif: r for r in rows}
+    distribution = {
+        r.motif: int(r.moves)
+        for r in sorted(rows, key=lambda r: (-int(r.moves), r.motif))
+    }
+    n_opportunities = sum(c["opportunities"] for c in per_motif.values())
 
+    def evidence(
+        motif: str, test: _Test | None, samples: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        r = rows_by_motif.get(motif)
+        moves = int(r.moves) if r is not None else 0
+        cmp = cmp_stats.get(motif) if test is not None else None
+        # The interval of a family member at the BH level the family ended
+        # at (as for every family); otherwise at ALPHA.
+        ci_level = level if test is not None and test.in_family and level > 0 else ALPHA
+        ci = _ci(cmp["found"], cmp["n"], z_for_one_sided(ci_level)) if cmp else None
+        return {
+            "motif": motif,
+            "moves": moves,
+            "games_affected": int(r.games) if r is not None else 0,
+            "share_of_missed_tactic_moves": round(moves / total_moves, 3) if total_moves else 0.0,
+            "total_missed_tactic_moves": total_moves,
+            "avg_cp_loss": round(float(r.avg_cp_loss or 0), 0) if r is not None else 0.0,
+            "moves_per_motif": distribution,
+            # The found-versus-missed comparison; None when descriptive.
+            "tested": cmp is not None,
+            "opportunities_per_motif": per_motif,
+            "opportunities": cmp["n"] if cmp else None,
+            "found": cmp["found"] if cmp else None,
+            "found_rate": round(cmp["rate"], 3) if cmp else None,
+            "other_found_rate": round(cmp["rest_rate"], 3) if cmp else None,
+            "found_rate_ci": ci,
+            "ci_confidence": _confidence(ci_level) if cmp else None,
+            "tests_in_family": sum(1 for t in tests if t.in_family) if cmp else None,
+            "sample_games": samples,
+        }
+
+    async def tested_item(t: _Test, confirmed: bool) -> dict[str, Any]:
+        motif = t.key
+        cmp = cmp_stats[motif]
+        label = _motif_label(motif)
+        theme = _MOTIF_PUZZLE_THEME.get(motif)
+        samples = await _missed_opportunity_samples(
+            session, player_id, motif, since, until, time_class,
+        )
+        ev = evidence(motif, t, samples)
+        lo, hi = ev["found_rate_ci"]
+        severity = _severity(cohens_h(cmp["rest_rate"], cmp["rate"]))
+        volume = _share(cmp["n"], n_opportunities)
+        actions: list[dict[str, Any]] = []
+        if theme is not None:
+            actions.append({
+                "kind": "puzzle_theme",
+                "label": f"Solve Lichess '{theme}' puzzles",
+                "href": _lichess_puzzle_url(theme),
+                "external": True,
+            })
+        actions.append({
+            "kind": "view_tactics",
+            "label": f"Open Tactical Patterns (punishing errors: {label})",
+            "href": _page_href(player_id, "tactics", punish=motif),
+        })
+        item = {
+            "id": f"tactic_blindspot:found:{motif}",
+            "kind": "tactic_blindspot",
+            "title": f"You often miss {label} your opponents allow",
+            "summary": (
+                f"When an opponent's error left {label} on the board you punished it "
+                f"{cmp['found']} of {cmp['n']} times ({cmp['rate'] * 100:.0f}%, plausible "
+                f"range {lo * 100:.0f}-{hi * 100:.0f}%) vs {cmp['rest_rate'] * 100:.0f}% "
+                f"in your other chances to punish an error."
+            ),
+            "score": _score(severity, volume),
+            "severity": round(severity, 3),
+            "volume": round(volume, 3),
+            "evidence": ev,
+            "actions": actions,
+        }
+        if confirmed:
+            return item
+        info = _family_tentative(
+            tests, t, cmp["n"], BLINDSPOT_MIN_OPPORTUNITIES, unit="opportunities",
+        )
+        return _as_tentative(
+            item, info, title=f"You may miss {label} your opponents allow more often",
+        )
+
+    if confirmed_tests:
+        best = max(
+            confirmed_tests,
+            key=lambda t: cohens_h(cmp_stats[t.key]["rest_rate"], cmp_stats[t.key]["rate"]),
+        )
+        return [await tested_item(best, confirmed=True)]
+
+    if tentative is not None and tentative_tests:
+        best = min(tentative_tests, key=lambda t: t.p_value)
+        tentative.append(await tested_item(best, confirmed=False))
+
+    if not rows:
+        return []
     top = max(rows, key=lambda r: (int(r.moves), r.motif))
     moves = int(top.moves)
     if moves < BLINDSPOT_MIN_MISSES:
@@ -2339,16 +2672,9 @@ async def _detect_tactic_blindspot(
         queries, session, player_id, since, until, time_class,
     ).analyzed_game_count()
     share = moves / total_moves if total_moves else 0.0
-    distribution = {
-        r.motif: int(r.moves)
-        for r in sorted(rows, key=lambda r: (-int(r.moves), r.motif))
-    }
-    others = ", ".join(
-        f"{_MOTIF_HUMAN_LABEL.get(m, m.replace('_', ' '))} {c}"
-        for m, c in list(distribution.items())[1:4]
-    )
+    others = ", ".join(f"{_motif_label(m)} {c}" for m, c in list(distribution.items())[1:4])
 
-    label = _MOTIF_HUMAN_LABEL.get(top.motif, top.motif.replace("_", " "))
+    label = _motif_label(top.motif)
     theme = _MOTIF_PUZZLE_THEME.get(top.motif)
     actions: list[dict] = []
     if theme is not None:
@@ -2385,15 +2711,7 @@ async def _detect_tactic_blindspot(
         "score": _score(severity, volume),
         "severity": severity,
         "volume": round(volume, 3),
-        "evidence": {
-            "motif": top.motif,
-            "moves": moves,
-            "games_affected": int(top.games),
-            "share_of_missed_tactic_moves": round(share, 3),
-            "total_missed_tactic_moves": total_moves,
-            "avg_cp_loss": round(float(top.avg_cp_loss or 0), 0),
-            "moves_per_motif": distribution,
-        },
+        "evidence": evidence(top.motif, None, []),
         "actions": actions,
     }]
 
@@ -2854,7 +3172,7 @@ async def get_recommendations(
         ),
         lambda p: _detect_tactic_blindspot(
             session, player_id, since=p.since, until=p.until, time_class=p.time_class,
-            queries=q(p),
+            queries=q(p), tentative=sink(p),
         ),
         lambda p: _detect_blunder_pattern(
             session, player_id, p.baseline, since=p.since, until=p.until,
@@ -2865,6 +3183,10 @@ async def get_recommendations(
             time_class=p.time_class, tentative=sink(p),
         ),
         lambda p: _detect_tilt(
+            session, player_id, since=p.since, until=p.until,
+            time_class=p.time_class, tentative=sink(p),
+        ),
+        lambda p: _detect_time_losses(
             session, player_id, since=p.since, until=p.until,
             time_class=p.time_class, tentative=sink(p),
         ),

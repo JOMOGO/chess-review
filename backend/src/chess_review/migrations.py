@@ -44,6 +44,8 @@ from chess_review.config import settings
 from chess_review.engine.analysis_orchestrator import eval_to_cp, mated_cp
 from chess_review.engine.lichess_tablebase import dtm_plies_to_mate_moves
 from chess_review.engine.scores import TB_WIN_CP
+from chess_review.ingestion.termination import UNKNOWN as TERMINATION_UNKNOWN
+from chess_review.ingestion.termination import termination_from_pgn
 from chess_review.models import (
     EndgameReach,
     Game,
@@ -52,6 +54,7 @@ from chess_review.models import (
     Position,
     PositionEval,
 )
+from chess_review.util.time_control import move_times, parse_time_control
 
 logger = logging.getLogger(__name__)
 
@@ -778,6 +781,125 @@ async def _step9_store_game_accuracy(conn: AsyncConnection) -> str:
     return f"{len(added)} column(s) added, accuracy stored for {filled} game(s)"
 
 
+# --- step 10 -------------------------------------------------------------------
+
+_TERMINATION_GAMES_PER_BATCH = 500
+
+
+async def _step10_store_game_termination(conn: AsyncConnection) -> str:
+    """Add ``games.termination`` and fill it for every game that has none,
+    from the ``Termination`` header of the stored PGN
+    (``ingestion.termination.termination_from_pgn``; the importer reads
+    chess.com's result codes from then on). Unrecognised texts are stored
+    as "unknown". No-op on an empty table; a column that is already there
+    is left alone.
+
+    Nothing here changes the insights cache's fingerprint (game count,
+    analysed count, latest ``analyzed_at``), and it does not need to: the
+    cache lives in memory only and the migrations run at startup, before the
+    API answers anything.
+    """
+    present = {r[1] for r in (await conn.execute(text("PRAGMA table_info(games)"))).all()}
+    if not present:
+        return "no games table"
+    added = "termination" not in present
+    if added:
+        await conn.execute(text("ALTER TABLE games ADD COLUMN termination TEXT"))
+
+    game_ids = list((await conn.execute(
+        select(Game.id).where(Game.termination.is_(None)).order_by(Game.id)
+    )).scalars().all())
+    counts: dict[str, int] = {}
+    for chunk in _chunks(game_ids, _TERMINATION_GAMES_PER_BATCH):
+        rows = (await conn.execute(
+            select(Game.id, Game.pgn).where(Game.id.in_(chunk))
+        )).all()
+        updates = []
+        for gid, pgn in rows:
+            reason = termination_from_pgn(pgn)
+            counts[reason] = counts.get(reason, 0) + 1
+            updates.append({"b_id": gid, "b_termination": reason})
+        if updates:
+            await conn.execute(
+                update(Game).where(Game.id == bindparam("b_id")).values(
+                    termination=bindparam("b_termination"),
+                ),
+                updates,
+            )
+    unknown = counts.get(TERMINATION_UNKNOWN, 0)
+    logger.info(
+        "Migration 10: %s termination column; filled %d game(s), %d unknown: %s",
+        "added" if added else "kept", len(game_ids), unknown,
+        ", ".join(f"{k} {v}" for k, v in sorted(counts.items())),
+    )
+    return (
+        f"{'1 column' if added else '0 columns'} added, termination stored for "
+        f"{len(game_ids)} game(s) ({unknown} unknown)"
+    )
+
+
+# --- step 11 -------------------------------------------------------------------
+
+_MOVE_TIME_GAMES_PER_BATCH = 500
+
+
+async def _step11_store_move_time_spent(conn: AsyncConnection) -> str:
+    """Add ``game_moves.time_spent_ms`` and fill it for the moves of every
+    game with a running clock, from the stored clock readings and the
+    game's time control (``util.time_control.move_times``, the function the
+    importer uses from then on). Daily games and moves without a usable
+    reading keep NULL. No-op on empty tables; a column that is already
+    there is left alone (the fill then writes the same values again).
+    """
+    present = {r[1] for r in (await conn.execute(text("PRAGMA table_info(game_moves)"))).all()}
+    if not present:
+        return "no game_moves table"
+    added = "time_spent_ms" not in present
+    if added:
+        await conn.execute(text("ALTER TABLE game_moves ADD COLUMN time_spent_ms INTEGER"))
+
+    games = [
+        (gid, tc) for gid, tc in (await conn.execute(
+            select(Game.id, Game.time_control).order_by(Game.id)
+        )).all()
+        if parse_time_control(tc) is not None
+    ]
+    filled = 0
+    for chunk in _chunks(games, _MOVE_TIME_GAMES_PER_BATCH):
+        tc_by_game = dict(chunk)
+        rows = (await conn.execute(
+            select(GameMove.id, GameMove.game_id, GameMove.clock_remaining_ms)
+            .where(GameMove.game_id.in_(list(tc_by_game)))
+            .order_by(GameMove.game_id, GameMove.ply)
+        )).all()
+        by_game: dict[uuid.UUID, list[Any]] = {}
+        for r in rows:
+            by_game.setdefault(r.game_id, []).append(r)
+        updates: list[dict[str, Any]] = []
+        for gid, moves in by_game.items():
+            spent = move_times([m.clock_remaining_ms for m in moves], tc_by_game[gid])
+            updates.extend(
+                {"b_id": m.id, "b_spent": ms}
+                for m, ms in zip(moves, spent) if ms is not None
+            )
+        if updates:
+            await conn.execute(
+                update(GameMove).where(GameMove.id == bindparam("b_id")).values(
+                    time_spent_ms=bindparam("b_spent"),
+                ),
+                updates,
+            )
+            filled += len(updates)
+    logger.info(
+        "Migration 11: %s time_spent_ms column; filled %d move(s) of %d clocked game(s)",
+        "added" if added else "kept", filled, len(games),
+    )
+    return (
+        f"{'1 column' if added else '0 columns'} added, time spent stored for "
+        f"{filled} move(s) in {len(games)} game(s)"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -788,6 +910,8 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (7, "add-query-indexes", _step7_add_query_indexes),
     (8, "dedupe-position-evals", _step8_dedupe_position_evals),
     (9, "store-game-accuracy", _step9_store_game_accuracy),
+    (10, "store-game-termination", _step10_store_game_termination),
+    (11, "store-move-time-spent", _step11_store_move_time_spent),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]
