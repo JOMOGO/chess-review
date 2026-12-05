@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-05
+
+### Fixed
+- After an update the window could keep showing the previous version's interface from the embedded browser's cache (seen after updating to 2.2.0: the old interface on the new backend, with "Player not found" while the backend was starting). The start page is now served with `Cache-Control: no-cache` and the window opens an address that carries the version.
+
 ## [2.2.0] - 2026-12-05
 
 Work done on top of 1.1.4 in parallel with the 2.0.0–2.1.3 releases and merged with them; the analysis board, installer and update system of those releases are kept as they were.
