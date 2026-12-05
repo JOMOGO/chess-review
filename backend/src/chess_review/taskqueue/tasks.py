@@ -2,13 +2,14 @@
 
 import asyncio
 import logging
+from contextlib import aclosing
 import time
 import uuid as uuid_mod
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
-import chess
 from sqlalchemy import Table, func, select, union, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,11 +19,13 @@ from chess_review.analysis.game_classification import (
     classify_game_moves,
     forced_entry,
     has_eval,
+    is_forced,
     missing_positions,
     replace_game_findings,
 )
 from chess_review.config import settings
 from chess_review.db import async_session
+from chess_review.engine.analysis_orchestrator import TERMINAL_ENGINE
 from chess_review.ingestion.chesscom import ChessComClient, Month, archive_month
 from chess_review.ingestion.pgn_parser import chesscom_game_id, parse_chesscom_game
 from chess_review.models import (
@@ -537,9 +540,12 @@ async def _import_games(
     """Download and import games, pushing IDs to the analysis queue.
 
     Only the archive months since the previous import are fetched (all of
-    them for a first or ``full`` import). They are fetched bounded-parallel
-    up front so ``total_games`` is known before any game is processed — the
-    progress bar shows a real ratio from 0% to 100%.
+    them for a first or ``full`` import). They are imported one month at a
+    time, newest first, as ``ChessComClient.iter_months`` hands them out (a
+    few months are downloaded ahead), so the raw JSON of the whole history
+    is never in memory at once. ``total_games`` therefore grows month by
+    month: it counts the games found so far plus the stored games queued
+    up front.
 
     Games that are already stored are recognised by their chess.com id
     without parsing their PGN, and are not queued again. With
@@ -562,21 +568,6 @@ async def _import_games(
                 "all months" if since is None else f"from {since[0]:04d}/{since[1]:02d}",
             )
 
-            fetch = await client.get_games(username, since)
-            stats.skipped_months = list(fetch.skipped_months)
-
-            # Recognise stored games by id (no PGN parsing). Global lookup:
-            # the unique index is (provider, provider_game_id).
-            game_ids = [chesscom_game_id(raw) for raw in fetch.games]
-            stored_ids = await _stored_game_ids(session, game_ids)
-            new_raw: list[dict[str, Any]] = []
-            seen: set[str] = set()
-            for raw, gid_str in zip(fetch.games, game_ids):
-                if gid_str in stored_ids or gid_str in seen:
-                    continue
-                seen.add(gid_str)
-                new_raw.append(raw)
-
             unanalyzed: list[uuid_mod.UUID] = []
             if queue_existing:
                 unanalyzed = list((await session.execute(
@@ -586,12 +577,8 @@ async def _import_games(
                     ).order_by(Game.played_at.desc())
                 )).scalars().all())
 
-            stats.total_games = len(new_raw) + len(unanalyzed)
+            stats.total_games = len(unanalyzed)
             progress.total_items = stats.total_games
-            logger.info(
-                "%d fetched games: %d new, %d already stored; %d stored game(s) still need analysis",
-                len(fetch.games), len(new_raw), len(fetch.games) - len(new_raw), len(unanalyzed),
-            )
 
             # Stored games without analysis go first: they need no download.
             if unanalyzed:
@@ -607,129 +594,56 @@ async def _import_games(
 
             BATCH = 25
             games_since_stats = 0
-            casing_synced = False
+            casing = _CasingSync()
+            fetched = 0
+            seen: set[str] = set()
 
-            for raw in new_raw:
-                parsed = parse_chesscom_game(raw, username)
-                if parsed is None:
-                    # Not importable (no PGN, player not in it): drop it from
-                    # the total so the download step can still reach 100%.
-                    stats.total_games -= 1
+            # aclosing: when the import stops early (cancelled), the months
+            # still downloading ahead are stopped at once.
+            async with aclosing(client.iter_months(username, since)) as months:
+                async for month in months:
+                    if month.games is None:
+                        stats.skipped_months.insert(0, month.label)  # oldest first
+                        continue
+                    fetched += len(month.games)
+                    # Recognise stored games by id (no PGN parsing). Global
+                    # lookup: the unique index is (provider, provider_game_id).
+                    game_ids = [chesscom_game_id(raw) for raw in month.games]
+                    stored_ids = await _stored_game_ids(session, game_ids)
+                    new_raw: list[dict[str, Any]] = []
+                    for raw, gid_str in zip(month.games, game_ids):
+                        if gid_str in stored_ids or gid_str in seen:
+                            continue
+                        seen.add(gid_str)
+                        new_raw.append(raw)
+                    stats.total_games += len(new_raw)
                     progress.total_items = stats.total_games
-                    continue
 
-                # The first game we successfully parse carries the player's
-                # canonical chess.com casing in its [White]/[Black] header.
-                # If the stored Player row was created from a lowercase typed
-                # username, sync it to the canonical form for display.
-                if not casing_synced:
-                    casing_synced = True
-                    target_lower = username.lower()
-                    canonical: str | None = None
-                    if parsed["white_username"].lower() == target_lower:
-                        canonical = parsed["white_username"]
-                    elif parsed["black_username"].lower() == target_lower:
-                        canonical = parsed["black_username"]
-                    if canonical and canonical != username:
-                        player_obj = (await session.execute(
-                            select(Player).where(Player.id == pid)
-                        )).scalar_one()
-                        if player_obj.username != canonical:
-                            logger.info(
-                                "Syncing player username casing: %s -> %s",
-                                player_obj.username, canonical,
-                            )
-                            player_obj.username = canonical
+                    for raw in new_raw:
+                        game_id = await _store_game(session, pid, username, raw, stats, casing)
+                        if game_id is None:
+                            # Not importable (no PGN, player not in it): drop it
+                            # from the total so the download step can reach 100%.
+                            stats.total_games -= 1
+                            progress.total_items = stats.total_games
+                            continue
+                        progress.completed_items = stats.imported
+                        # Commit per game so the SQLite write lock is released
+                        # quickly, then hand the game to analysis.
+                        await session.commit()
+                        await game_queue.put(str(game_id))
+                        games_since_stats += 1
+
+                        if games_since_stats >= BATCH:
+                            await _write_import_progress(session, pid, jid, stats)
                             await session.commit()
+                            logger.info("Imported %d/%d games", stats.imported, stats.total_games)
+                            games_since_stats = 0
 
-                # Distinct positions referenced by this game's moves. Matches
-                # what _analyze_single_game iterates over (union of before/after
-                # IDs per game).
-                game_unique_positions = len(
-                    {m["position_before_fen_key"] for m in parsed["moves"]}
-                    | {m["position_after_fen_key"] for m in parsed["moves"]}
-                )
-
-                # One bulk SELECT for all unique fen_keys in this game, then a
-                # single add_all + flush for the misses. Replaces N round-trips
-                # (one SELECT + one flush per unique position) with two.
-                unique_pos: dict[str, int] = {}
-                for pos_data in parsed["positions"]:
-                    fk = pos_data["fen_key"]
-                    if fk not in unique_pos:
-                        unique_pos[fk] = pos_data["material"]
-
-                position_map: dict[str, Position] = {}
-                if unique_pos:
-                    existing_rows = (await session.execute(
-                        select(Position).where(
-                            Position.fen_key.in_(list(unique_pos.keys()))
-                        )
-                    )).scalars().all()
-                    for row in existing_rows:
-                        position_map[row.fen_key] = row
-                    new_positions = [
-                        Position(fen_key=fk, material=material)
-                        for fk, material in unique_pos.items()
-                        if fk not in position_map
-                    ]
-                    if new_positions:
-                        session.add_all(new_positions)
-                        await session.flush()
-                        for pos in new_positions:
-                            position_map[pos.fen_key] = pos
-
-                game = Game(
-                    player_id=pid, provider="chesscom",
-                    provider_game_id=parsed["provider_game_id"],
-                    pgn=parsed["pgn"],
-                    white_username=parsed["white_username"],
-                    black_username=parsed["black_username"],
-                    white_rating=parsed["white_rating"],
-                    black_rating=parsed["black_rating"],
-                    user_color=parsed["user_color"],
-                    result=parsed["result"],
-                    user_result=parsed["user_result"],
-                    time_control=parsed["time_control"],
-                    time_class=parsed["time_class"],
-                    eco=parsed["eco"],
-                    opening_name=parsed["opening_name"],
-                    played_at=parsed["played_at"],
-                    ply_count=parsed["ply_count"],
-                )
-                session.add(game)
-                await session.flush()
-
-                for move_data in parsed["moves"]:
-                    pos_before = position_map[move_data["position_before_fen_key"]]
-                    pos_after = position_map[move_data["position_after_fen_key"]]
-                    session.add(GameMove(
-                        game_id=game.id, ply=move_data["ply"],
-                        san=move_data["san"], uci=move_data["uci"],
-                        position_before_id=pos_before.id,
-                        position_after_id=pos_after.id,
-                        clock_remaining_ms=move_data["clock_remaining_ms"],
-                        is_user_move=move_data["is_user_move"],
-                    ))
-
-                stats.imported += 1
-                stats.new_games += 1
-                stats.imported_positions += game_unique_positions
-                progress.completed_items = stats.imported
-
-                # Commit per game so the SQLite write lock is released quickly,
-                # then hand the game to analysis. Stats refresh runs on the
-                # BATCH boundary; total_positions comes from the running
-                # counter (no rescan of GameMove).
-                await session.commit()
-                await game_queue.put(str(game.id))
-                games_since_stats += 1
-
-                if games_since_stats >= BATCH:
-                    await _write_import_progress(session, pid, jid, stats)
-                    await session.commit()
-                    logger.info("Imported %d/%d games", stats.imported, stats.total_games)
-                    games_since_stats = 0
+            logger.info(
+                "%d fetched games: %d new, %d already stored; %d stored game(s) still needed analysis",
+                fetched, stats.new_games, fetched - stats.new_games, len(unanalyzed),
+            )
 
             # Final update. Reaching this line means the import was not
             # aborted, so the watermark may move.
@@ -752,6 +666,125 @@ async def _import_games(
     finally:
         # Signal analysis that import is done
         await game_queue.put(_SENTINEL)
+
+
+class _CasingSync:
+    """Whether the player's stored username casing was already checked
+    against the first game parsed in this import."""
+
+    def __init__(self) -> None:
+        self.done = False
+
+
+async def _store_game(
+    session: AsyncSession,
+    pid: uuid_mod.UUID,
+    username: str,
+    raw: dict[str, Any],
+    stats: _Stats,
+    casing: _CasingSync,
+) -> uuid_mod.UUID | None:
+    """Parse one chess.com game and add it (positions, game, moves) to the
+    session, uncommitted. Returns the new game's id, or None when the game
+    can't be imported."""
+    parsed = parse_chesscom_game(raw, username)
+    if parsed is None:
+        return None
+
+    # The first game we successfully parse carries the player's canonical
+    # chess.com casing in its [White]/[Black] header. If the stored Player
+    # row was created from a lowercase typed username, sync it to the
+    # canonical form for display.
+    if not casing.done:
+        casing.done = True
+        target_lower = username.lower()
+        canonical: str | None = None
+        if parsed["white_username"].lower() == target_lower:
+            canonical = parsed["white_username"]
+        elif parsed["black_username"].lower() == target_lower:
+            canonical = parsed["black_username"]
+        if canonical and canonical != username:
+            player_obj = (await session.execute(
+                select(Player).where(Player.id == pid)
+            )).scalar_one()
+            if player_obj.username != canonical:
+                logger.info(
+                    "Syncing player username casing: %s -> %s",
+                    player_obj.username, canonical,
+                )
+                player_obj.username = canonical
+                await session.commit()
+
+    # Distinct positions referenced by this game's moves. Matches what
+    # _analyze_single_game iterates over (union of before/after ids per game).
+    game_unique_positions = len(
+        {m["position_before_fen_key"] for m in parsed["moves"]}
+        | {m["position_after_fen_key"] for m in parsed["moves"]}
+    )
+
+    # One bulk SELECT for all unique fen_keys in this game, then a single
+    # add_all + flush for the misses.
+    unique_pos: dict[str, int] = {}
+    for pos_data in parsed["positions"]:
+        fk = pos_data["fen_key"]
+        if fk not in unique_pos:
+            unique_pos[fk] = pos_data["material"]
+
+    position_map: dict[str, Position] = {}
+    if unique_pos:
+        existing_rows = (await session.execute(
+            select(Position).where(Position.fen_key.in_(list(unique_pos.keys())))
+        )).scalars().all()
+        for row in existing_rows:
+            position_map[row.fen_key] = row
+        new_positions = [
+            Position(fen_key=fk, material=material)
+            for fk, material in unique_pos.items()
+            if fk not in position_map
+        ]
+        if new_positions:
+            session.add_all(new_positions)
+            await session.flush()
+            for pos in new_positions:
+                position_map[pos.fen_key] = pos
+
+    game = Game(
+        player_id=pid, provider="chesscom",
+        provider_game_id=parsed["provider_game_id"],
+        pgn=parsed["pgn"],
+        white_username=parsed["white_username"],
+        black_username=parsed["black_username"],
+        white_rating=parsed["white_rating"],
+        black_rating=parsed["black_rating"],
+        user_color=parsed["user_color"],
+        result=parsed["result"],
+        user_result=parsed["user_result"],
+        time_control=parsed["time_control"],
+        time_class=parsed["time_class"],
+        eco=parsed["eco"],
+        opening_name=parsed["opening_name"],
+        played_at=parsed["played_at"],
+        ply_count=parsed["ply_count"],
+    )
+    session.add(game)
+    await session.flush()
+
+    for move_data in parsed["moves"]:
+        pos_before = position_map[move_data["position_before_fen_key"]]
+        pos_after = position_map[move_data["position_after_fen_key"]]
+        session.add(GameMove(
+            game_id=game.id, ply=move_data["ply"],
+            san=move_data["san"], uci=move_data["uci"],
+            position_before_id=pos_before.id,
+            position_after_id=pos_after.id,
+            clock_remaining_ms=move_data["clock_remaining_ms"],
+            is_user_move=move_data["is_user_move"],
+        ))
+
+    stats.imported += 1
+    stats.new_games += 1
+    stats.imported_positions += game_unique_positions
+    return game.id
 
 
 async def _stored_game_ids(session: AsyncSession, game_ids: Sequence[str]) -> set[str]:
@@ -875,17 +908,31 @@ async def _analyze_single_game(
     """Analyze a single game: eval positions, classify moves, update DB.
 
     Pins one Stockfish engine for the duration of the game. Non-SF lookups
-    (tablebase + Lichess cloud) run concurrently per position; local SF runs
-    serially on the pinned engine in game order so the transposition table
-    stays hot across positions.
+    (no legal moves, tablebase, Lichess cloud) run concurrently per position,
+    once per position; local SF runs serially on the pinned engine in game
+    order so the transposition table stays hot across positions.
+
+    Two passes: the inventory pass evaluates every position at
+    ``inventory_depth``; the deep pass re-evaluates the positions of the
+    critical moves (``analysis/deep_pass.py``) at ``deep_depth``, each search
+    capped at ``deep_nodes``. A forced-move position is never searched: it
+    takes the eval of the position after its only move.
+
+    No database connection is held while the engine works: the read
+    transaction ends before the inventory searches, and the evals are
+    written right before each commit.
 
     Returns ``True`` when the game ends up analyzed. If any position cannot
-    be evaluated (inventory or deep pass), the evals that did succeed are
-    committed as cache, but the game is NOT classified and ``analyzed_at``
-    stays NULL so the startup recovery retries it — a missing eval must never
-    be stored as if it were 0.00.
+    be evaluated (inventory or deep pass, including a search that runs past
+    ``search_timeout_s``), the evals that did succeed are committed as cache,
+    but the game is NOT classified and ``analyzed_at`` stays NULL so the
+    startup recovery retries it — a missing eval must never be stored as if
+    it were 0.00.
     """
-    from chess_review.engine.analysis_orchestrator import eval_to_cp
+    from chess_review.analysis.deep_pass import (
+        select_deep_positions,
+        select_followup_positions,
+    )
 
     async with async_session() as session:
         game = (await session.execute(
@@ -908,8 +955,8 @@ async def _analyze_single_game(
         # Collect unique positions for this game (preserving game order, position_before first).
         # Also record the earliest ply each position appears at — used to skip
         # Lichess cloud lookups past the opening where cloud rarely has hits.
-        unique_positions: list[object] = []
-        seen_ids: set[str] = set()
+        unique_positions: list[Position] = []
+        pos_by_id: dict[str, Position] = {}
         position_min_ply: dict[str, int] = {}
         for move in game.moves:
             before_ply = max(0, move.ply - 1)
@@ -919,36 +966,24 @@ async def _analyze_single_game(
                 prev_ply = position_min_ply.get(pos_id_str)
                 if prev_ply is None or ply < prev_ply:
                     position_min_ply[pos_id_str] = ply
-                if pos_id_str in seen_ids:
+                if pos_id_str in pos_by_id:
                     continue
-                seen_ids.add(pos_id_str)
+                pos_by_id[pos_id_str] = pos
                 unique_positions.append(pos)
 
-        # Bulk cache lookup at inventory depth — one query, pick best per position_id.
-        position_ids = [pos.id for pos in unique_positions]  # type: ignore[attr-defined]
-        cached_inv: dict[str, PositionEval] = {}
-        if position_ids:
-            rows = (await session.execute(
-                select(PositionEval)
-                .where(
-                    PositionEval.position_id.in_(position_ids),
-                    PositionEval.depth >= settings.inventory_depth,
-                )
-            )).scalars().all()
-            for row in rows:
-                if row.eval_cp is None and row.eval_mate is None:
-                    continue
-                key = str(row.position_id)
-                prev = cached_inv.get(key)
-                if prev is None or row.depth > prev.depth:
-                    cached_inv[key] = row
+        # Bulk cache lookup — one query, best usable row per position.
+        cached = await _cached_evals(session, [pos.id for pos in unique_positions])
+        # End the read transaction now: the connection goes back to the pool
+        # while the engine works (loaded rows stay usable, expire_on_commit
+        # is off; the evals are written right before the next commit).
+        await session.commit()
 
-        uncached: list[tuple[str, object]] = []
+        uncached: list[tuple[str, Position]] = []
         for pos in unique_positions:
-            pos_id_str = str(pos.id)  # type: ignore[attr-defined]
-            existing = cached_inv.get(pos_id_str)
+            pos_id_str = str(pos.id)
+            existing = cached.get(pos_id_str)
             if existing:
-                move_evals[pos_id_str] = _eval_entry_from_row(existing)
+                move_evals[pos_id_str] = existing
                 stats.cache_hits += 1
                 stats.analyzed += 1
             else:
@@ -956,38 +991,22 @@ async def _analyze_single_game(
 
         stats.total_positions += len(unique_positions)
 
-        # A3: forced-move skip. When a position has exactly one legal move, the
-        # engine's eval is identical to the eval of the resulting position
-        # (mover has no choice). If the forced position isn't reachable any
-        # other way in this game, we can skip searching it and copy the after
-        # position's eval after analysis.
-        # NOTE: every position_before except ply 1's is also the previous
-        # move's position_after, so in practice this only ever applies to a
-        # game's initial position.
-        positions_as_after: set[str] = {str(m.position_after_id) for m in game.moves}
-        forced_skip: dict[str, tuple[str, str]] = {}  # before_id -> (after_id, forced_uci)
-        if uncached:
-            uncached_ids = {pid_s for pid_s, _ in uncached}
-            for move in game.moves:
-                pid_before = str(move.position_before_id)
-                if pid_before not in uncached_ids or pid_before in forced_skip:
-                    continue
-                if pid_before in positions_as_after:
-                    continue
-                try:
-                    board_check = chess.Board(move.position_before.fen_key + " 0 1")
-                except Exception:
-                    continue
-                if board_check.legal_moves.count() == 1:
-                    forced_skip[pid_before] = (str(move.position_after_id), move.uci)
-            if forced_skip:
-                uncached = [(pid_s, pos) for pid_s, pos in uncached if pid_s not in forced_skip]
+        # Forced moves: a position with exactly one legal move has the eval
+        # of the position after that move (the mover has no choice), so it
+        # is never searched; its eval is filled in from the after-position
+        # once that one has an eval.
+        forced = _forced_moves(game.moves)
+        forced_skip = {pid_s for pid_s, _ in uncached if pid_s in forced}
+        if forced_skip:
+            uncached = [(pid_s, pos) for pid_s, pos in uncached if pid_s not in forced_skip]
 
-        # Two-phase inventory analysis (B1): non-SF lookups in parallel, then
-        # local Stockfish serially on the pinned engine in game order so the
-        # engine's transposition table stays warm across positions.
         game_token = str(gid)
+        timeout = settings.search_timeout_s
         failed_fen: str | None = None
+        # Positions offered to the tablebase/cloud in this run: the deep pass
+        # doesn't ask the cloud about them again (same answer, and a second
+        # miss would count twice towards the cloud's miss budget).
+        prefetched: set[str] = set()
         if uncached:
             prefetch_results = await asyncio.gather(*[
                 orchestrator.prefetch_non_sf(  # type: ignore[attr-defined]
@@ -997,7 +1016,8 @@ async def _analyze_single_game(
                 )
                 for pid_s, pos in uncached
             ])
-            sf_needed: list[tuple[str, object]] = []
+            prefetched.update(pid_s for pid_s, _ in uncached)
+            sf_needed: list[tuple[str, Position]] = []
             for (pid_s, pos), res in zip(uncached, prefetch_results):
                 if res and _has_score(res):
                     _record_inventory_eval(session, pos, pid_s, res, move_evals, stats)
@@ -1006,44 +1026,30 @@ async def _analyze_single_game(
 
             # Serial SF on pinned engine; positions are in game order so TT
             # entries from move N help the search at move N+1.
-            for pid_s, pos in sf_needed:
-                try:
-                    result = await orchestrator.analyze_position(  # type: ignore[attr-defined]
-                        pos.fen_key,
-                        min_depth=settings.inventory_depth,
-                        game=game_token,
-                        ply=position_min_ply.get(pid_s),
-                        engine=pinned_engine,
-                    )
-                except Exception:
-                    logger.exception("Failed to analyze %s", pos.fen_key)  # type: ignore[attr-defined]
-                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
-                    # Usually the engine died; the rest of this game would
-                    # fail the same way. Stop and let a later run retry.
-                    break
-                if not _has_score(result):
-                    logger.warning("No score returned for %s", pos.fen_key)  # type: ignore[attr-defined]
-                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
-                    break
-                _record_inventory_eval(session, pos, pid_s, result, move_evals, stats)
-                await _maybe_write_progress(jid, stats, progress)
+            failed_fen = await _inventory_search(
+                session, sf_needed, orchestrator, pinned_engine, game_token,
+                position_min_ply, move_evals, stats, jid, progress, timeout,
+            )
 
-            # Commit (not just flush) so SQLite write lock is released before
-            # the slow deep-pass below; otherwise concurrent imports block.
-            # Evals that succeeded are kept as cache even if the game fails.
-            await _write_pending_evals(session)
-            await session.commit()
+        if failed_fen is None and forced_skip:
+            _fill_forced(session, game.moves, forced, forced_skip, move_evals, stats=stats)
+            # A cycle of forced moves (theoretically possible in a
+            # repetition) never gets an eval this way: search those.
+            leftover = [(p, pos_by_id[p]) for p in forced_skip if not has_eval(move_evals.get(p))]
+            if leftover:
+                failed_fen = await _inventory_search(
+                    session, leftover, orchestrator, pinned_engine, game_token,
+                    position_min_ply, move_evals, stats, jid, progress, timeout,
+                )
+
+        # Commit (not just flush) so the SQLite write lock is released
+        # before the slow deep pass below; otherwise concurrent imports
+        # block. Evals that succeeded are kept as cache even if the game fails.
+        await _write_pending_evals(session)
+        await session.commit()
 
         if failed_fen is not None:
             return await _leave_unanalyzed(session, gid, jid, stats, f"inventory pass failed at {failed_fen}")
-
-        # Post-fill forced-skip positions from their after-position eval, and
-        # persist them so the position has its own cached eval row.
-        for pid_before, (pid_after, forced_uci) in forced_skip.items():
-            ae = move_evals.get(pid_after)
-            if not has_eval(ae):
-                continue
-            _record_forced_eval(session, pid_before, forced_uci, ae, move_evals, stats)  # type: ignore[arg-type]
 
         missing = missing_positions(game.moves, move_evals)
         if missing:
@@ -1051,155 +1057,46 @@ async def _analyze_single_game(
                 session, gid, jid, stats, f"{len(missing)} position(s) without evaluation",
             )
 
-        # Deep pass candidates come from two feeders:
-        #   1. Eval swings — |cp_before - cp_after| > swing_threshold. Catches
-        #      played blunders (eval tanked when you moved).
-        #   2. Missed tactics — user moves where the engine prefers a different
-        #      move and inventory-depth doesn't show a swing. Depth-14 sometimes
-        #      can't see a tactic that depth-25 will; re-eval position_before so
-        #      the classifier reruns on the better number. Capped per game so
-        #      this doesn't explode on amateur games where played != best is
-        #      the common case.
-        deep_candidates: list[object] = []
-        deep_seen: set[str] = set()
-        for move in game.moves:
-            be = move_evals[str(move.position_before_id)]
-            ae = move_evals[str(move.position_after_id)]
-            cb = eval_to_cp(be.get("eval_cp"), be.get("eval_mate"))  # type: ignore[arg-type]
-            ca = eval_to_cp(ae.get("eval_cp"), ae.get("eval_mate"))  # type: ignore[arg-type]
+        def deep_done(pid_s: str) -> bool:
+            return _deep_enough(move_evals[pid_s])
 
-            if abs(cb - ca) > settings.swing_threshold_cp:
-                for pos in [move.position_before, move.position_after]:
-                    pid_s = str(pos.id)
-                    if pid_s in deep_seen:
-                        continue
-                    deep_seen.add(pid_s)
-                    deep_candidates.append(pos)
-
-        # Missed-tactic feeder. Score by mover-POV cp_before so the deepest
-        # cases (the ones most likely to hide a tactic) get the budget.
-        missed_scored: list[tuple[int, object, object]] = []
-        for move in game.moves:
-            if not move.is_user_move:
-                continue
-            be = move_evals[str(move.position_before_id)]
-            ae = move_evals[str(move.position_after_id)]
-            best_uci = be.get("best_move_uci", "")
-            if not best_uci or best_uci == move.uci:
-                continue
-            cb = eval_to_cp(be.get("eval_cp"), be.get("eval_mate"))  # type: ignore[arg-type]
-            ca = eval_to_cp(ae.get("eval_cp"), ae.get("eval_mate"))  # type: ignore[arg-type]
-            if abs(cb - ca) > settings.swing_threshold_cp:
-                continue  # swing path already covered this move
-            pid_before = str(move.position_before_id)
-            if pid_before in deep_seen:
-                continue
-            sign = 1 if move.ply % 2 == 1 else -1
-            mover_cp_before = sign * cb
-            # Skip clearly losing positions — a tactic in a -2 position rarely
-            # rescues the game, and we'd rather spend the budget elsewhere.
-            if mover_cp_before < -100:
-                continue
-            missed_scored.append((mover_cp_before, move.position_before, move.position_after))
-
-        missed_scored.sort(key=lambda x: x[0], reverse=True)
-        if len(missed_scored) > settings.missed_tactic_max_per_game:
+        selection = select_deep_positions(
+            game.moves, move_evals,
+            trigger_win_pct=settings.deep_trigger_win_pct,
+            missed_tactic_max=settings.missed_tactic_max_per_game,
+            max_positions=settings.deep_max_positions,
+            is_done=deep_done,
+            forced=forced,
+        )
+        if selection.skipped_moves:
             logger.info(
-                "Game %s: missed-tactic cap hit (%d candidates, keeping top %d)",
-                gid, len(missed_scored), settings.missed_tactic_max_per_game,
+                "Game %s: deep pass capped at %d position(s); %d candidate move(s) left at inventory depth",
+                gid, settings.deep_max_positions, selection.skipped_moves,
             )
-        for _, pos_before, pos_after in missed_scored[: settings.missed_tactic_max_per_game]:
-            for pos in (pos_before, pos_after):
-                pid_s = str(pos.id)  # type: ignore[attr-defined]
-                if pid_s in deep_seen:
-                    continue
-                deep_seen.add(pid_s)
-                deep_candidates.append(pos)
-
-        cached_deep: dict[str, PositionEval] = {}
-        if deep_candidates:
-            # Forced-move rows recorded above: written here, where the ORM
-            # used to autoflush them, so this lookup still sees them.
-            await _write_pending_evals(session)
-            deep_ids = [pos.id for pos in deep_candidates]  # type: ignore[attr-defined]
-            rows = (await session.execute(
-                select(PositionEval)
-                .where(
-                    PositionEval.position_id.in_(deep_ids),
-                    PositionEval.depth >= settings.deep_depth,
+        deep_searched = len(selection.positions)
+        ctx = _DeepContext(
+            session=session, orchestrator=orchestrator, pinned_engine=pinned_engine,
+            game_token=game_token, position_min_ply=position_min_ply, pos_by_id=pos_by_id,
+            prefetched=prefetched, moves=game.moves, forced=forced, move_evals=move_evals,
+            stats=stats, jid=jid, progress=progress, timeout=timeout,
+        )
+        failed_fen = await _deep_round(ctx, selection)
+        if failed_fen is None and selection.positions:
+            # One follow-up round for the neighbours of what was just
+            # searched (see ``select_followup_positions``), within what is
+            # left of the per-game cap.
+            left = 0
+            if settings.deep_max_positions > 0:
+                left = settings.deep_max_positions - deep_searched
+            if settings.deep_max_positions <= 0 or left > 0:
+                followup = select_followup_positions(
+                    game.moves, move_evals,
+                    trigger_win_pct=settings.deep_trigger_win_pct,
+                    max_positions=left, is_done=deep_done, forced=forced,
                 )
-            )).scalars().all()
-            for row in rows:
-                if row.eval_cp is None and row.eval_mate is None:
-                    continue
-                key = str(row.position_id)
-                prev = cached_deep.get(key)
-                if prev is None or row.depth > prev.depth:
-                    cached_deep[key] = row
-
-        deep_needed: list[tuple[str, object]] = []
-        for pos in deep_candidates:
-            pid_s = str(pos.id)  # type: ignore[attr-defined]
-            ed = cached_deep.get(pid_s)
-            if ed:
-                move_evals[pid_s] = _eval_entry_from_row(ed)
-            else:
-                deep_needed.append((pid_s, pos))
-
-        if deep_needed:
-            # Progress: these positions join the job's deep-pass total now.
-            stats.deep_total += len(deep_needed)
-            deep_done_here = 0
-            # Same two-phase split as the inventory pass.
-            try:
-                deep_prefetch = await asyncio.gather(*[
-                    orchestrator.prefetch_non_sf(  # type: ignore[attr-defined]
-                        pos.fen_key,
-                        settings.deep_depth,
-                        ply=position_min_ply.get(pid_s),
-                    )
-                    for pid_s, pos in deep_needed
-                ])
-            except BaseException:
-                # The game ends here: its positions leave the total again.
-                stats.deep_total -= len(deep_needed)
-                raise
-            deep_sf: list[tuple[str, object]] = []
-            for (pid_s, pos), res in zip(deep_needed, deep_prefetch):
-                if res and _has_score(res):
-                    _record_deep_eval(session, pos, pid_s, res, move_evals)
-                    deep_done_here += 1
-                    stats.deep_done += 1
-                else:
-                    deep_sf.append((pid_s, pos))
-            await _maybe_write_progress(jid, stats, progress)
-
-            for pid_s, pos in deep_sf:
-                try:
-                    result = await orchestrator.analyze_position(  # type: ignore[attr-defined]
-                        pos.fen_key,
-                        min_depth=settings.deep_depth,
-                        game=game_token,
-                        ply=position_min_ply.get(pid_s),
-                        engine=pinned_engine,
-                    )
-                except Exception:
-                    logger.exception("Deep analysis failed for %s", pos.fen_key)  # type: ignore[attr-defined]
-                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
-                    break
-                if not _has_score(result):
-                    logger.warning("No deep score returned for %s", pos.fen_key)  # type: ignore[attr-defined]
-                    failed_fen = pos.fen_key  # type: ignore[attr-defined]
-                    break
-                _record_deep_eval(session, pos, pid_s, result, move_evals)
-                deep_done_here += 1
-                stats.deep_done += 1
-                await _maybe_write_progress(jid, stats, progress)
-            if failed_fen is not None:
-                # The positions this game won't get to leave the total, so
-                # done can still reach total.
-                stats.deep_total -= len(deep_needed) - deep_done_here
-                await _maybe_write_progress(jid, stats, progress)
+                deep_searched += len(followup.positions)
+                failed_fen = await _deep_round(ctx, followup)
+        if deep_searched:
             await _write_pending_evals(session)
             await session.commit()
 
@@ -1225,11 +1122,256 @@ async def _analyze_single_game(
         await session.commit()
 
     logger.info(
-        "Game %d done (%d pos: %d cache, %d cloud, %d tb, %d engine)",
+        "Game %d done (%d pos: %d cache, %d cloud, %d tb, %d engine; deep pass %d)",
         stats.games_done, stats.analyzed,
         stats.cache_hits, stats.cloud_hits, stats.tablebase_hits, stats.engine_hits,
+        deep_searched,
     )
     return True
+
+
+# Upper bound for a deep search without a node cap (``deep_nodes = 0``,
+# depth only): such a search can legitimately take many minutes (one stored
+# depth-25 search took 626M nodes, about 10 minutes on one core here).
+UNCAPPED_DEEP_TIMEOUT_S = 3600.0
+
+
+def deep_search_timeout(timeout: float) -> float:
+    """``search_timeout_s`` for a node-capped deep search; without a cap at
+    least ``UNCAPPED_DEEP_TIMEOUT_S``, so only a really hung engine hits it."""
+    if settings.deep_nodes > 0:
+        return timeout
+    return max(timeout, UNCAPPED_DEEP_TIMEOUT_S)
+
+
+@dataclass
+class _DeepContext:
+    """What a deep-pass round of one game needs (see ``_deep_round``)."""
+
+    session: AsyncSession
+    orchestrator: Any
+    pinned_engine: object
+    game_token: str
+    position_min_ply: dict[str, int]
+    pos_by_id: dict[str, Any]
+    prefetched: set[str]
+    moves: Sequence[Any]
+    forced: dict[str, tuple[str, str]]
+    move_evals: dict[str, dict[str, object]]
+    stats: _Stats
+    jid: uuid_mod.UUID
+    progress: JobState
+    timeout: float
+
+
+async def _deep_round(ctx: _DeepContext, selection: Any) -> str | None:
+    """Re-evaluate ``selection.positions`` at ``deep_depth`` (each search
+    capped at ``deep_nodes``) on the pinned engine, in game order, after one
+    tablebase/cloud lookup each (the cloud only for positions this run did
+    not ask yet). Then re-derive the forced positions of the selected
+    moves. Returns the FEN of the position that failed (the rest of the
+    round is not tried), or None. The rows are written by the caller."""
+    stats = ctx.stats
+    needed = [(pid_s, ctx.pos_by_id[pid_s]) for pid_s in selection.positions]
+    if not needed:
+        return None
+    # Progress: these positions join the job's deep-pass total now.
+    stats.deep_total += len(needed)
+    done_here = 0
+    try:
+        prefetch = await asyncio.gather(*[
+            ctx.orchestrator.prefetch_non_sf(
+                pos.fen_key,
+                settings.deep_depth,
+                ply=ctx.position_min_ply.get(pid_s),
+                cloud=pid_s not in ctx.prefetched,
+            )
+            for pid_s, pos in needed
+        ])
+    except BaseException:
+        # The game ends here: its positions leave the total again.
+        stats.deep_total -= len(needed)
+        raise
+    to_search: list[tuple[str, Any]] = []
+    for (pid_s, pos), res in zip(needed, prefetch):
+        if res and _has_score(res):
+            _record_deep_eval(ctx.session, pos, pid_s, res, ctx.move_evals)
+            done_here += 1
+            stats.deep_done += 1
+        else:
+            to_search.append((pid_s, pos))
+    await _maybe_write_progress(ctx.jid, stats, ctx.progress)
+
+    failed_fen: str | None = None
+    for pid_s, pos in to_search:
+        try:
+            result = await ctx.orchestrator.analyze_position(
+                pos.fen_key,
+                min_depth=settings.deep_depth,
+                game=ctx.game_token,
+                ply=ctx.position_min_ply.get(pid_s),
+                engine=ctx.pinned_engine,
+                prefetch=False,
+                nodes=settings.deep_nodes or None,
+                timeout=deep_search_timeout(ctx.timeout),
+            )
+        except Exception:
+            logger.exception("Deep analysis failed for %s", pos.fen_key)
+            failed_fen = str(pos.fen_key)
+            break
+        if not _has_score(result):
+            logger.warning("No deep score returned for %s", pos.fen_key)
+            failed_fen = str(pos.fen_key)
+            break
+        _record_deep_eval(ctx.session, pos, pid_s, result, ctx.move_evals)
+        done_here += 1
+        stats.deep_done += 1
+        await _maybe_write_progress(ctx.jid, stats, ctx.progress)
+    if failed_fen is not None:
+        # The positions this game won't get to leave the total, so done
+        # can still reach total.
+        stats.deep_total -= len(needed) - done_here
+        await _maybe_write_progress(ctx.jid, stats, ctx.progress)
+        return failed_fen
+    if selection.derived:
+        # Forced positions on a selected move follow the deeper eval of the
+        # position after their only move.
+        _fill_forced(
+            ctx.session, ctx.moves, ctx.forced, set(selection.derived), ctx.move_evals, stats=None,
+        )
+    return None
+
+
+async def _inventory_search(
+    session: object,
+    positions: Sequence[tuple[str, object]],
+    orchestrator: object,
+    pinned_engine: object,
+    game_token: str,
+    position_min_ply: dict[str, int],
+    move_evals: dict[str, dict[str, object]],
+    stats: _Stats,
+    jid: uuid_mod.UUID,
+    progress: JobState,
+    timeout: float,
+) -> str | None:
+    """Search ``positions`` at inventory depth on the pinned engine, in
+    order. Returns the FEN of the first position that failed (the rest are
+    not tried: usually the engine died or hung), or None."""
+    for pid_s, pos in positions:
+        try:
+            result = await orchestrator.analyze_position(  # type: ignore[attr-defined]
+                pos.fen_key,  # type: ignore[attr-defined]
+                min_depth=settings.inventory_depth,
+                game=game_token,
+                ply=position_min_ply.get(pid_s),
+                engine=pinned_engine,
+                prefetch=False,
+                timeout=timeout,
+            )
+        except Exception:
+            logger.exception("Failed to analyze %s", pos.fen_key)  # type: ignore[attr-defined]
+            return str(pos.fen_key)  # type: ignore[attr-defined]
+        if not _has_score(result):
+            logger.warning("No score returned for %s", pos.fen_key)  # type: ignore[attr-defined]
+            return str(pos.fen_key)  # type: ignore[attr-defined]
+        _record_inventory_eval(session, pos, pid_s, result, move_evals, stats)
+        await _maybe_write_progress(jid, stats, progress)
+    return None
+
+
+async def _cached_evals(
+    session: AsyncSession, position_ids: Sequence[uuid_mod.UUID],
+) -> dict[str, dict[str, object]]:
+    """Best stored eval per position at >= ``inventory_depth``, as eval
+    entries by ``str(position_id)``. A row that already counts for the deep
+    pass (``_deep_enough``) wins over one that doesn't, then the deeper one."""
+    best: dict[str, PositionEval] = {}
+    for i in range(0, len(position_ids), _CHUNK):
+        rows = (await session.execute(
+            select(PositionEval).where(
+                PositionEval.position_id.in_(list(position_ids[i:i + _CHUNK])),
+                PositionEval.depth >= settings.inventory_depth,
+            )
+        )).scalars().all()
+        for row in rows:
+            if row.eval_cp is None and row.eval_mate is None:
+                continue
+            key = str(row.position_id)
+            prev = best.get(key)
+            if prev is None or _row_rank(row) > _row_rank(prev):
+                best[key] = row
+    return {key: _eval_entry_from_row(row) for key, row in best.items()}
+
+
+def _row_rank(row: PositionEval) -> tuple[bool, int]:
+    return _deep_enough({"depth": row.depth, "nodes": row.nodes}), row.depth
+
+
+def _deep_enough(entry: dict[str, object]) -> bool:
+    """The eval needs no deep search: it reached ``deep_depth`` (exact
+    sources sit at depth 254), or its search used at least the deep pass's
+    node budget (``deep_nodes``), which is all a deep search would spend.
+    The node test is what keeps a node-capped deep result (stopped below
+    ``deep_depth``) in the cache on the next run."""
+    depth = entry.get("depth")
+    if isinstance(depth, int) and depth >= settings.deep_depth:
+        return True
+    nodes = entry.get("nodes")
+    return bool(
+        settings.deep_nodes > 0 and isinstance(nodes, int) and nodes >= settings.deep_nodes
+    )
+
+
+def _forced_moves(moves: Sequence[Any]) -> dict[str, tuple[str, str]]:
+    """Every forced-move position (exactly one legal move) that is the
+    position before a move of this game: before id -> (after id, uci)."""
+    forced: dict[str, tuple[str, str]] = {}
+    for move in moves:
+        pid_before = str(move.position_before_id)
+        if pid_before in forced:
+            continue
+        if is_forced(move.position_before.fen_key):
+            forced[pid_before] = (str(move.position_after_id), move.uci)
+    return forced
+
+
+def _fill_forced(
+    session: object,
+    moves: Sequence[Any],
+    forced: dict[str, tuple[str, str]],
+    targets: set[str],
+    move_evals: dict[str, dict[str, object]],
+    *,
+    stats: _Stats | None,
+) -> None:
+    """Give each forced position in ``targets`` the eval of the position
+    after its only move (``forced_entry``: same score, the mate distance
+    adjusted for the mover) and record it as its own cached row. Works from
+    the end of the game backwards, so a chain of forced moves is filled
+    from its last position; positions whose after-position has no eval are
+    left alone."""
+    done: set[str] = set()
+    progress_made = True
+    while progress_made:
+        progress_made = False
+        for move in reversed(moves):
+            pid_before = str(move.position_before_id)
+            if pid_before not in targets or pid_before in done:
+                continue
+            pid_after, forced_uci = forced[pid_before]
+            if pid_after in targets and pid_after not in done:
+                continue  # fill the later position of the chain first
+            after = move_evals.get(pid_after)
+            if not has_eval(after):
+                continue
+            mover_white = move.position_before.fen_key.split(" ")[1] == "w"
+            _record_forced_eval(
+                session, pid_before, forced_uci, after, move_evals, stats,  # type: ignore[arg-type]
+                mover_white=mover_white,
+            )
+            done.add(pid_before)
+            progress_made = True
 
 
 async def _leave_unanalyzed(
@@ -1301,7 +1443,7 @@ def _eval_entry_from_row(row: PositionEval) -> dict[str, object]:
     return {
         "eval_cp": row.eval_cp, "eval_mate": row.eval_mate,
         "best_move_uci": row.best_move_uci, "pv": row.pv,
-        "engine": row.engine, "depth": row.depth,
+        "engine": row.engine, "depth": row.depth, "nodes": row.nodes,
     }
 
 
@@ -1311,6 +1453,7 @@ def _eval_entry_from_result(result: dict[str, object]) -> dict[str, object]:
         "best_move_uci": result["best_move_uci"],
         "pv": result.get("pv", ""),
         "engine": result["engine"], "depth": result["depth"],
+        "nodes": result.get("nodes"),
     }
 
 
@@ -1335,7 +1478,7 @@ def _record_inventory_eval(
         stats.cloud_hits += 1
     elif engine_name == "lichess-tablebase":
         stats.tablebase_hits += 1
-    else:
+    elif engine_name != TERMINAL_ENGINE:  # checkmate/stalemate: no lookup at all
         stats.engine_hits += 1
     stats.analyzed += 1
 
@@ -1346,21 +1489,28 @@ def _record_forced_eval(
     forced_uci: str,
     after: dict[str, object],
     move_evals: dict[str, dict[str, object]],
-    stats: _Stats,
+    stats: _Stats | None,
+    *,
+    mover_white: bool,
 ) -> None:
-    """Persist the eval of a forced-move position, copied from the position
-    after its only legal move, so it has its own cached row."""
-    entry = forced_entry(after, forced_uci)
+    """Persist the eval of a forced-move position, derived from the position
+    after its only legal move (``forced_entry``), so it has its own cached
+    row. It keeps the after-position's engine, depth and node count, so the
+    cache ranks it like the eval it came from. ``stats`` is None when the
+    position was already counted (re-derived after the deep pass)."""
+    entry = forced_entry(after, forced_uci, mover_white)
+    entry["nodes"] = after.get("nodes")
     _queue_eval(session, dict(
         position_id=uuid_mod.UUID(pid_before),
         engine=str(entry["engine"] or "forced-move"),
         depth=int(entry["depth"] or 0),  # type: ignore[call-overload]
         eval_cp=entry["eval_cp"], eval_mate=entry["eval_mate"],
         best_move_uci=forced_uci, pv=entry["pv"],
-        nodes=0, computed_at=datetime.now(timezone.utc),
+        nodes=entry["nodes"], computed_at=datetime.now(timezone.utc),
     ))
     move_evals[pid_before] = entry
-    stats.analyzed += 1
+    if stats is not None:
+        stats.analyzed += 1
 
 
 def _record_deep_eval(
@@ -1371,13 +1521,23 @@ def _record_deep_eval(
     move_evals: dict[str, dict[str, object]],
 ) -> None:
     """Persist a deep-pass eval row. Does not bump stats — those positions
-    were already counted in the inventory pass."""
+    were already counted in the inventory pass. The game uses the result
+    unless it is shallower than the eval it already has (a node-capped
+    search on a hard position can, in theory, stop below the inventory
+    depth); the row is cached either way."""
     _queue_eval(session, dict(
         position_id=pos.id, engine=result["engine"], depth=result["depth"],  # type: ignore[attr-defined]
         eval_cp=result["eval_cp"], eval_mate=result["eval_mate"],
         best_move_uci=result["best_move_uci"], pv=result["pv"],
         nodes=result["nodes"], computed_at=result["computed_at"],
     ))
+    prev = move_evals.get(pid_s)
+    prev_depth = prev.get("depth") if prev else None
+    new_depth = result.get("depth")
+    if (
+        isinstance(prev_depth, int) and isinstance(new_depth, int) and new_depth < prev_depth
+    ):
+        return
     move_evals[pid_s] = _eval_entry_from_result(result)
 
 

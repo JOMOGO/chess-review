@@ -47,10 +47,26 @@ def test_valid_changes_pass() -> None:
     ({"stockfish_path": "x"}, "Unknown setting"),
     ({"deep_depth": 12}, "can't be lower than the inventory depth"),
     ({"inventory_depth": 26}, "can't be lower than the inventory depth"),
+    ({"deep_nodes": 50_000}, "node limit must be between"),
+    ({"deep_nodes": -1}, "node limit must be between"),
+    ({"deep_max_positions": 501}, "between 0 and 500"),
+    ({"deep_max_positions": -1}, "between 0 and 500"),
 ])
 def test_invalid_changes_are_refused(changes: dict[str, Any], message: str) -> None:
     with pytest.raises(app_settings.SettingsError, match=message):
         app_settings.validate(changes, CURRENT, locked=(), cores=8)
+
+
+def test_deep_pass_limits_pass() -> None:
+    clean = app_settings.validate(
+        {"deep_nodes": 0, "deep_max_positions": 0}, CURRENT, locked=(), cores=8,
+    )
+    assert clean == {"deep_nodes": 0, "deep_max_positions": 0}
+    clean = app_settings.validate(
+        {"deep_nodes": 2_000_000, "deep_max_positions": 40}, CURRENT, locked=(), cores=8,
+    )
+    assert clean == {"deep_nodes": 2_000_000, "deep_max_positions": 40}
+    assert {"deep_nodes", "deep_max_positions"} <= app_settings.LIVE_KEYS
 
 
 def test_deep_depth_is_checked_against_a_locked_inventory_depth() -> None:

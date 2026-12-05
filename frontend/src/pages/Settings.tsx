@@ -11,12 +11,23 @@ import { useStoredPlayer } from '../lib/usePlayerData'
 
 const DEPTH_MIN = 8
 const DEPTH_MAX = 30
+const DEEP_POSITIONS_MAX = 500
+// Choices for the deep-pass node limit (0 = depth only).
+const NODE_CHOICES = [500_000, 1_000_000, 2_000_000, 3_000_000, 5_000_000, 10_000_000, 20_000_000, 0]
+
+function nodesLabel(n: number): string {
+  if (n === 0) return 'No limit (depth only)'
+  const m = n / 1_000_000
+  return `${Number.isInteger(m) ? m : m.toFixed(1)} million`
+}
 
 interface Draft {
   inventory_depth: string
   deep_depth: string
   sf_workers: number
   lichess_cloud_enabled: boolean
+  deep_nodes: number
+  deep_max_positions: string
 }
 
 function draftFrom(data: AppSettings): Draft {
@@ -26,6 +37,8 @@ function draftFrom(data: AppSettings): Draft {
     deep_depth: String(s.deep_depth.value),
     sf_workers: Number(s.sf_workers.value),
     lichess_cloud_enabled: Boolean(s.lichess_cloud_enabled.value),
+    deep_nodes: Number(s.deep_nodes.value),
+    deep_max_positions: String(s.deep_max_positions.value),
   }
 }
 
@@ -120,12 +133,15 @@ function AnalysisSettings({ data }: { data: AppSettings }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
-  const ids = { inv: useId(), deep: useId(), cloud: useId(), workers: useId() }
+  const ids = {
+    inv: useId(), deep: useId(), cloud: useId(), workers: useId(), nodes: useId(), positions: useId(),
+  }
   const s = data.settings
   const initial = draftFrom(data)
 
   const inv = Number.parseInt(draft.inventory_depth, 10)
   const deep = Number.parseInt(draft.deep_depth, 10)
+  const positions = Number.parseInt(draft.deep_max_positions, 10)
   // Checked here for a quick answer; the backend checks the same again.
   let problem: string | null = null
   if (!Number.isInteger(inv) || inv < DEPTH_MIN || inv > DEPTH_MAX) {
@@ -134,10 +150,14 @@ function AnalysisSettings({ data }: { data: AppSettings }) {
     problem = `The deep depth must be between ${DEPTH_MIN} and ${DEPTH_MAX}.`
   } else if (deep < inv) {
     problem = 'The deep depth can\'t be lower than the inventory depth.'
+  } else if (!Number.isInteger(positions) || positions < 0 || positions > DEEP_POSITIONS_MAX) {
+    problem = `The positions per game must be between 0 and ${DEEP_POSITIONS_MAX}.`
   }
 
   const changes: SettingsUpdate = {}
-  const keys: SettingKey[] = ['inventory_depth', 'deep_depth', 'sf_workers', 'lichess_cloud_enabled']
+  const keys: SettingKey[] = [
+    'inventory_depth', 'deep_depth', 'sf_workers', 'lichess_cloud_enabled', 'deep_nodes', 'deep_max_positions',
+  ]
   for (const key of keys) {
     if (s[key].locked) continue
     if (key === 'inventory_depth' && inv !== Number(initial.inventory_depth)) changes.inventory_depth = inv
@@ -146,7 +166,15 @@ function AnalysisSettings({ data }: { data: AppSettings }) {
     if (key === 'lichess_cloud_enabled' && draft.lichess_cloud_enabled !== initial.lichess_cloud_enabled) {
       changes.lichess_cloud_enabled = draft.lichess_cloud_enabled
     }
+    if (key === 'deep_nodes' && draft.deep_nodes !== initial.deep_nodes) changes.deep_nodes = draft.deep_nodes
+    if (key === 'deep_max_positions' && positions !== Number(initial.deep_max_positions)) {
+      changes.deep_max_positions = positions
+    }
   }
+  // An unusual value (set through the environment) still shows as itself.
+  const nodeChoices = NODE_CHOICES.includes(draft.deep_nodes)
+    ? NODE_CHOICES
+    : [...NODE_CHOICES.slice(0, -1), draft.deep_nodes].sort((a, b) => a - b).concat(0)
   const dirty = Object.keys(changes).length > 0
 
   const save = () => {
@@ -219,6 +247,58 @@ function AnalysisSettings({ data }: { data: AppSettings }) {
           disabled={s.deep_depth.locked}
           aria-describedby={`${ids.deep}-help`}
           onChange={(e) => set({ deep_depth: e.target.value })}
+          className="w-24 px-2 py-1 text-sm rounded-md border disabled:opacity-60"
+          style={inputStyle}
+        />
+      </Field>
+      <Field
+        label="Deep pass: search limit"
+        htmlFor={ids.nodes}
+        locked={s.deep_nodes.locked}
+        envVar={s.deep_nodes.env_var}
+        help={<>
+          Most work Stockfish spends on one critical position, in nodes (positions it looks
+          at; roughly a second per million on one core). It stops at this limit or at the deep
+          depth, whichever comes first, so one hard position can&apos;t take minutes, and the
+          same limit gives the same result on a busy or a quiet PC. Default{' '}
+          {nodesLabel(Number(s.deep_nodes.default))}. Used for every game analyzed from now on.
+        </>}
+      >
+        <select
+          id={ids.nodes}
+          value={draft.deep_nodes}
+          disabled={s.deep_nodes.locked}
+          aria-describedby={`${ids.nodes}-help`}
+          onChange={(e) => set({ deep_nodes: Number(e.target.value) })}
+          className="px-2 py-1 text-sm rounded-md border disabled:opacity-60"
+          style={inputStyle}
+        >
+          {nodeChoices.map((n) => (
+            <option key={n} value={n}>{nodesLabel(n)}</option>
+          ))}
+        </select>
+      </Field>
+      <Field
+        label="Deep pass: positions per game"
+        htmlFor={ids.positions}
+        locked={s.deep_max_positions.locked}
+        envVar={s.deep_max_positions.env_var}
+        help={<>
+          Most positions per game that get the deep search (0 = no limit, up to{' '}
+          {DEEP_POSITIONS_MAX}; default {String(s.deep_max_positions.default)}). When a game has
+          more critical moves, your own biggest swings go first; both positions of a move are
+          always searched together. Used for every game analyzed from now on.
+        </>}
+      >
+        <input
+          id={ids.positions}
+          type="number"
+          min={0}
+          max={DEEP_POSITIONS_MAX}
+          value={draft.deep_max_positions}
+          disabled={s.deep_max_positions.locked}
+          aria-describedby={`${ids.positions}-help`}
+          onChange={(e) => set({ deep_max_positions: e.target.value })}
           className="w-24 px-2 py-1 text-sm rounded-md border disabled:opacity-60"
           style={inputStyle}
         />

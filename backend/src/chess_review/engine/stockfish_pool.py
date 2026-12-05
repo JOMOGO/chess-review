@@ -56,22 +56,36 @@ def _detect_total_ram_mb() -> int | None:
         return None
 
 
-def auto_hash_mb(pool_size: int) -> int:
+# Per-engine Hash bounds (MB) for ``auto_hash_mb``. The upper bound keeps a
+# workstation from handing gigabytes to one single-threaded engine; the lower
+# bound is small on purpose, so the total never exceeds the RAM share (a
+# pool search is capped at a few million nodes, which a small table holds).
+HASH_MIN_MB = 16
+HASH_MAX_MB = 1024
+# Assumed RAM when it can't be detected.
+_FALLBACK_RAM_MB = 16384
+
+
+def auto_hash_mb(pool_size: int, total_ram_mb: int | None = None) -> int:
     """Pick a per-engine Hash size in MB.
 
-    Targets ~1/4 of total RAM for Stockfish in aggregate, split across the
-    pool. Clamped to [256, 1024] per engine so we never starve the TT and
-    never grab silly amounts on a workstation. Falls back to a RAM-agnostic
-    formula if detection fails.
+    Targets at most 1/4 of total RAM for Stockfish in aggregate, split over
+    the ``pool_size`` pool engines plus the interactive engine (which gets
+    the same Hash, see ``startup.py``). Clamped to [``HASH_MIN_MB``,
+    ``HASH_MAX_MB``] per engine; the floor is low enough that the total
+    stays within the quarter on any machine with at least ~64 MB of RAM per
+    engine. ``total_ram_mb`` is for tests; by default the RAM is detected
+    (16 GB assumed when that fails).
     """
-    if pool_size < 1:
-        pool_size = 1
-    total_ram = _detect_total_ram_mb()
-    if total_ram:
-        per_engine = (total_ram // 4) // pool_size
-    else:
-        per_engine = 4096 // pool_size
-    return max(256, min(1024, per_engine))
+    engines = max(1, pool_size) + 1
+    total_ram = total_ram_mb if total_ram_mb is not None else _detect_total_ram_mb()
+    budget = (total_ram or _FALLBACK_RAM_MB) // 4
+    return max(HASH_MIN_MB, min(HASH_MAX_MB, budget // engines))
+
+
+class EngineTimeoutError(RuntimeError):
+    """A search did not finish within its time bound; the engine is treated
+    as hung and replaced when it is released (see ``release``)."""
 
 
 class StockfishPool:
@@ -114,6 +128,9 @@ class StockfishPool:
         # Background settle/replace tasks (see ``release``), kept so they
         # aren't garbage-collected mid-flight and ``stop`` can end them.
         self._background: set[asyncio.Task[None]] = set()
+        # Engines whose search ran past its time bound (``analyse_on``): they
+        # are ended and replaced when released instead of going back.
+        self._hung: set[int] = set()
 
     @property
     def available(self) -> bool:
@@ -264,18 +281,24 @@ class StockfishPool:
                 self._engines.remove(engine)
             except ValueError:
                 pass
-            try:
-                await asyncio.wait_for(engine.quit(), timeout=2.0)
-            except Exception:
-                transport = getattr(engine, "transport", None)
-                if transport is not None:
-                    transport.close()
-            await self._replace_dead()
+            await self._end_and_replace(engine)
             return
         if self._stopping:
             return
         self._available.put_nowait(engine)
         self._semaphore.release()
+
+    async def _end_and_replace(self, engine: chess.engine.UciProtocol) -> None:
+        """End an engine that can't be trusted any more (hung, or did not
+        settle) and start a fresh one in its slot. The caller has already
+        taken it out of ``_engines``."""
+        try:
+            await asyncio.wait_for(engine.quit(), timeout=2.0)
+        except Exception:
+            transport = getattr(engine, "transport", None)
+            if transport is not None:
+                transport.close()  # kills the process if it still runs
+        await self._replace_dead()
 
     async def stop(self) -> None:
         self._stopping = True
@@ -436,6 +459,17 @@ class StockfishPool:
         """
         if engine is None:
             return
+        if id(engine) in self._hung:
+            # A search ran past its time bound: the process may still be
+            # stuck in it, so it never goes back. End it and start a fresh
+            # one in its slot.
+            self._hung.discard(id(engine))
+            try:
+                self._engines.remove(engine)
+            except ValueError:
+                pass
+            self._in_background(self._end_and_replace(engine))
+            return
         if not self._engine_alive(engine):
             try:
                 self._engines.remove(engine)
@@ -472,14 +506,31 @@ class StockfishPool:
         depth: int,
         *,
         game: object | None = None,
+        nodes: int | None = None,
+        timeout: float | None = None,
     ) -> chess.engine.InfoDict:
         """Analyse on a specific engine the caller has already acquired.
 
         Does NOT touch the semaphore or queue — the caller is responsible for
         having held the engine via :meth:`acquire`.
+
+        ``nodes`` caps the search (it stops at whichever of depth or nodes
+        comes first). ``timeout`` is a generous upper bound in seconds: a
+        search still running after it is stopped, the engine is marked as
+        hung (``release`` then ends and replaces it instead of handing it
+        out again) and ``EngineTimeoutError`` is raised.
         """
-        return await engine.analyse(
-            board,
-            chess.engine.Limit(depth=depth),
-            game=game,
-        )
+        limit = chess.engine.Limit(depth=depth, nodes=nodes or None)
+        if timeout is None or timeout <= 0:
+            return await engine.analyse(board, limit, game=game)
+        try:
+            return await asyncio.wait_for(engine.analyse(board, limit, game=game), timeout)
+        except TimeoutError as e:
+            self._hung.add(id(engine))
+            logger.error(
+                "Stockfish search did not finish within %.0f s (%s); the engine "
+                "is treated as hung and will be replaced", timeout, board.fen(),
+            )
+            raise EngineTimeoutError(
+                f"Stockfish search did not finish within {timeout:.0f} s"
+            ) from e

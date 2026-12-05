@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+from collections import deque
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,6 +28,15 @@ class ChessComError(Exception):
 
 class PlayerNotFoundError(ChessComError):
     """chess.com has no (open) account with this username."""
+
+
+@dataclass
+class MonthGames:
+    """One monthly archive. ``games`` is None when the month could not be
+    downloaded after the retries."""
+
+    label: str  # "YYYY/MM" (the URL when its month can't be read)
+    games: list[dict[str, Any]] | None
 
 
 @dataclass
@@ -196,50 +207,82 @@ class ChessComClient:
         games = data.get("games", []) if isinstance(data, dict) else []
         return [g for g in games if isinstance(g, dict)]
 
-    async def get_games(self, username: str, since: Month | None = None) -> FetchResult:
-        """Fetch the games of every monthly archive from ``since`` on (all
-        archives when ``since`` is None), newest month first.
+    # Months downloaded ahead of the one being imported. The importer
+    # handles one month at a time, so at most this many months (plus the
+    # one in hand) of raw game JSON are in memory at once.
+    month_lookahead: int = 3
 
-        Archives are fetched bounded-parallel up front so the importer knows
-        the total before it processes any game. A month that still fails
-        after the retries is skipped and listed in ``skipped_months``; the
-        rest of the import goes on. Failing to get the archive list itself
+    async def iter_months(
+        self, username: str, since: Month | None = None,
+    ) -> AsyncGenerator[MonthGames, None]:
+        """Yield the games of every monthly archive from ``since`` on (all
+        archives when ``since`` is None), one month at a time, newest month
+        first; within a month, newest game first.
+
+        Up to ``month_lookahead`` months are downloaded in parallel ahead of
+        the one handed out, so downloading overlaps with importing while
+        only a few months are held in memory. A month that still fails after
+        the retries comes out with ``games=None`` (the caller reports it as
+        skipped); the rest goes on. Failing to get the archive list itself
         raises ``ChessComError`` (``PlayerNotFoundError`` for an unknown
         username), since nothing can be imported then.
-
-        Order: newest-month-first; within a month, newest game first.
         """
         all_archives = await self.get_archives(username)
         archives = list(reversed(select_archives(all_archives, since)))
-        result = FetchResult(months_requested=len(archives))
         if not archives:
-            return result
+            return
         logger.info(
             "Fetching %d of %d archives for %s (newest first)",
             len(archives), len(all_archives), username,
         )
 
-        sem = asyncio.Semaphore(3)
+        async def _fetch(idx: int, url: str) -> list[dict[str, Any]] | None:
+            try:
+                games = await self.get_monthly_games(url)
+            except ChessComError as e:
+                logger.warning("Skipping archive month: %s", e)
+                return None
+            logger.info("Archive %d/%d: %d games", idx + 1, len(archives), len(games))
+            return games
 
-        async def _fetch(idx: int, url: str) -> tuple[int, list[dict[str, Any]] | None]:
-            async with sem:
-                try:
-                    games = await self.get_monthly_games(url)
-                except ChessComError as e:
-                    logger.warning("Skipping archive month: %s", e)
-                    return idx, None
-                logger.info(
-                    "Archive %d/%d: %d games", idx + 1, len(archives), len(games),
+        pending: deque[asyncio.Task[list[dict[str, Any]] | None]] = deque()
+        next_idx = 0
+
+        def _start_more() -> None:
+            nonlocal next_idx
+            while next_idx < len(archives) and len(pending) < max(1, self.month_lookahead):
+                pending.append(asyncio.create_task(_fetch(next_idx, archives[next_idx])))
+                next_idx += 1
+
+        try:
+            _start_more()
+            for url in archives:
+                games = await pending.popleft()
+                _start_more()
+                yield MonthGames(
+                    label=_month_label(url),
+                    games=None if games is None else list(reversed(games)),
                 )
-                return idx, games
+        finally:
+            # The caller stopped early (cancelled, or an error): don't leave
+            # downloads running without an owner.
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
-        fetched = await asyncio.gather(*[_fetch(i, u) for i, u in enumerate(archives)])
-        fetched.sort(key=lambda r: r[0])
-        for idx, games in fetched:
-            if games is None:
-                result.skipped_months.append(_month_label(archives[idx]))
+    async def get_games(self, username: str, since: Month | None = None) -> FetchResult:
+        """All games of ``iter_months`` in one list (newest month first),
+        with the months that could not be downloaded in ``skipped_months``.
+        The importer uses ``iter_months`` directly so it never holds every
+        month at once."""
+        result = FetchResult()
+        async for month in self.iter_months(username, since):
+            result.months_requested += 1
+            if month.games is None:
+                result.skipped_months.append(month.label)
             else:
-                result.games.extend(reversed(games))
+                result.games.extend(month.games)
         result.skipped_months.reverse()  # oldest first
         return result
 

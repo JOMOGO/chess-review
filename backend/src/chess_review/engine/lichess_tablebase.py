@@ -1,5 +1,6 @@
 """Lichess tablebase API — perfect endgame evaluation for positions with ≤7 pieces."""
 
+import asyncio
 import logging
 
 import chess
@@ -62,16 +63,49 @@ def tablebase_score(
 
 
 class LichessTablebaseClient:
-    """Query Lichess Syzygy tablebase API for endgame positions."""
+    """Query Lichess Syzygy tablebase API for endgame positions.
+
+    One client per analysis job (``AnalysisOrchestrator``). At most
+    ``_MAX_CONCURRENT`` requests are in flight at once, whatever the number
+    of games analysed in parallel. Like the cloud client it backs off when
+    Lichess refuses: a 429 (rate limit) switches the tablebase off for the
+    rest of the job at once, and ``_FAIL_LIMIT`` consecutive timeouts,
+    connection errors or server errors do the same. While it is off every
+    probe returns ``None`` immediately, so the positions go to Stockfish
+    instead of each waiting for the 2 s timeout.
+    """
+
+    _MAX_CONCURRENT = 3
+    _FAIL_LIMIT = 5
 
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(
             timeout=2.0,
             headers={"User-Agent": "chess-review/0.1"},
         )
+        self._sem = asyncio.Semaphore(self._MAX_CONCURRENT)
+        self._consecutive_failures = 0
+        self._disabled = False
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    @property
+    def disabled(self) -> bool:
+        return self._disabled
+
+    def _disable(self, reason: str) -> None:
+        if not self._disabled:
+            self._disabled = True
+            logger.info(
+                "Lichess tablebase disabled for this job (%s); endgame positions "
+                "go to Stockfish instead.", reason,
+            )
+
+    def _note_failure(self) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self._FAIL_LIMIT:
+            self._disable(f"{self._consecutive_failures} consecutive timeouts/errors")
 
     def is_tablebase_position(self, fen: str) -> bool:
         """Check if position has ≤7 pieces (full Lichess tablebase coverage).
@@ -90,17 +124,33 @@ class LichessTablebaseClient:
 
         Returns eval dict with perfect WDL result, or None if not available.
         """
-        if not self.is_tablebase_position(fen):
+        if self._disabled or not self.is_tablebase_position(fen):
+            return None
+
+        async with self._sem:
+            if self._disabled:  # switched off while this one waited
+                return None
+            try:
+                resp = await self._client.get(
+                    "https://tablebase.lichess.org/standard",
+                    params={"fen": fen},
+                )
+            except Exception:
+                logger.debug("Tablebase probe failed for %s", fen, exc_info=True)
+                self._note_failure()
+                return None
+        if resp.status_code == 429:
+            self._disable("rate limited by Lichess (HTTP 429)")
+            return None
+        if resp.status_code >= 500:
+            self._note_failure()
+            return None
+        # A real answer: the service is reachable.
+        self._consecutive_failures = 0
+        if resp.status_code != 200:
             return None
 
         try:
-            resp = await self._client.get(
-                "https://tablebase.lichess.org/standard",
-                params={"fen": fen},
-            )
-            if resp.status_code != 200:
-                return None
-
             data = resp.json()
             category = data.get("category")
             if not category:

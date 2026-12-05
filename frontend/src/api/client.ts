@@ -1024,7 +1024,9 @@ export interface EndgameExample {
   played_at: string;
 }
 
-export type SettingKey = 'inventory_depth' | 'deep_depth' | 'sf_workers' | 'lichess_cloud_enabled';
+export type SettingKey =
+  | 'inventory_depth' | 'deep_depth' | 'sf_workers' | 'lichess_cloud_enabled'
+  | 'deep_nodes' | 'deep_max_positions';
 
 export interface SettingItem {
   value: number | boolean;
@@ -1057,4 +1059,8 @@ export type SettingsUpdate = Partial<{
   /** 0 = auto. */
   sf_workers: number;
   lichess_cloud_enabled: boolean;
+  /** Node limit per deep-pass search; 0 = depth only. */
+  deep_nodes: number;
+  /** Most positions per game in the deep pass; 0 = no cap. */
+  deep_max_positions: number;
 }>;

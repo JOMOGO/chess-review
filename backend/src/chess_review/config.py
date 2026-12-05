@@ -21,6 +21,25 @@ class Settings(BaseSettings):
     sf_threads: int = 1
     inventory_depth: int = 14
     deep_depth: int = 25
+    # Deep pass (see analysis/deep_pass.py). A move goes to the deep pass
+    # when White's winning chances (Lichess curve) change by at least this
+    # many percentage points over it; 9.2 is about 100 cp near equality,
+    # and a swing inside an already decided position doesn't count.
+    deep_trigger_win_pct: float = 9.2
+    # Node cap per deep-pass search, besides deep_depth (0 = depth only). A
+    # node count gives the same result on a busy or a quiet PC, unlike a
+    # time limit; at Threads=1 it is roughly 1 s per million nodes here.
+    deep_nodes: int = 2_000_000
+    # Most positions searched per game in the deep pass (0 = no cap). The
+    # user's largest swings go first, see analysis/deep_pass.py.
+    deep_max_positions: int = 0
+    # Upper bound (seconds) on one engine search, far above what the limits
+    # above normally take; a search still running then counts as a hung
+    # engine: the game stays unanalyzed and the engine is replaced. A deep
+    # search without a node cap (deep_nodes = 0) gets at least an hour.
+    search_timeout_s: float = 300.0
+    # Old deep-pass trigger in raw centipawns. The analysis uses
+    # deep_trigger_win_pct now; migration 3 still reads this one.
     swing_threshold_cp: int = 100
     # Per-game cap on positions promoted to the deep pass purely because the
     # engine prefers a move the user didn't play (i.e. potential missed

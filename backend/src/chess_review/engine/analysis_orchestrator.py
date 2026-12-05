@@ -35,6 +35,40 @@ def score_to_cp(info: chess.engine.InfoDict) -> tuple[int | None, int | None]:
     return pov.score(), None
 
 
+# Engine name and depth of an eval read off the board itself (checkmate or
+# stalemate): exact, so it ranks with the tablebase above any search depth
+# and every later run finds it in the cache.
+TERMINAL_ENGINE = "terminal"
+EXACT_DEPTH = 254
+
+
+def terminal_eval(fen: str) -> dict[str, object] | None:
+    """The eval of a position without legal moves, or ``None``.
+
+    Checkmate is the signed ``MATED_CP`` sentinel (what ``score_to_cp``
+    makes of Stockfish's "mate 0"), stalemate 0 cp. No engine needed:
+    Stockfish only reports depth 0 there, which never reached the cache's
+    depth threshold, so such positions used to be searched on every run.
+    """
+    try:
+        board = chess.Board(fen)
+    except ValueError:
+        return None
+    if any(board.legal_moves):
+        return None
+    eval_cp = mated_cp(board.turn == chess.WHITE) if board.is_check() else 0
+    return {
+        "engine": TERMINAL_ENGINE,
+        "depth": EXACT_DEPTH,
+        "eval_cp": eval_cp,
+        "eval_mate": None,
+        "best_move_uci": "",
+        "pv": "",
+        "nodes": 0,
+        "computed_at": datetime.now(timezone.utc),
+    }
+
+
 class AnalysisOrchestrator:
     """Coordinates Lichess cloud checks and local Stockfish analysis."""
 
@@ -56,33 +90,43 @@ class AnalysisOrchestrator:
         target_depth: int,
         *,
         ply: int | None = None,
+        cloud: bool = True,
     ) -> dict[str, object] | None:
-        """Try tablebase + Lichess cloud only. Returns None if neither hits.
+        """Try everything except local Stockfish: a position without legal
+        moves (``terminal_eval``), then the tablebase, then the Lichess
+        cloud. Returns None if none of them answers.
 
         Used by the per-game flow to fan out non-SF lookups in parallel before
-        serializing local-Stockfish calls onto a pinned engine.
+        serializing local-Stockfish calls onto a pinned engine. The flow then
+        calls ``analyze_position`` with ``prefetch=False`` for the misses, so
+        each position is looked up here once. ``cloud=False`` leaves the
+        cloud out (the deep pass, for a position this run already asked).
         """
+        terminal = terminal_eval(fen)
+        if terminal:
+            return terminal
+
         tb = await self._tablebase.probe(fen)
         if tb:
             tb["computed_at"] = datetime.now(timezone.utc)
             return tb
 
-        cloud_eligible = self._cloud and (ply is None or ply <= settings.cloud_max_ply)
+        cloud_eligible = cloud and self._cloud and (ply is None or ply <= settings.cloud_max_ply)
         if cloud_eligible:
-            cloud = await self._cloud.get_eval(fen, min_depth=target_depth)  # type: ignore[union-attr]
-            if cloud:
+            hit = await self._cloud.get_eval(fen, min_depth=target_depth)  # type: ignore[union-attr]
+            if hit:
                 best_uci = ""
-                pv_str = cloud.get("pv", "")
+                pv_str = hit.get("pv", "")
                 if isinstance(pv_str, str) and pv_str:
                     best_uci = pv_str.split()[0]
                 return {
                     "engine": "lichess-cloud",
-                    "depth": cloud["depth"],
-                    "eval_cp": cloud["eval_cp"],
-                    "eval_mate": cloud["eval_mate"],
+                    "depth": hit["depth"],
+                    "eval_cp": hit["eval_cp"],
+                    "eval_mate": hit["eval_mate"],
                     "best_move_uci": best_uci,
                     "pv": _truncate_pv(pv_str, 5),
-                    "nodes": cloud.get("nodes"),
+                    "nodes": hit.get("nodes"),
                     "computed_at": datetime.now(timezone.utc),
                 }
         return None
@@ -95,10 +139,19 @@ class AnalysisOrchestrator:
         game: object | None = None,
         ply: int | None = None,
         engine: object | None = None,
+        prefetch: bool = True,
+        nodes: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, object]:
         """Analyze a single position. Returns eval dict.
 
-        Priority: tablebase (perfect) > cloud cache > local Stockfish.
+        Priority: no legal moves (exact) > tablebase (perfect) > cloud cache
+        > local Stockfish. ``prefetch=False`` skips the tablebase and cloud
+        (the caller already asked them via ``prefetch_non_sf``).
+
+        ``nodes`` caps the Stockfish search besides ``min_depth``;
+        ``timeout`` is the generous upper bound in seconds after which the
+        pinned engine counts as hung (see ``StockfishPool.analyse_on``).
 
         ``game`` is a stable per-game token forwarded to the Stockfish pool to
         keep the TT warm across positions of the same game.
@@ -114,9 +167,14 @@ class AnalysisOrchestrator:
         """
         target_depth = min_depth or self._inventory_depth
 
-        prefetched = await self.prefetch_non_sf(fen, target_depth, ply=ply)
-        if prefetched:
-            return prefetched
+        if prefetch:
+            prefetched = await self.prefetch_non_sf(fen, target_depth, ply=ply)
+            if prefetched:
+                return prefetched
+        else:
+            terminal = terminal_eval(fen)
+            if terminal:
+                return terminal
 
         # Local Stockfish
         if not self._sf.available:
@@ -124,7 +182,9 @@ class AnalysisOrchestrator:
 
         board = chess.Board(fen)
         if engine is not None:
-            info = await self._sf.analyse_on(engine, board, target_depth, game=game)  # type: ignore[arg-type]
+            info = await self._sf.analyse_on(
+                engine, board, target_depth, game=game, nodes=nodes, timeout=timeout,  # type: ignore[arg-type]
+            )
         else:
             info = await self._sf.analyse(board, target_depth, game=game)
         cp, mate = score_to_cp(info)

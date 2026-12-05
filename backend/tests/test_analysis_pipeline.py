@@ -40,12 +40,15 @@ class FakeOrchestrator:
         self.fail_deep = fail_deep
         self.calls: list[tuple[str, int]] = []
 
-    async def prefetch_non_sf(self, fen: str, target_depth: int, *, ply: int | None = None) -> None:
+    async def prefetch_non_sf(
+        self, fen: str, target_depth: int, *, ply: int | None = None, cloud: bool = True,
+    ) -> None:
         return None
 
     async def analyze_position(
         self, fen: str, min_depth: int | None = None, *,
         game: object | None = None, ply: int | None = None, engine: object | None = None,
+        prefetch: bool = True, nodes: int | None = None, timeout: float | None = None,
     ) -> dict[str, object]:
         depth = min_depth or settings.inventory_depth
         self.calls.append((fen, depth))

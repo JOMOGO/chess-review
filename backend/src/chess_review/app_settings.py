@@ -13,8 +13,9 @@ and the page shows them as fixed.
 
 When a change takes effect:
 
-* depths: read per game by the analysis, so from the next game analyzed,
-  also within a run that is going on;
+* depths and the deep-pass limits (node limit, positions per game): read
+  per game by the analysis, so from the next game analyzed, also within a
+  run that is going on;
 * Lichess cloud: read once per analysis run, so from the next run;
 * Stockfish workers: the engine pool and task queue are sized at startup,
   so only after a restart.
@@ -40,6 +41,11 @@ logger = logging.getLogger(__name__)
 
 DEPTH_MIN = 8
 DEPTH_MAX = 30
+# Deep-pass node limit per position: 0 (depth only) or within these bounds.
+DEEP_NODES_MIN = 100_000
+DEEP_NODES_MAX = 1_000_000_000
+# Deep-pass positions per game: 0 (no cap) up to this.
+DEEP_POSITIONS_MAX = 500
 
 
 @dataclass(frozen=True)
@@ -56,11 +62,17 @@ SPECS: dict[str, SettingSpec] = {
     # 0 = auto (cores - 2, at least 1); the maximum is the core count.
     "sf_workers": SettingSpec("sf_workers", int, 0, None),
     "lichess_cloud_enabled": SettingSpec("lichess_cloud_enabled", bool),
+    # 0 = depth only; otherwise DEEP_NODES_MIN..DEEP_NODES_MAX.
+    "deep_nodes": SettingSpec("deep_nodes", int, 0, DEEP_NODES_MAX),
+    # 0 = no cap.
+    "deep_max_positions": SettingSpec("deep_max_positions", int, 0, DEEP_POSITIONS_MAX),
 }
 
 # Applied to ``config.settings`` as soon as they are saved. ``sf_workers``
 # is not: the running pool keeps its size until the app restarts.
-LIVE_KEYS = frozenset({"inventory_depth", "deep_depth", "lichess_cloud_enabled"})
+LIVE_KEYS = frozenset({
+    "inventory_depth", "deep_depth", "lichess_cloud_enabled", "deep_nodes", "deep_max_positions",
+})
 
 
 class SettingsError(ValueError):
@@ -130,6 +142,12 @@ def validate(
                     f"Stockfish workers must be between 1 and {cores} (the number of "
                     "CPU cores), or auto."
                 )
+        elif key == "deep_nodes":
+            if value != 0 and not DEEP_NODES_MIN <= value <= DEEP_NODES_MAX:
+                raise SettingsError(
+                    f"The node limit must be between {DEEP_NODES_MIN:,} and "
+                    f"{DEEP_NODES_MAX:,}, or 0 for no limit."
+                )
         elif spec.minimum is not None and spec.maximum is not None:
             if not spec.minimum <= value <= spec.maximum:
                 raise SettingsError(
@@ -151,6 +169,8 @@ def in_bounds(key: str, value: Any, cores: int) -> bool:
     spec = SPECS[key]
     if key == "sf_workers":
         return bool(value == 0 or 1 <= value <= cores)
+    if key == "deep_nodes":
+        return bool(value == 0 or DEEP_NODES_MIN <= value <= DEEP_NODES_MAX)
     if spec.minimum is not None and spec.maximum is not None:
         return bool(spec.minimum <= value <= spec.maximum)
     return True

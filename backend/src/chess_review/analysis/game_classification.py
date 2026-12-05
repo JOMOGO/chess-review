@@ -39,6 +39,7 @@ from chess_review.engine.analysis_orchestrator import (
     classify_phase,
     eval_to_cp,
 )
+from chess_review.engine.scores import MATED_CP
 from chess_review.models import EndgameReach, MoveTactic
 
 logger = logging.getLogger(__name__)
@@ -95,14 +96,51 @@ def is_forced(fen_key: str) -> bool:
         return False
 
 
-def forced_entry(after: EvalEntry, forced_uci: str) -> EvalEntry:
+def forced_score(
+    eval_cp: int | None, eval_mate: int | None, mover_white: bool,
+) -> tuple[int | None, int | None]:
+    """White-POV score of a forced-move position from the score of the
+    position after its only move.
+
+    Ordinary centipawns carry over unchanged (white POV, the mover has no
+    choice). A mate distance counts the winning side's moves, so it grows by
+    one when the forced mover is the side that mates, and stays the same
+    when the mover is the side being mated. A checkmate after the move (the
+    signed ``MATED_CP`` sentinel) means the forced move itself mates: mate
+    in 1 for the mover. A tablebase win without a distance (``±TB_WIN_CP``)
+    carries over.
+    """
+    if eval_mate is not None:
+        if eval_mate == 0:
+            return eval_cp, eval_mate
+        winner_white = eval_mate > 0
+        if winner_white == mover_white:
+            return None, eval_mate + (1 if eval_mate > 0 else -1)
+        return None, eval_mate
+    if eval_cp is not None and abs(eval_cp) == MATED_CP:
+        return None, 1 if mover_white else -1
+    return eval_cp, eval_mate
+
+
+def forced_entry(
+    after: EvalEntry, forced_uci: str, mover_white: bool | None = None,
+) -> EvalEntry:
     """Eval of a forced-move position = eval of the position after the
-    forced move (the mover has no choice)."""
+    forced move (the mover has no choice).
+
+    With ``mover_white`` (the side to move in the forced position) a mate
+    score is adjusted to the right distance (``forced_score``). Without it
+    the score is copied as it is, which is what the released migration
+    steps did and keep doing."""
     after_pv = after.get("pv") or ""
     pv = " ".join(([forced_uci] + str(after_pv).split())[:5])
+    eval_cp = after.get("eval_cp")
+    eval_mate = after.get("eval_mate")
+    if mover_white is not None:
+        eval_cp, eval_mate = forced_score(eval_cp, eval_mate, mover_white)  # type: ignore[arg-type]
     return {
-        "eval_cp": after.get("eval_cp"),
-        "eval_mate": after.get("eval_mate"),
+        "eval_cp": eval_cp,
+        "eval_mate": eval_mate,
         "best_move_uci": forced_uci,
         "pv": pv,
         "engine": after.get("engine", ""),

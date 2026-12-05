@@ -137,6 +137,10 @@ class SettingsUpdate(BaseModel):
     # 0 = auto.
     sf_workers: StrictInt | None = None
     lichess_cloud_enabled: StrictBool | None = None
+    # 0 = depth only.
+    deep_nodes: StrictInt | None = None
+    # 0 = no cap.
+    deep_max_positions: StrictInt | None = None
 
 
 class OpenPathRequest(BaseModel):
