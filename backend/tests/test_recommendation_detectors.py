@@ -19,6 +19,8 @@ from chess_review.db import Base
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Player, Position
 from chess_review.util.fen import fen_key
 
+from conftest import store_accuracy
+
 T0 = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
 
 
@@ -91,6 +93,7 @@ async def _game(
             eval_after_cp=0, clock_remaining_ms=clock_ms, phase=phase,
         ))
     await session.flush()
+    await store_accuracy(session, game)
     return game
 
 

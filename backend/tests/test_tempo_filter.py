@@ -23,6 +23,8 @@ from chess_review.api import insights as insights_api
 from chess_review.db import Base, get_session
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Player, Position
 
+from conftest import store_accuracy
+
 T0 = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
 MOVES = 3
 
@@ -74,6 +76,7 @@ async def _seed(session: AsyncSession) -> uuid.UUID:
         session.add(EndgameReach(
             game_id=game.id, entry_ply=1, bucket="KRvK", user_cp_at_entry=500, converted=True,
         ))
+        await store_accuracy(session, game)
     await session.flush()
     return player.id
 

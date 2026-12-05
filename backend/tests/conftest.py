@@ -26,11 +26,20 @@ from datetime import datetime, timezone  # noqa: E402
 
 import chess  # noqa: E402
 import pytest  # noqa: E402
+from sqlalchemy import select  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
+from chess_review.analytics.accuracy import game_accuracy_values  # noqa: E402
+from chess_review.analytics.cache import insights_cache  # noqa: E402
 from chess_review.db import Base, async_session, engine  # noqa: E402
 from chess_review.models import Game, GameMove, Player, Position  # noqa: E402
 from chess_review.util.fen import fen_key  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _empty_insights_cache() -> None:
+    """Every test starts without cached insights answers."""
+    insights_cache.clear()
 
 
 @pytest.fixture
@@ -58,6 +67,20 @@ async def make_player(session: AsyncSession, username: str = "tester") -> Player
     session.add(player)
     await session.flush()
     return player
+
+
+async def store_accuracy(session: AsyncSession, *games: Game) -> None:
+    """Store each game's accuracy columns from its moves, as the analysis
+    does right after classifying (with the same ``game_accuracy_values``).
+    Fixtures that write classified moves directly call this, because the
+    analytics read the stored value."""
+    for game in games:
+        moves = (await session.execute(
+            select(GameMove).where(GameMove.game_id == game.id).order_by(GameMove.ply)
+        )).scalars().all()
+        for column, value in game_accuracy_values(moves).items():
+            setattr(game, column, value)
+    await session.flush()
 
 
 async def make_game(

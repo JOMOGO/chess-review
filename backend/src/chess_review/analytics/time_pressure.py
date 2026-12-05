@@ -26,15 +26,16 @@ dropped.
 
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import and_, case, select
+from sqlalchemy import Float, Integer, and_, case, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql, time_class_filter
+from chess_review.analytics.common import capped_cpl_sql
 from chess_review.analytics.stats import ClusteredMean
 from chess_review.models import Game, GameMove
-from chess_review.util.time_control import parse_time_control
 
 # (key, readable label, lowest fraction of the starting time left, highest).
 # The order is calmest first; the detector relies on that.
@@ -57,13 +58,50 @@ def bucket_index(clock_ms: int, base_seconds: int) -> int:
     return len(BUCKETS) - 1
 
 
+def _base_seconds_sql() -> Any:
+    """SQL expression: the starting time in seconds from
+    ``Game.time_control``, NULL when there is none. Accepts exactly what
+    ``util.time_control.parse_time_control`` accepts: digits, optionally
+    ``+`` and digits, a starting time above zero (daily games, ``"?"`` and
+    malformed headers give NULL)."""
+    tc = func.trim(Game.time_control, " \t\r\n")
+    plus = func.instr(tc, "+")
+    base_txt = case((plus > 0, func.substr(tc, 1, plus - 1)), else_=tc)
+    inc_txt = case((plus > 0, func.substr(tc, plus + 1)), else_="0")
+    valid = and_(
+        base_txt != "", base_txt.op("NOT GLOB")("*[^0-9]*"),
+        inc_txt != "", inc_txt.op("NOT GLOB")("*[^0-9]*"),
+        cast(base_txt, Integer) > 0,
+    )
+    return case((valid, cast(base_txt, Integer)), else_=None)
+
+
+# Bucket keys besides the indexes into BUCKETS.
+_NO_TIME_CONTROL = -1
+_NO_CLOCK = -2
+
+
+def _bucket_sql(base: Any) -> Any:
+    """SQL expression: index into :data:`BUCKETS` for the move's clock
+    (same arithmetic as :func:`bucket_index`) in a game whose starting time
+    is ``base`` seconds, ``_NO_TIME_CONTROL`` when the game has no readable
+    starting time, ``_NO_CLOCK`` when the move has no clock reading."""
+    fraction = cast(GameMove.clock_remaining_ms, Float) / (base * 1000)
+    return case(
+        (base.is_(None), _NO_TIME_CONTROL),
+        (GameMove.clock_remaining_ms.is_(None), _NO_CLOCK),
+        *[(fraction >= low, i) for i, (_k, _l, low, _h) in enumerate(BUCKETS[:-1])],
+        else_=len(BUCKETS) - 1,
+    )
+
+
 async def get_time_pressure(
     session: AsyncSession,
     player_id: uuid.UUID,
     time_class: str = "blitz",
     since: datetime | None = None,
     until: datetime | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """CPL per clock bucket for the user's moves in one tempo.
 
     Returns ``{"time_class", "buckets", "games", "skipped", "time_controls"}``:
@@ -80,60 +118,92 @@ async def get_time_pressure(
       ``unknown_time_control`` (no readable starting time);
     * ``time_controls``: the time controls of the games used, with counts.
     """
-    clamped_cpl = capped_cpl_sql()
-    filters = [
-        GameMove.is_user_move.is_(True),
-        GameMove.cp_loss.isnot(None),
-        GameMove.classification.isnot(None),
+    by_class = await get_time_pressure_by_class(
+        session, player_id, [time_class], since=since, until=until,
+    )
+    return by_class[time_class]
+
+
+async def get_time_pressure_by_class(
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    time_classes: Sequence[str],
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """:func:`get_time_pressure` for several tempos in one query (per
+    tempo the same result). The moves are aggregated in SQL per (game,
+    bucket), which is what the clustered standard error needs."""
+    game_filters = [
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
+        Game.time_class.in_(list(time_classes)),
     ]
-    filters += time_class_filter(time_class)
     if since is not None:
-        filters.append(Game.played_at >= since)
+        game_filters.append(Game.played_at >= since)
     if until is not None:
-        filters.append(Game.played_at < until)
+        game_filters.append(Game.played_at < until)
 
+    # The starting time is read once per game (MATERIALIZED keeps SQLite
+    # from copying the string parsing into the per-move expression).
+    games = (
+        select(
+            Game.id.label("game_id"), Game.time_class, Game.time_control,
+            _base_seconds_sql().label("base_seconds"),
+        )
+        .where(and_(*game_filters))
+        .cte("tp_games")
+        .prefix_with("MATERIALIZED")
+    )
+    cpl = capped_cpl_sql()
+    bucket = _bucket_sql(games.c.base_seconds).label("bucket")
     rows = (await session.execute(
         select(
+            games.c.time_class,
             GameMove.game_id,
-            Game.time_control,
-            GameMove.clock_remaining_ms,
-            clamped_cpl.label("cpl"),
+            games.c.time_control,
+            bucket,
+            func.count().label("n"),
+            func.sum(cpl).label("cpl_sum"),
+            func.sum(cpl * cpl).label("cpl_sq"),
             # Misses count as blunders for time-pressure stats.
-            case((GameMove.classification.in_(("blunder", "miss")), 1), else_=0).label("blunder"),
+            func.sum(case(
+                (GameMove.classification.in_(("blunder", "miss")), 1), else_=0,
+            )).label("blunders"),
         )
-        .join(Game, GameMove.game_id == Game.id)
-        .where(and_(*filters))
+        .join(games, GameMove.game_id == games.c.game_id)
+        .where(
+            GameMove.is_user_move.is_(True),
+            GameMove.cp_loss.isnot(None),
+            GameMove.classification.isnot(None),
+        )
+        .group_by(GameMove.game_id, bucket)
     )).all()
 
-    # Per (game, bucket): moves, CPL sum, CPL sum of squares, blunders.
-    per_game_bucket: dict[tuple[uuid.UUID, int], list[float]] = {}
+    per_class: dict[str, list[Any]] = {tc: [] for tc in time_classes}
+    for r in rows:
+        per_class.setdefault(r.time_class, []).append(r)
+    return {tc: _summarise(tc, per_class.get(tc, [])) for tc in time_classes}
+
+
+def _summarise(time_class: str, rows: Sequence[Any]) -> dict[str, Any]:
+    """One tempo's result from its (game, bucket) aggregates."""
+    per_bucket: dict[int, tuple[ClusteredMean, list[int]]] = {}
     unparsed: set[uuid.UUID] = set()
     seen: dict[uuid.UUID, str] = {}
     used: set[uuid.UUID] = set()
     for r in rows:
         seen[r.game_id] = r.time_control
-        tc = parse_time_control(r.time_control)
-        if tc is None:
+        idx = int(r.bucket)
+        if idx == _NO_TIME_CONTROL:
             unparsed.add(r.game_id)
             continue
-        if r.clock_remaining_ms is None:
+        if idx == _NO_CLOCK:
             continue
         used.add(r.game_id)
-        idx = bucket_index(int(r.clock_remaining_ms), tc.base_seconds)
-        acc = per_game_bucket.setdefault((r.game_id, idx), [0, 0.0, 0.0, 0])
-        cpl = float(r.cpl)
-        acc[0] += 1
-        acc[1] += cpl
-        acc[2] += cpl * cpl
-        acc[3] += int(r.blunder)
-
-    per_bucket: dict[int, tuple[ClusteredMean, list[int]]] = {}
-    for (_gid, idx), (n, total, total_sq, blunders) in per_game_bucket.items():
         cm, b = per_bucket.setdefault(idx, (ClusteredMean(), [0]))
-        cm.add(int(n), total, total_sq)
-        b[0] += int(blunders)
+        cm.add(int(r.n), float(r.cpl_sum or 0), float(r.cpl_sq or 0))
+        b[0] += int(r.blunders or 0)
 
     buckets = []
     for idx, (key, label, low, high) in enumerate(BUCKETS):

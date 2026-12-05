@@ -469,6 +469,9 @@ export interface GameListItem {
   played_at: string;
   ply_count: number;
   analyzed_at: string | null;
+  /** Your accuracy (%) and average CPL in the game; null until analysed. */
+  accuracy: number | null;
+  avg_cpl: number | null;
 }
 
 export interface GameMove {
@@ -1037,6 +1040,9 @@ export interface AppSettings {
   version: string;
   data_dir: string;
   log_file: string;
+  /** Folder of the database file, where a backup copy is made before an
+   * update changes the database; null when the database is not a file. */
+  backup_dir: string | null;
   cpu_count: number;
   /** Stockfish engines running in this session. */
   workers_running: number;

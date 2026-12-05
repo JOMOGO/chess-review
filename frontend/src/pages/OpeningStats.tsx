@@ -5,8 +5,8 @@ import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, LabelList,
 } from 'recharts'
 import {
-  getOpeningStats, listGames, getAccuracyTrend,
-  type OpeningStat, type AccuracyPoint, type TimeClassFilter, type TimeRange,
+  getOpeningStats, listGames,
+  type OpeningStat, type TimeClassFilter, type TimeRange,
 } from '../api/client'
 import { rangeToPlayedFrom } from '../lib/timeRange'
 import { useTimeClass } from '../lib/useTimeClass'
@@ -169,17 +169,6 @@ export default function OpeningStats({
     queryFn: () => getOpeningStats(playerId, minGames, undefined, range, timeClass),
   })
 
-  const trendQuery = useQuery({
-    queryKey: ['accuracyTrend', playerId, range, timeClass],
-    queryFn: () => getAccuracyTrend(playerId, timeClass, range),
-  })
-
-  const accuracyByGameId = useMemo(() => {
-    const m = new Map<string, AccuracyPoint>()
-    for (const p of trendQuery.data ?? []) m.set(p.game_id, p)
-    return m
-  }, [trendQuery.data])
-
   const sorted = useMemo(
     () => [...(query.data ?? [])]
       .filter((o) => o.opening_name && o.opening_name.toLowerCase() !== 'undefined')
@@ -326,7 +315,6 @@ export default function OpeningStats({
                 }
                 playerId={playerId}
                 range={range}
-                accuracyByGameId={accuracyByGameId}
               />
             ))
           : groups.map((g) => (
@@ -343,7 +331,6 @@ export default function OpeningStats({
                 setExpandedRowKey={setExpanded}
                 playerId={playerId}
                 range={range}
-                accuracyByGameId={accuracyByGameId}
               />
             ))}
       </div>
@@ -374,7 +361,6 @@ function OpeningRow({
   onToggle,
   playerId,
   range,
-  accuracyByGameId,
   depth = 0,
 }: {
   opening: OpeningStat
@@ -382,7 +368,6 @@ function OpeningRow({
   onToggle: () => void
   playerId: string
   range: TimeRange
-  accuracyByGameId: Map<string, AccuracyPoint>
   depth?: number
 }) {
   return (
@@ -433,7 +418,6 @@ function OpeningRow({
           playerId={playerId}
           opening={opening}
           range={range}
-          accuracyByGameId={accuracyByGameId}
         />
       )}
     </div>
@@ -449,7 +433,6 @@ function GroupBlock({
   setExpandedRowKey,
   playerId,
   range,
-  accuracyByGameId,
 }: {
   label: string
   items: OpeningStat[]
@@ -459,7 +442,6 @@ function GroupBlock({
   setExpandedRowKey: (k: string | null) => void
   playerId: string
   range: TimeRange
-  accuracyByGameId: Map<string, AccuracyPoint>
 }) {
   const agg = aggregate(items)
   if (items.length === 1) {
@@ -472,7 +454,6 @@ function GroupBlock({
         onToggle={() => setExpandedRowKey(expandedRowKey === key ? null : key)}
         playerId={playerId}
         range={range}
-        accuracyByGameId={accuracyByGameId}
       />
     )
   }
@@ -522,7 +503,6 @@ function GroupBlock({
                 onToggle={() => setExpandedRowKey(expandedRowKey === key ? null : key)}
                 playerId={playerId}
                 range={range}
-                accuracyByGameId={accuracyByGameId}
                 depth={1}
               />
             )
@@ -537,12 +517,10 @@ function OpeningGames({
   playerId,
   opening,
   range,
-  accuracyByGameId,
 }: {
   playerId: string
   opening: OpeningStat
   range: TimeRange
-  accuracyByGameId: Map<string, AccuracyPoint>
 }) {
   const [timeClass] = useTimeClass()
   const from = useFromHere()
@@ -590,7 +568,6 @@ function OpeningGames({
   return (
     <div className="px-3 pb-3 space-y-1 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
       {games.map((g) => {
-        const ap = accuracyByGameId.get(g.id)
         return (
           <GameRow
             key={g.id}
@@ -602,13 +579,13 @@ function OpeningGames({
             result={g.user_result}
             playedAt={g.played_at}
             players={`${g.white_username} vs ${g.black_username}`}
-            aside={ap && (
+            aside={g.accuracy != null && g.avg_cpl != null && (
               <>
                 <span style={{ color: 'var(--text-muted)' }}>
-                  {ap.accuracy.toFixed(1)}% acc
+                  {g.accuracy.toFixed(1)}% acc
                 </span>
                 <span style={{ color: 'var(--text-muted)' }}>
-                  {ap.avg_cpl.toFixed(1)} CPL
+                  {g.avg_cpl.toFixed(1)} CPL
                 </span>
               </>
             )}

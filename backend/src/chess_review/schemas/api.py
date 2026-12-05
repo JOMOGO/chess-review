@@ -116,6 +116,9 @@ class SettingsResponse(BaseModel):
     version: str
     data_dir: str
     log_file: str
+    # Folder of the database file, where the backup copies made before a
+    # migration go (db_backup.py); None for a database that is not a file.
+    backup_dir: str | None
     cpu_count: int
     # Stockfish engines this session was started with, and what "auto"
     # (sf_workers = 0) means on this machine.

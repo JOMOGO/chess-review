@@ -5,7 +5,9 @@ manager, so ``/api/health`` answers within a second and the window always
 opens. Everything that can take long or fail runs here, in order:
 
 1. data migrations (``migrations.py``) — in a separate thread with its own
-   event loop and DB engine, so CPU-heavy steps never stall the API;
+   event loop and DB engine, so CPU-heavy steps never stall the API. When a
+   step will run on a database with data, a backup copy of the file is made
+   first (``db_backup.py``); if that fails, nothing is migrated;
 2. closing import jobs left over from the previous session;
 3. making sure a Stockfish binary exists (download on first run);
 4. starting the Stockfish pool and planning recovery jobs for games that
@@ -33,9 +35,10 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from chess_review import app_settings
 from chess_review.config import settings
 from chess_review.db import _set_sqlite_pragma, async_session
+from chess_review.db_backup import BackupError, backup_before_migrations
 from chess_review.engine import sf_download
 from chess_review.engine.stockfish_pool import StockfishPool, auto_hash_mb
-from chess_review.migrations import run_migrations
+from chess_review.migrations import MIGRATIONS, get_user_version, run_migrations
 from chess_review.models import Game, ImportJob
 from chess_review.taskqueue.manager import TaskManager
 from chess_review.taskqueue.tasks import (
@@ -77,7 +80,9 @@ class StartupState:
 
 
 def _migrate_blocking() -> int:
-    """Run the migrations on a private engine in this (worker) thread."""
+    """Run the migrations on a private engine in this (worker) thread,
+    after a backup copy of the database file when a step will run on
+    existing data. A failed copy raises ``BackupError`` before any step."""
 
     async def _run() -> int:
         eng = create_async_engine(
@@ -85,6 +90,9 @@ def _migrate_blocking() -> int:
         )
         event.listen(eng.sync_engine, "connect", _set_sqlite_pragma)
         try:
+            async with eng.connect() as conn:
+                current = await get_user_version(conn)
+            await backup_before_migrations(eng, current, [v for v, _, _ in MIGRATIONS])
             return await run_migrations(eng)
         finally:
             await eng.dispose()
@@ -177,6 +185,11 @@ class Startup:
             n_interrupted = await fail_interrupted_jobs()
             if n_interrupted:
                 logger.info("Marked %d interrupted import job(s) as failed", n_interrupted)
+        except BackupError as e:
+            logger.exception("No backup before the migrations; database left as it was")
+            self.state.error = f"{e} {LOG_HINT}"
+            self.state.phase = PHASE_ERROR
+            return
         except Exception as e:
             logger.exception("Startup failed while preparing the database")
             self.state.error = f"The database could not be updated: {e}. {LOG_HINT}"

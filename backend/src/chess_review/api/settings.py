@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chess_review import app_settings
 from chess_review.config import settings
 from chess_review.db import get_session
+from chess_review.db_backup import sqlite_file
 from chess_review.schemas import (
     OpenPathRequest,
     OpenPathResponse,
@@ -32,6 +33,11 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 def _workers_running(request: Request) -> int:
     count = getattr(request.app.state, "worker_count", None)
     return int(count) if count else app_settings.resolve_worker_count(settings.sf_workers)
+
+
+def _backup_dir() -> str | None:
+    db = sqlite_file(settings.get_database_url())
+    return str(db.resolve().parent) if db is not None else None
 
 
 async def _response(request: Request, session: AsyncSession) -> SettingsResponse:
@@ -59,6 +65,7 @@ async def _response(request: Request, session: AsyncSession) -> SettingsResponse
         version=__version__,
         data_dir=str(get_app_data_dir()),
         log_file=str(get_log_path()),
+        backup_dir=_backup_dir(),
         cpu_count=cores,
         workers_running=_workers_running(request),
         workers_auto=app_settings.auto_worker_count(cores),

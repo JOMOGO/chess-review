@@ -391,6 +391,19 @@ function About({ data }: { data: AppSettings }) {
       </div>
       <PathRow label="Data folder" path={data.data_dir} button="Open folder" target="data_dir" />
       <PathRow label="Log file" path={data.log_file} button="Show in Explorer" target="log_file" />
+      {data.backup_dir && (
+        <div className="py-3 border-t" style={{ borderColor: 'var(--border)' }}>
+          <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>Database backups</p>
+          <code className="text-xs break-all select-all" style={{ color: 'var(--text-secondary)' }}>
+            {data.backup_dir}
+          </code>
+          <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
+            Before an update changes the database, the app saves a copy of it here
+            (chess_review.backup-v…-to-v…-date.db). The three newest copies are kept.
+            {data.backup_dir === data.data_dir && ' This is the data folder above.'}
+          </p>
+        </div>
+      )}
     </Card>
   )
 }

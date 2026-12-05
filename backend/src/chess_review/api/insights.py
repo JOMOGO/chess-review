@@ -1,13 +1,15 @@
 """Insight endpoints."""
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review.analytics.accuracy import get_accuracy_trend
+from chess_review.analytics.cache import insights_cache
 from chess_review.analytics.common import ClockedTimeClass, TimeClass
 from chess_review.analytics.endgames import get_endgame_examples, get_endgame_summary
 from chess_review.analytics.motifs import get_motif_examples, get_motif_summary
@@ -20,7 +22,8 @@ from chess_review.analytics.time_pressure import get_time_pressure
 from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
 
-# Every endpoint answers 404 for an unknown player (one shared check).
+# Every endpoint answers 404 for an unknown player (one shared check), and
+# serves its answer through the in-process cache (``_cached``).
 router = APIRouter(
     prefix="/players/{player_id}/insights",
     tags=["insights"],
@@ -52,6 +55,26 @@ MinCount = Annotated[int, Query(ge=1, le=1000)]
 MaxPly = Annotated[int, Query(ge=1, le=60)]
 
 
+T = TypeVar("T")
+
+
+async def _cached(
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    name: str,
+    params: dict[str, object],
+    compute: Callable[[], Awaitable[T]],
+) -> T:
+    """Serve the answer from the in-process cache (``analytics/cache.py``),
+    keyed on the endpoint and its raw parameters (the range token, not the
+    resolved timestamp)."""
+    ranged = params.get("range") not in (None, "all") or params.get("since") is not None
+    key = (name, tuple(sorted(params.items())))
+    return await insights_cache.get_or_compute(
+        session, player_id, key, compute, ranged=ranged,
+    )
+
+
 def _resolve_since(range_: Range | None, since: str | None) -> datetime | None:
     """Pick the effective ``played_at >= X`` cutoff.
 
@@ -77,13 +100,19 @@ async def opening_tree(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, object]:
-    nodes = await build_opening_tree(
-        session, player_id, max_ply, min_visits,
-        since=_resolve_since(range, None),
-        color=color,
-        time_class=time_class,
-    )
-    return {"nodes": nodes}
+    since = _resolve_since(range, None)
+
+    async def compute() -> dict[str, object]:
+        nodes = await build_opening_tree(
+            session, player_id, max_ply, min_visits,
+            since=since, color=color, time_class=time_class,
+        )
+        return {"nodes": nodes}
+
+    return await _cached(session, player_id, "opening-tree", {
+        "min_visits": min_visits, "max_ply": max_ply, "range": range,
+        "color": color, "time_class": time_class,
+    }, compute)
 
 
 @router.get("/phase-performance")
@@ -94,9 +123,10 @@ async def phase_performance(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_phase_performance(
-        session, player_id, _resolve_since(range, since), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, since)
+    return await _cached(session, player_id, "phase-performance", {
+        "since": since, "range": range, "time_class": time_class,
+    }, lambda: get_phase_performance(session, player_id, cutoff, time_class=time_class))
 
 
 @router.get("/phase-performance/{phase}")
@@ -108,10 +138,12 @@ async def phase_examples(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_phase_examples(
-        session, player_id, phase, limit=limit,
-        since=_resolve_since(range, None), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "phase-examples", {
+        "phase": phase, "limit": limit, "range": range, "time_class": time_class,
+    }, lambda: get_phase_examples(
+        session, player_id, phase, limit=limit, since=cutoff, time_class=time_class,
+    ))
 
 
 @router.get("/time-pressure")
@@ -121,10 +153,10 @@ async def time_pressure(
     range: Range | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    return await get_time_pressure(
-        session, player_id, time_class,
-        since=_resolve_since(range, None),
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "time-pressure", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_time_pressure(session, player_id, time_class, since=cutoff))
 
 
 @router.get("/accuracy-trend")
@@ -134,10 +166,10 @@ async def accuracy_trend(
     range: Range | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_accuracy_trend(
-        session, player_id, time_class,
-        since=_resolve_since(range, None),
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "accuracy-trend", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_accuracy_trend(session, player_id, time_class, since=cutoff))
 
 
 @router.get("/opening-stats")
@@ -149,10 +181,12 @@ async def opening_stats(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_opening_stats(
-        session, player_id, min_games, color,
-        since=_resolve_since(range, None), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "opening-stats", {
+        "min_games": min_games, "color": color, "range": range, "time_class": time_class,
+    }, lambda: get_opening_stats(
+        session, player_id, min_games, color, since=cutoff, time_class=time_class,
+    ))
 
 
 @router.get("/rating-performance")
@@ -162,10 +196,12 @@ async def rating_performance(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_rating_performance(
-        session, player_id,
-        since=_resolve_since(range, None), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "rating-performance", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_rating_performance(
+        session, player_id, since=cutoff, time_class=time_class,
+    ))
 
 
 @router.get("/recommendations")
@@ -175,10 +211,12 @@ async def recommendations(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, object]:
-    return await get_recommendations(
-        session, player_id,
-        since=_resolve_since(range, None), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "recommendations", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_recommendations(
+        session, player_id, since=cutoff, time_class=time_class,
+    ))
 
 
 @router.get("/motifs")
@@ -188,10 +226,10 @@ async def motifs(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_motif_summary(
-        session, player_id,
-        since=_resolve_since(range, None), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "motifs", {
+        "range": range, "time_class": time_class,
+    }, lambda: get_motif_summary(session, player_id, since=cutoff, time_class=time_class))
 
 
 @router.get("/motifs/{motif}")
@@ -203,10 +241,12 @@ async def motif_examples(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_motif_examples(
-        session, player_id, motif, limit=limit,
-        since=_resolve_since(range, None), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "motif-examples", {
+        "motif": motif, "limit": limit, "range": range, "time_class": time_class,
+    }, lambda: get_motif_examples(
+        session, player_id, motif, limit=limit, since=cutoff, time_class=time_class,
+    ))
 
 
 @router.get("/endgames")
@@ -217,10 +257,12 @@ async def endgames(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_endgame_summary(
-        session, player_id, since=_resolve_since(range, None),
-        min_reached=min_reached, time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "endgames", {
+        "min_reached": min_reached, "range": range, "time_class": time_class,
+    }, lambda: get_endgame_summary(
+        session, player_id, since=cutoff, min_reached=min_reached, time_class=time_class,
+    ))
 
 
 @router.get("/endgames/{bucket}")
@@ -232,7 +274,9 @@ async def endgame_examples(
     time_class: TimeClass | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    return await get_endgame_examples(
-        session, player_id, bucket, limit=limit,
-        since=_resolve_since(range, None), time_class=time_class,
-    )
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "endgame-examples", {
+        "bucket": bucket, "limit": limit, "range": range, "time_class": time_class,
+    }, lambda: get_endgame_examples(
+        session, player_id, bucket, limit=limit, since=cutoff, time_class=time_class,
+    ))

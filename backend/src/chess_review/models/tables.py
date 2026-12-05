@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -79,6 +80,15 @@ class Game(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
+    # Accuracy (Lichess formula) and average capped CPL of each colour's
+    # moves, written together with the move classification (shared routine
+    # in analysis/game_classification.py) so the analytics don't have to load
+    # every move. NULL while the game is unanalyzed, and for a colour without
+    # a scored move. Added by migration 9 on existing databases.
+    white_accuracy: Mapped[float | None] = mapped_column(Float, nullable=True)
+    black_accuracy: Mapped[float | None] = mapped_column(Float, nullable=True)
+    white_avg_cpl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    black_avg_cpl: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     player: Mapped["Player"] = relationship(back_populates="games")
     moves: Mapped[list["GameMove"]] = relationship(
@@ -87,6 +97,12 @@ class Game(Base):
 
     __table_args__ = (
         Index("ix_games_provider_id", "provider", "provider_game_id", unique=True),
+        # Every analytics query and the game list filter on the player and
+        # usually a played_at range; the insights cache reads its fingerprint
+        # (analytics/cache.py) from the second one alone. Added by migration
+        # 7 on existing databases.
+        Index("ix_games_player_played", "player_id", "played_at"),
+        Index("ix_games_player_analyzed", "player_id", "analyzed_at"),
     )
 
 
@@ -126,6 +142,13 @@ class PositionEval(Base):
 
     __table_args__ = (
         Index("ix_position_evals_pos_depth", "position_id", "depth"),
+        # One row per (position, engine, depth); the analysis writes with an
+        # upsert (taskqueue/tasks.py). Added by migration 8 on existing
+        # databases, after removing the duplicates.
+        Index(
+            "ux_position_evals_pos_engine_depth", "position_id", "engine", "depth",
+            unique=True,
+        ),
     )
 
 
@@ -160,6 +183,9 @@ class GameMove(Base):
     __table_args__ = (
         Index("ix_game_moves_game_ply", "game_id", "ply"),
         Index("ix_game_moves_classification", "game_id", "is_user_move", "classification"),
+        # "Games through this position" (the game list's position filter).
+        # Added by migration 7 on existing databases.
+        Index("ix_game_moves_position_after", "position_after_id"),
     )
 
 

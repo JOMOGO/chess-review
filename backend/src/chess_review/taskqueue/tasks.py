@@ -6,10 +6,11 @@ import time
 import uuid as uuid_mod
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 import chess
-from sqlalchemy import func, select, union, update
+from sqlalchemy import Table, func, select, union, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -1030,6 +1031,7 @@ async def _analyze_single_game(
             # Commit (not just flush) so SQLite write lock is released before
             # the slow deep-pass below; otherwise concurrent imports block.
             # Evals that succeeded are kept as cache even if the game fails.
+            await _write_pending_evals(session)
             await session.commit()
 
         if failed_fen is not None:
@@ -1116,6 +1118,9 @@ async def _analyze_single_game(
 
         cached_deep: dict[str, PositionEval] = {}
         if deep_candidates:
+            # Forced-move rows recorded above: written here, where the ORM
+            # used to autoflush them, so this lookup still sees them.
+            await _write_pending_evals(session)
             deep_ids = [pos.id for pos in deep_candidates]  # type: ignore[attr-defined]
             rows = (await session.execute(
                 select(PositionEval)
@@ -1195,6 +1200,7 @@ async def _analyze_single_game(
                 # done can still reach total.
                 stats.deep_total -= len(deep_needed) - deep_done_here
                 await _maybe_write_progress(jid, stats, progress)
+            await _write_pending_evals(session)
             await session.commit()
 
         if failed_fen is not None:
@@ -1206,11 +1212,16 @@ async def _analyze_single_game(
             session, game.id, [m.id for m in game.moves], classified, game.user_result,
         )
 
+        # Accuracy per colour, stored with the classification (same routine
+        # as the re-classify migrations).
+        for column, value in classified.accuracy.items():
+            setattr(game, column, value)
         game.analyzed_at = datetime.now(timezone.utc)
         stats.games_done += 1
 
         # Write stats + game result in same transaction
         await _write_job_progress(session, jid, stats)
+        await _write_pending_evals(session)
         await session.commit()
 
     logger.info(
@@ -1233,6 +1244,7 @@ async def _leave_unanalyzed(
     stats.games_incomplete += 1
     logger.warning("Game %s left unanalyzed (will be retried): %s", gid, reason)
     await _write_job_progress(session, jid, stats)
+    await _write_pending_evals(session)
     await session.commit()  # type: ignore[attr-defined]
     return False
 
@@ -1311,7 +1323,7 @@ def _record_inventory_eval(
     stats: _Stats,
 ) -> None:
     """Persist an inventory-pass eval row and update counters."""
-    session.add(PositionEval(  # type: ignore[attr-defined]
+    _queue_eval(session, dict(
         position_id=pos.id, engine=result["engine"], depth=result["depth"],  # type: ignore[attr-defined]
         eval_cp=result["eval_cp"], eval_mate=result["eval_mate"],
         best_move_uci=result["best_move_uci"], pv=result["pv"],
@@ -1339,7 +1351,7 @@ def _record_forced_eval(
     """Persist the eval of a forced-move position, copied from the position
     after its only legal move, so it has its own cached row."""
     entry = forced_entry(after, forced_uci)
-    session.add(PositionEval(  # type: ignore[attr-defined]
+    _queue_eval(session, dict(
         position_id=uuid_mod.UUID(pid_before),
         engine=str(entry["engine"] or "forced-move"),
         depth=int(entry["depth"] or 0),  # type: ignore[call-overload]
@@ -1360,10 +1372,40 @@ def _record_deep_eval(
 ) -> None:
     """Persist a deep-pass eval row. Does not bump stats — those positions
     were already counted in the inventory pass."""
-    session.add(PositionEval(  # type: ignore[attr-defined]
+    _queue_eval(session, dict(
         position_id=pos.id, engine=result["engine"], depth=result["depth"],  # type: ignore[attr-defined]
         eval_cp=result["eval_cp"], eval_mate=result["eval_mate"],
         best_move_uci=result["best_move_uci"], pv=result["pv"],
         nodes=result["nodes"], computed_at=result["computed_at"],
     ))
     move_evals[pid_s] = _eval_entry_from_result(result)
+
+
+# Eval rows recorded on a game's session, written by ``_write_pending_evals``.
+_PENDING_EVALS = "pending_position_evals"
+_EVAL_VALUE_COLUMNS = ("eval_cp", "eval_mate", "best_move_uci", "pv", "nodes", "computed_at")
+
+
+def _queue_eval(session: object, values: dict[str, object]) -> None:
+    """Record an eval row on the game's session; it is written at the next
+    ``_write_pending_evals``, right before the session commits (where the
+    ORM used to flush the rows, so the SQLite write lock is taken no
+    earlier than before)."""
+    values.setdefault("id", uuid_mod.uuid4())
+    session.info.setdefault(_PENDING_EVALS, []).append(values)  # type: ignore[attr-defined]
+
+
+async def _write_pending_evals(session: object) -> None:
+    """Upsert the recorded eval rows on ``(position_id, engine, depth)``
+    (unique since migration 8). Two games analysed at the same time can
+    evaluate the same position; the later write then replaces the values
+    of the earlier one (the most recent eval wins) instead of failing."""
+    rows = session.info.pop(_PENDING_EVALS, None)  # type: ignore[attr-defined]
+    if not rows:
+        return
+    stmt = sqlite_insert(cast(Table, PositionEval.__table__))
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["position_id", "engine", "depth"],
+        set_={col: stmt.excluded[col] for col in _EVAL_VALUE_COLUMNS},
+    )
+    await session.execute(stmt, rows)  # type: ignore[attr-defined]

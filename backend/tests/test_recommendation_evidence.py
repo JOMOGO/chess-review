@@ -22,6 +22,7 @@ from chess_review.analytics import recommendations as rec
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
 from chess_review.util.fen import fen_key
 
+from conftest import store_accuracy
 from test_recommendation_detectors import T0, _game, _player, _vary, mem_session  # noqa: F401
 
 _BUCKET_KEYS = {
@@ -222,6 +223,7 @@ async def _won_game(s: AsyncSession, pid: uuid.UUID, pos: uuid.UUID, result: str
             clock_remaining_ms=150_000, phase="middlegame",
         ))
     await s.flush()
+    await store_accuracy(s, game)
     return game
 
 

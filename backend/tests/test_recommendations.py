@@ -15,6 +15,8 @@ from chess_review.analytics.rating_performance import get_rating_performance
 from chess_review.analytics.time_pressure import get_time_pressure
 from chess_review.models import EndgameReach, Game, GameMove, Player, Position
 
+from conftest import store_accuracy
+
 
 @pytest.fixture
 async def mem_session() -> AsyncIterator[AsyncSession]:
@@ -60,6 +62,7 @@ async def _add_scored_game(
             eval_before_cp=0, eval_after_cp=-cp_loss, clock_remaining_ms=150_000,
             phase="middlegame",
         ))
+    await store_accuracy(session, game)
 
 
 # --- _prior_window --------------------------------------------------------------

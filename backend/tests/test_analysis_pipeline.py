@@ -299,3 +299,77 @@ async def test_replace_game_findings_via_session_is_idempotent(session: AsyncSes
         assert motifs == ["fork", "pin"]
         reaches = (await s.execute(select(EndgameReach))).scalars().all()
         assert len(reaches) == 1 and reaches[0].converted is True and reaches[0].bucket == "KRvK"
+
+
+# --- one eval row per (position, engine, depth) ------------------------------------
+
+class _YieldingOrchestrator(FakeOrchestrator):
+    """Gives the other game a turn before every answer, so two games
+    analysed together both miss the cache for the positions they share."""
+
+    async def analyze_position(self, *args: object, **kwargs: object) -> dict[str, object]:
+        import asyncio
+
+        await asyncio.sleep(0.001)
+        return await super().analyze_position(*args, **kwargs)  # type: ignore[arg-type]
+
+
+async def test_two_games_evaluating_the_same_positions_both_finish(session: AsyncSession) -> None:
+    """Before the unique key, two games analysed at the same time stored
+    the shared positions twice. Now the second write is an upsert: both
+    games finish and each (position, engine, depth) has one row."""
+    import asyncio
+
+    player = await make_player(session)
+    first = await make_game(session, player, RUY_EXCHANGE)
+    second = await make_game(session, player, RUY_EXCHANGE)
+    job = ImportJob(player_id=player.id, status="running")
+    session.add(job)
+    await session.commit()
+
+    orch = _YieldingOrchestrator()
+    stats = tasks._Stats()
+    done = await asyncio.gather(
+        tasks._analyze_single_game(first.id, job.id, None, orch, stats, JobState()),
+        tasks._analyze_single_game(second.id, job.id, None, orch, stats, JobState()),
+    )
+    assert done == [True, True]
+    # Both games did search the shared positions (no cache hit in between).
+    assert len(orch.calls) > len(set(orch.calls))
+
+    async with async_session() as s:
+        rows = (await s.execute(
+            select(PositionEval.position_id, PositionEval.engine, PositionEval.depth)
+        )).all()
+        assert len(rows) == len(set(rows))
+        for gid in (first.id, second.id):
+            game = await s.get(Game, gid)
+            assert game is not None and game.analyzed_at is not None
+            assert game.white_accuracy is not None and game.black_accuracy is not None
+
+
+async def test_pending_eval_for_an_existing_key_updates_the_row(session: AsyncSession) -> None:
+    pos = Position(fen_key="k", material=0)
+    session.add(pos)
+    await session.commit()
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def row(cp: int, minute: int) -> dict[str, object]:
+        return dict(
+            position_id=pos.id, engine="stockfish-18", depth=14, eval_cp=cp, eval_mate=None,
+            best_move_uci="e2e4", pv="e2e4", nodes=1, computed_at=t0.replace(minute=minute),
+        )
+
+    tasks._queue_eval(session, row(10, 1))
+    await tasks._write_pending_evals(session)
+    await session.commit()
+    # The same key twice in one batch, and again over the stored row.
+    tasks._queue_eval(session, row(20, 2))
+    tasks._queue_eval(session, row(30, 3))
+    await tasks._write_pending_evals(session)
+    await session.commit()
+
+    async with async_session() as s:
+        stored = (await s.execute(select(PositionEval.eval_cp, PositionEval.computed_at))).all()
+    assert len(stored) == 1
+    assert stored[0][0] == 30

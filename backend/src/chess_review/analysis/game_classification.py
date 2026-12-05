@@ -14,6 +14,10 @@ ordered by ply.
 
 ``move_evals`` maps ``str(position_id)`` to an eval entry dict with at least
 ``eval_cp``, ``eval_mate``, ``best_move_uci`` and ``pv``.
+
+The result also carries the game's accuracy per colour
+(``GameClassification.accuracy``); the caller stores it on the ``Game`` row,
+so the analysis and the re-classify migrations store the same numbers.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from sqlalchemy import delete, insert
 from chess_review.analysis.endgames import detect_won_endgame
 from chess_review.analysis.motifs import detect_motifs
 from chess_review.analysis.winning import won_run_starts
+from chess_review.analytics.accuracy import game_accuracy_values
 from chess_review.engine.analysis_orchestrator import (
     classify_move,
     classify_phase,
@@ -69,6 +74,10 @@ class MoveView:
 class GameClassification:
     motifs: list[tuple[uuid.UUID, str]] = field(default_factory=list)
     endgame_reach: dict[str, Any] | None = None
+    # The game's stored accuracy columns (``analytics.accuracy.ACCURACY_COLUMNS``)
+    # computed from the moves just classified; the caller writes them on the
+    # ``Game`` row together with ``analyzed_at``.
+    accuracy: dict[str, float | None] = field(default_factory=dict)
 
 
 def has_eval(entry: EvalEntry | None) -> bool:
@@ -225,6 +234,7 @@ def classify_game_moves(
     # Endgame reach: first ply where the user holds a won position
     # (analysis/winning.py) within the endgame phase. At most one per game.
     out.endgame_reach = detect_won_endgame(list(moves), user_color)
+    out.accuracy = game_accuracy_values(moves)
     return out
 
 

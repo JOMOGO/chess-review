@@ -161,6 +161,92 @@ async def test_migration_failure_reports_error(
     assert not download_called
 
 
+async def _set_version(version: int) -> None:
+    from sqlalchemy import text
+
+    from chess_review.db import engine as app_engine
+
+    async with app_engine.begin() as conn:
+        await conn.execute(text(f"PRAGMA user_version = {int(version)}"))
+
+
+async def _version() -> int:
+    from chess_review.db import engine as app_engine
+    from chess_review.migrations import get_user_version
+
+    async with app_engine.connect() as conn:
+        return await get_user_version(conn)
+
+
+def _db_file() -> Path:
+    from chess_review.db_backup import sqlite_file
+
+    db = sqlite_file(startup_mod.settings.get_database_url())
+    assert db is not None
+    return db
+
+
+async def test_startup_backs_up_the_database_before_migrating(
+    session: AsyncSession,
+) -> None:
+    from chess_review.db_backup import list_backups
+    from chess_review.migrations import LATEST_VERSION
+
+    await make_player(session)
+    await session.commit()
+    await _set_version(LATEST_VERSION - 1)
+    db = _db_file()
+    for old in list_backups(db):
+        old.unlink()
+
+    async with main_mod.lifespan(app):
+        await asyncio.wait_for(_startup().wait(), timeout=10)
+        assert _startup().state.phase == startup_mod.PHASE_READY
+    try:
+        copies = list_backups(db)
+        assert len(copies) == 1
+        assert f"-v{LATEST_VERSION - 1}-to-v{LATEST_VERSION}-" in copies[0].name
+        assert await _version() == LATEST_VERSION
+    finally:
+        for copy in list_backups(db):
+            copy.unlink()
+
+
+async def test_failed_backup_stops_the_migrations_with_a_readable_error(
+    monkeypatch: pytest.MonkeyPatch, session: AsyncSession,
+) -> None:
+    from chess_review import db_backup
+
+    await make_player(session)
+    await session.commit()
+    await _set_version(0)
+    migrated = False
+
+    async def migrations_ran(engine: Any) -> int:
+        nonlocal migrated
+        migrated = True
+        return 0
+
+    def full_disk(src: object, dst: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(startup_mod, "run_migrations", migrations_ran)
+    monkeypatch.setattr(db_backup.os, "replace", full_disk)
+
+    async with main_mod.lifespan(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            await asyncio.wait_for(_startup().wait(), timeout=10)
+            health = await _health(client)
+            assert health["startup"] == "error"
+            assert "No backup copy of the database" in health["startup_error"]
+            assert "Free some disk space" in health["startup_error"]
+    assert not migrated
+    assert await _version() == 0
+    assert db_backup.list_backups(_db_file()) == []
+
+
 async def test_failed_download_is_reported_and_retry_recovers(
     monkeypatch: pytest.MonkeyPatch, session: AsyncSession,
 ) -> None:

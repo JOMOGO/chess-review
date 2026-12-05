@@ -17,7 +17,7 @@ from chess_review.api import games as games_api
 from chess_review.models import EndgameReach, GameMove, MoveTactic, Player, PositionEval
 from chess_review.util.fen import fen_key
 
-from conftest import make_game, make_player
+from conftest import make_game, make_player, store_accuracy
 
 RUY = ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6"]
 ITALIAN = ["e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"]
@@ -177,6 +177,7 @@ async def test_get_game_serves_accuracy_per_colour(
 
     moves = await _evals(session, game.id)
     game.analyzed_at = datetime.now(timezone.utc)
+    await store_accuracy(session, game)
     await session.commit()
     body = (await http.get(f"/api/games/{game.id}")).json()
     user_acc, _, n = compute_game_accuracy(moves)
@@ -200,15 +201,17 @@ async def test_get_game_serves_the_engine_line_in_san(
     )).scalars().all()
     t = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-    def row(pos: object, depth: int, best: str, pv: str, age: int) -> PositionEval:
-        return PositionEval(position_id=pos, engine="stockfish-18", depth=depth, eval_cp=20,
+    def row(pos: object, depth: int, best: str, pv: str, age: int,
+            engine: str = "stockfish-18") -> PositionEval:
+        return PositionEval(position_id=pos, engine=engine, depth=depth, eval_cp=20,
                             eval_mate=None, best_move_uci=best, pv=pv, nodes=1,
                             computed_at=t + timedelta(minutes=age))
 
     session.add_all([
-        # Start position: the deepest row wins; on a tie the newer one.
+        # Start position: the deepest row wins; on a tie (one row per engine
+        # and depth, so from another source) the newer one.
         row(first.position_before_id, 14, "e2e4", "e2e4 e7e5", 0),
-        row(first.position_before_id, 22, "c2c4", "c2c4 e7e5 b1c3", 1),
+        row(first.position_before_id, 22, "c2c4", "c2c4 e7e5 b1c3", 1, engine="lichess-cloud"),
         row(first.position_before_id, 22, "d2d4", "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5", 2),
         # After 1.e4: the line breaks off at an illegal move.
         row(second.position_before_id, 18, "e7e5", "e7e5 g1f3 e5e4 b8c6", 0),

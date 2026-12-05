@@ -7,9 +7,9 @@ import chess
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
-from chess_review.analytics.accuracy import compute_game_accuracy
+from chess_review.analytics.common import user_accuracy_sql, user_avg_cpl_sql
 from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position, PositionEval
@@ -178,7 +178,17 @@ async def list_games(
     if pt is not None:
         filters.append(Game.played_at <= pt)
 
-    stmt = select(Game).where(and_(*filters))
+    # The PGN is only shown on the review page (``get_game``); a list never
+    # needs it, and it is the widest column of the table.
+    stmt = (
+        select(
+            Game,
+            user_accuracy_sql().label("accuracy"),
+            user_avg_cpl_sql().label("avg_cpl"),
+        )
+        .options(defer(Game.pgn))
+        .where(and_(*filters))
+    )
     count_stmt = select(func.count()).select_from(Game).where(and_(*filters))
 
     if sort == "opp_rating":
@@ -214,7 +224,7 @@ async def list_games(
     total = (await session.execute(count_stmt)).scalar() or 0
     stmt = stmt.offset(offset).limit(limit)
     result = await session.execute(stmt)
-    games = result.scalars().all()
+    rows = result.all()
 
     return {
         "total": total,
@@ -237,8 +247,11 @@ async def list_games(
                 "played_at": g.played_at.isoformat(),
                 "ply_count": g.ply_count,
                 "analyzed_at": g.analyzed_at.isoformat() if g.analyzed_at else None,
+                # The user's stored accuracy and average CPL (None until analysed).
+                "accuracy": accuracy,
+                "avg_cpl": avg_cpl,
             }
-            for g in games
+            for g, accuracy, avg_cpl in rows
         ],
     }
 
@@ -311,12 +324,11 @@ async def get_game(
             "best_line_san": line,
         })
 
-    # Accuracy per colour, with the one implementation the rest of the app
-    # uses (analytics/accuracy.py); None until the game is analysed.
-    accuracy: dict[str, float | None] = {}
-    for colour in ("white", "black"):
-        acc, _cpl, n = compute_game_accuracy(list(game.moves), side=colour)
-        accuracy[colour] = acc if n > 0 else None
+    # Accuracy per colour, stored with the classification
+    # (analytics/accuracy.py); None until the game is analysed.
+    accuracy: dict[str, float | None] = {
+        "white": game.white_accuracy, "black": game.black_accuracy,
+    }
 
     return {
         "id": str(game.id),

@@ -9,14 +9,20 @@ game's accuracy.
 
 import math
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl, time_class_filter
-from chess_review.models import Game, GameMove
+from chess_review.analytics.common import (
+    capped_cpl,
+    time_class_filter,
+    user_accuracy_sql,
+    user_avg_cpl_sql,
+)
+from chess_review.models import Game
 
 
 def _win_percent(cp: float) -> float:
@@ -96,7 +102,7 @@ def _lichess_accuracy(
 
 
 def compute_game_accuracy(
-    moves: list[GameMove], side: Literal["white", "black"] | None = None,
+    moves: Sequence[Any], side: Literal["white", "black"] | None = None,
 ) -> tuple[float, float, int]:
     """Compute accuracy %, avg CPL, and move count for one side of one game.
 
@@ -107,8 +113,10 @@ def compute_game_accuracy(
 
     ``side`` ``None`` scores the user's moves; "white" or "black" the moves
     of that colour (white moves on odd plies), e.g. the opponent's.
-    ``moves`` must be ordered by ply. The count is 0 (and both numbers 0.0)
-    when no move of that side has both evals, i.e. the game isn't analysed.
+    ``moves`` must be ordered by ply; any objects with ``ply``,
+    ``is_user_move``, ``eval_before_cp``, ``eval_after_cp`` and ``cp_loss``
+    will do. The count is 0 (and both numbers 0.0) when no move of that
+    side has both evals, i.e. the game isn't analysed.
     """
     # White-POV win percent for every position (start + after each move).
     win_pcts: list[float] = []
@@ -149,8 +157,27 @@ def compute_game_accuracy(
     return avg_acc, avg_cpl, len(user_accs)
 
 
-# A single game's accuracy (per colour) is served with the game itself by
-# ``api/games.py::get_game``, from ``compute_game_accuracy``.
+# Stored per game (``Game`` columns, filled with the classification): the
+# accuracy and average capped CPL of each colour.
+ACCURACY_COLUMNS = ("white_accuracy", "black_accuracy", "white_avg_cpl", "black_avg_cpl")
+
+
+def game_accuracy_values(moves: Sequence[Any]) -> dict[str, float | None]:
+    """The stored accuracy columns of one game (``ACCURACY_COLUMNS``) from
+    its classified moves (ordered by ply). A colour without a scored move
+    gets NULL, not 0.0, so "not analysed" never reads as "0 % accurate".
+
+    The user's numbers are the ones of ``Game.user_color``
+    (``analytics.common.user_accuracy_sql``): the user's moves are that
+    colour's moves.
+    """
+    out: dict[str, float | None] = {}
+    colours: tuple[Literal["white", "black"], ...] = ("white", "black")
+    for colour in colours:
+        acc, avg_cpl, n = compute_game_accuracy(moves, side=colour)
+        out[f"{colour}_accuracy"] = acc if n > 0 else None
+        out[f"{colour}_avg_cpl"] = avg_cpl if n > 0 else None
+    return out
 
 
 async def get_accuracy_trend(
@@ -159,50 +186,34 @@ async def get_accuracy_trend(
     time_class: str | None = None,
     since: datetime | None = None,
 ) -> list[dict]:
-    """Get accuracy per game over time, for trend visualization.
-
-    Computes the proper per-move-averaged accuracy on each game.
-    """
+    """Accuracy and average CPL per analysed game over time, for the trend
+    chart, from the values stored with each game."""
     filters = [
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
+        user_accuracy_sql().isnot(None),
     ]
     filters += time_class_filter(time_class)
     if since is not None:
         filters.append(Game.played_at >= since)
 
-    game_rows = (await session.execute(
-        select(Game.id, Game.played_at, Game.time_class, Game.user_result, Game.opening_name)
+    rows = (await session.execute(
+        select(
+            Game.id, Game.played_at, Game.time_class, Game.user_result, Game.opening_name,
+            user_accuracy_sql().label("accuracy"), user_avg_cpl_sql().label("avg_cpl"),
+        )
         .where(and_(*filters))
         .order_by(Game.played_at.asc())
     )).all()
-    if not game_rows:
-        return []
-
-    game_ids = [r.id for r in game_rows]
-    move_rows = (await session.execute(
-        select(GameMove)
-        .where(GameMove.game_id.in_(game_ids))
-        .order_by(GameMove.game_id, GameMove.ply)
-    )).scalars().all()
-
-    moves_by_game: dict[uuid.UUID, list[GameMove]] = {gid: [] for gid in game_ids}
-    for m in move_rows:
-        moves_by_game[m.game_id].append(m)
-
-    out: list[dict] = []
-    for r in game_rows:
-        moves = moves_by_game.get(r.id, [])
-        accuracy, avg_cpl, n = compute_game_accuracy(moves)
-        if n == 0:
-            continue
-        out.append({
+    return [
+        {
             "game_id": str(r.id),
             "played_at": r.played_at.isoformat() if r.played_at else None,
             "time_class": r.time_class,
             "user_result": r.user_result,
             "opening_name": r.opening_name,
-            "avg_cpl": avg_cpl,
-            "accuracy": accuracy,
-        })
-    return out
+            "avg_cpl": r.avg_cpl,
+            "accuracy": r.accuracy,
+        }
+        for r in rows
+    ]

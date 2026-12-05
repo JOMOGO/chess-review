@@ -144,7 +144,9 @@ async def get_phase_examples(
         )
         .join(Game, Game.id == GameMove.game_id)
         .where(and_(*filters))
-        .order_by(GameMove.cp_loss.desc())
+        # Newest first among equal losses, so the list doesn't depend on
+        # the order SQLite happens to scan the games in.
+        .order_by(GameMove.cp_loss.desc(), Game.played_at.desc(), GameMove.ply)
         .limit(limit)
     )
 

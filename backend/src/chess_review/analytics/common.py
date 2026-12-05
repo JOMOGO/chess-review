@@ -8,6 +8,8 @@
 * Time class (tempo): every analytics function takes an optional
   ``time_class`` and filters with :func:`time_class_filter`. ``None`` means
   all tempos together.
+* Accuracy: stored per game and colour (``Game.white_accuracy`` etc.); read
+  the user's value with :func:`user_accuracy_sql` instead of loading moves.
 """
 
 from typing import Any, Literal
@@ -45,6 +47,17 @@ def capped_cpl_sql() -> Any:
     """SQL expression: ``GameMove.cp_loss`` capped at ``CPL_CAP`` (NULL
     stays NULL, so ``avg`` still skips it)."""
     return case((GameMove.cp_loss > CPL_CAP, CPL_CAP), else_=GameMove.cp_loss)
+
+
+def user_accuracy_sql() -> Any:
+    """SQL expression: the user's stored accuracy in the game (the column of
+    ``Game.user_color``; NULL while the game is unanalyzed)."""
+    return case((Game.user_color == "white", Game.white_accuracy), else_=Game.black_accuracy)
+
+
+def user_avg_cpl_sql() -> Any:
+    """SQL expression: the user's stored average capped CPL in the game."""
+    return case((Game.user_color == "white", Game.white_avg_cpl), else_=Game.black_avg_cpl)
 
 
 def is_decided(user_result: str | None) -> bool:

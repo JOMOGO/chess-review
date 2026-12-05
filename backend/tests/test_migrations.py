@@ -11,6 +11,7 @@ from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 
 from chess_review import migrations
+from chess_review.analytics.accuracy import ACCURACY_COLUMNS, game_accuracy_values
 from chess_review.config import settings
 from chess_review.db import Base, async_session, engine as app_engine
 from chess_review.models import (
@@ -375,3 +376,138 @@ async def test_step4_matches_live_classification(session: AsyncSession) -> None:
 
     assert await _snapshot(mate_gid) == expected_mate
     assert await _snapshot(other_gid) == expected_other
+
+
+# --- steps 7-9 (indexes, unique evals, stored accuracy) ---------------------------
+
+_NEW_INDEXES = (
+    "ix_games_player_played", "ix_games_player_analyzed", "ix_game_moves_position_after",
+    "ux_position_evals_pos_engine_depth",
+)
+
+
+async def _accuracy(gid: uuid.UUID) -> dict[str, object]:
+    async with async_session() as s:
+        row = (await s.execute(
+            select(*[getattr(Game, c) for c in ACCURACY_COLUMNS], Game.analyzed_at)
+            .where(Game.id == gid)
+        )).one()
+    return {**dict(zip(ACCURACY_COLUMNS, row[:-1])), "analyzed": row[-1] is not None}
+
+
+async def _accuracy_from_moves(gid: uuid.UUID) -> dict[str, float | None]:
+    async with async_session() as s:
+        moves = (await s.execute(
+            select(GameMove).where(GameMove.game_id == gid).order_by(GameMove.ply)
+        )).scalars().all()
+    return game_accuracy_values(moves)
+
+
+async def _index_names() -> set[str]:
+    async with app_engine.connect() as conn:
+        rows = (await conn.execute(text(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ))).scalars().all()
+    return set(rows)
+
+
+async def test_live_analysis_stores_accuracy_per_colour(session: AsyncSession) -> None:
+    gid = await _analyze(session, RUY_EXCHANGE)
+    stored = await _accuracy(gid)
+    assert stored["analyzed"]
+    expected = await _accuracy_from_moves(gid)
+    assert all(v is not None for v in expected.values())
+    assert {c: stored[c] for c in ACCURACY_COLUMNS} == expected
+
+
+async def test_reset_game_loses_its_accuracy(session: AsyncSession) -> None:
+    gid = await _analyze(session, RUY_EXCHANGE)
+    assert (await _accuracy(gid))["white_accuracy"] is not None
+    async with app_engine.begin() as conn:
+        await migrations._reset_games(conn, [gid])
+    stored = await _accuracy(gid)
+    assert not stored["analyzed"]
+    assert all(stored[c] is None for c in ACCURACY_COLUMNS)
+
+
+async def test_migration_from_a_pre_round4_database(session: AsyncSession) -> None:
+    """A database from before steps 7-9 (no accuracy columns, no new
+    indexes, duplicate eval rows) goes through every step from version 0:
+    steps 1-4 run without the accuracy columns (step 1 resets a game), step
+    8 keeps the newest of each duplicate group, step 9 stores the accuracy
+    of the analysed game only."""
+    kept = await _analyze(session, RUY_EXCHANGE)
+    reset = await _analyze(session, SCHOLARS_MATE)
+    expected = await _accuracy(kept)
+
+    # A position only the second game has loses its evals: step 1 resets it.
+    lost_fen = _keys(SCHOLARS_MATE)[-1]
+    async with async_session() as s:
+        lost_id = (await s.execute(select(Position.id).where(Position.fen_key == lost_fen))).scalar_one()
+        await s.execute(PositionEval.__table__.delete().where(PositionEval.position_id == lost_id))
+        await s.commit()
+
+    async with app_engine.begin() as conn:
+        for name in _NEW_INDEXES:
+            await conn.execute(text(f"DROP INDEX {name}"))
+        for col in ACCURACY_COLUMNS:
+            await conn.execute(text(f"ALTER TABLE games DROP COLUMN {col}"))
+        # An older, worse duplicate of one of the first game's eval rows.
+        newest = (await conn.execute(text(
+            "SELECT position_id, engine, depth, eval_cp, best_move_uci, pv, computed_at "
+            "FROM position_evals ORDER BY computed_at DESC LIMIT 1"
+        ))).one()
+        await conn.execute(text(
+            "INSERT INTO position_evals (id, position_id, engine, depth, eval_cp, eval_mate, "
+            "best_move_uci, pv, nodes, computed_at) VALUES (:id, :p, :e, :d, :cp, NULL, "
+            "'a1a2', '', 1, '2000-01-01 00:00:00.000000')"
+        ), {"id": uuid.uuid4().hex, "p": newest.position_id, "e": newest.engine,
+            "d": newest.depth, "cp": (newest.eval_cp or 0) - 500})
+        await conn.execute(text("PRAGMA user_version = 0"))
+
+    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION
+
+    assert set(_NEW_INDEXES) <= await _index_names()
+    async with app_engine.connect() as conn:
+        groups = (await conn.execute(text(
+            "SELECT count(*) FROM (SELECT 1 FROM position_evals "
+            "GROUP BY position_id, engine, depth HAVING count(*) > 1)"
+        ))).scalar_one()
+        survivor = (await conn.execute(text(
+            "SELECT best_move_uci, eval_cp FROM position_evals "
+            "WHERE position_id = :p AND engine = :e AND depth = :d"
+        ), {"p": newest.position_id, "e": newest.engine, "d": newest.depth})).one()
+    assert groups == 0
+    assert tuple(survivor) == (newest.best_move_uci, newest.eval_cp)
+
+    assert await _accuracy(kept) == expected
+    stored_reset = await _accuracy(reset)
+    assert not stored_reset["analyzed"]
+    assert all(stored_reset[c] is None for c in ACCURACY_COLUMNS)
+
+
+async def test_step8_keeps_a_scored_row_over_a_newer_empty_one(file_engine: AsyncEngine) -> None:
+    async with file_engine.begin() as conn:
+        await conn.execute(text("DROP INDEX ux_position_evals_pos_engine_depth"))
+        pos = uuid.uuid4()
+        await conn.execute(insert(Position).values(id=pos, fen_key="k", material=0))
+        for cp, when in ((35, datetime(2026, 1, 1, tzinfo=timezone.utc)),
+                         (None, datetime(2026, 2, 1, tzinfo=timezone.utc))):
+            await conn.execute(insert(PositionEval).values(
+                position_id=pos, engine="stockfish-18", depth=14, eval_cp=cp,
+                best_move_uci="", pv="", computed_at=when,
+            ))
+        summary = await migrations._step8_dedupe_position_evals(conn)
+        rows = (await conn.execute(select(PositionEval.eval_cp))).scalars().all()
+    assert summary.startswith("1 ")
+    assert rows == [35]
+
+
+async def test_new_steps_are_noops_on_a_fresh_database(file_engine: AsyncEngine) -> None:
+    async with file_engine.begin() as conn:
+        assert await migrations._step7_add_query_indexes(conn) == "3 index(es) ensured"
+        assert (await migrations._step8_dedupe_position_evals(conn)).startswith("0 ")
+        assert await migrations._step9_store_game_accuracy(conn) == (
+            "0 column(s) added, accuracy stored for 0 game(s)"
+        )
+

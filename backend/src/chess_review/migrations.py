@@ -39,6 +39,7 @@ from chess_review.analysis.game_classification import (
     is_forced,
     missing_positions,
 )
+from chess_review.analytics.accuracy import ACCURACY_COLUMNS, game_accuracy_values
 from chess_review.config import settings
 from chess_review.engine.analysis_orchestrator import eval_to_cp, mated_cp
 from chess_review.engine.lichess_tablebase import dtm_plies_to_mate_moves
@@ -107,9 +108,20 @@ def _scored_eval_exists(position_id_col: Any) -> Any:
     )
 
 
+async def _has_accuracy_columns(conn: AsyncConnection) -> bool:
+    """``games`` has the stored-accuracy columns (step 9). Steps 1-4 run
+    before step 9 on an older database, so the shared helpers below only
+    touch those columns once they exist."""
+    rows = (await conn.execute(text("PRAGMA table_info(games)"))).all()
+    return set(ACCURACY_COLUMNS) <= {r[1] for r in rows}
+
+
 async def _reset_games(conn: AsyncConnection, game_ids: Sequence[uuid.UUID]) -> None:
     """Mark games unanalyzed and drop everything derived from their evals,
     so the startup recovery re-analyzes them from scratch."""
+    game_values: dict[str, Any] = {"analyzed_at": None}
+    if await _has_accuracy_columns(conn):
+        game_values.update(dict.fromkeys(ACCURACY_COLUMNS))
     for chunk in _chunks(list(game_ids)):
         move_ids = select(GameMove.id).where(GameMove.game_id.in_(chunk))
         await conn.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(move_ids)))
@@ -120,7 +132,7 @@ async def _reset_games(conn: AsyncConnection, game_ids: Sequence[uuid.UUID]) -> 
                 classification=None, phase=None,
             )
         )
-        await conn.execute(update(Game).where(Game.id.in_(chunk)).values(analyzed_at=None))
+        await conn.execute(update(Game).where(Game.id.in_(chunk)).values(**game_values))
 
 
 # --- step 1 --------------------------------------------------------------------
@@ -295,6 +307,7 @@ async def _reclassify_batch(
     move_updates: list[dict[str, Any]] = []
     motif_rows: list[dict[str, Any]] = []
     reach_rows: list[dict[str, Any]] = []
+    accuracy_updates: list[dict[str, Any]] = []
     classified_game_ids: list[uuid.UUID] = []
     failed: list[uuid.UUID] = []
     changed = 0
@@ -308,6 +321,9 @@ async def _reclassify_batch(
             continue
         result = classify_game_moves(moves, g.user_color, evals)
         classified_game_ids.append(g.id)
+        accuracy_updates.append(
+            {"b_id": g.id, **{f"b_{k}": v for k, v in result.accuracy.items()}}
+        )
         m_rows, r_rows = finding_rows(g.id, result, g.user_result)
         motif_rows.extend(m_rows)
         reach_rows.extend(r_rows)
@@ -335,6 +351,8 @@ async def _reclassify_batch(
             ),
             move_updates,
         )
+    if accuracy_updates and await _has_accuracy_columns(conn):
+        await _write_accuracy(conn, accuracy_updates)
     for chunk in _chunks(classified_game_ids):
         move_ids = select(GameMove.id).where(GameMove.game_id.in_(chunk))
         await conn.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(move_ids)))
@@ -629,6 +647,137 @@ async def _step6_add_app_settings_table(conn: AsyncConnection) -> str:
     return "table already present" if existed else "table created"
 
 
+# --- step 7 --------------------------------------------------------------------
+
+# Same names and columns as the ``Index`` entries in ``models/tables.py``, so
+# a database created by ``create_all`` after this change already has them.
+# Measured on a 5,000-game copy: (player_id, played_at) is used by every
+# analytics query and the game list (a played_at range then reads only that
+# range); game_moves(position_after_id) serves the game list's position
+# filter; (player_id, analyzed_at) answers the insights cache's fingerprint
+# from the index alone (0.5 ms instead of 16 ms: columns after ``pgn`` in
+# the row cost an overflow-page read per game). An index on
+# game_moves(position_before_id) made no measurable difference (no query
+# uses it) and was left out.
+_STEP7_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS ix_games_player_played ON games (player_id, played_at)",
+    "CREATE INDEX IF NOT EXISTS ix_games_player_analyzed ON games (player_id, analyzed_at)",
+    "CREATE INDEX IF NOT EXISTS ix_game_moves_position_after ON game_moves (position_after_id)",
+)
+
+
+async def _step7_add_query_indexes(conn: AsyncConnection) -> str:
+    """Indexes for the analytics queries and the game list."""
+    for ddl in _STEP7_INDEXES:
+        await conn.execute(text(ddl))
+    logger.info("Migration 7: ensured %d index(es)", len(_STEP7_INDEXES))
+    return f"{len(_STEP7_INDEXES)} index(es) ensured"
+
+
+# --- step 8 --------------------------------------------------------------------
+
+# Every row of a (position, engine, depth) group except the one to keep: a
+# row with a score before one without, then the most recent, then the last
+# written.
+_STEP8_DUPLICATES = """
+SELECT id FROM (
+    SELECT id, ROW_NUMBER() OVER (
+        PARTITION BY position_id, engine, depth
+        ORDER BY (eval_cp IS NOT NULL OR eval_mate IS NOT NULL) DESC,
+                 computed_at DESC, rowid DESC
+    ) AS rn
+    FROM position_evals
+) WHERE rn > 1
+"""
+_STEP8_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_position_evals_pos_engine_depth "
+    "ON position_evals (position_id, engine, depth)"
+)
+
+
+async def _step8_dedupe_position_evals(conn: AsyncConnection) -> str:
+    """Keep one ``position_evals`` row per (position, engine, depth) and make
+    that unique.
+
+    Two games analysed at the same time could both miss the cache for a
+    shared position and both write its eval, so the same eval was stored
+    twice. The readers pick the deepest row, then the most recent, so
+    keeping the most recent row of each group changes no classification.
+    From now on the analysis writes with an upsert on this key.
+    """
+    removed = (await conn.execute(
+        text(f"DELETE FROM position_evals WHERE id IN ({_STEP8_DUPLICATES})")
+    )).rowcount
+    await conn.execute(text(_STEP8_INDEX))
+    logger.info("Migration 8: removed %d duplicate eval row(s)", removed)
+    return f"{removed} duplicate eval row(s) removed"
+
+
+# --- step 9 --------------------------------------------------------------------
+
+_STEP9_COLUMN_TYPE = "FLOAT"
+_ACCURACY_GAMES_PER_BATCH = 500
+
+
+async def _write_accuracy(conn: AsyncConnection, rows: Sequence[dict[str, Any]]) -> None:
+    """Executemany update of the stored accuracy; ``rows`` hold ``b_id`` and
+    ``b_<column>`` for every column in ``ACCURACY_COLUMNS``."""
+    await conn.execute(
+        update(Game).where(Game.id == bindparam("b_id")).values(
+            {col: bindparam(f"b_{col}") for col in ACCURACY_COLUMNS}
+        ),
+        list(rows),
+    )
+
+
+async def _step9_store_game_accuracy(conn: AsyncConnection) -> str:
+    """Add the stored per-game accuracy columns to ``games`` and fill them
+    for every analyzed game.
+
+    The values come from the game's stored move evals with
+    ``analytics.accuracy.game_accuracy_values``, the same function the
+    classification uses from now on (so they equal what the review page
+    computed until now). Unanalyzed games keep NULL. A column that is
+    already there (a database created after this change) is left alone;
+    the fill then rewrites the same values.
+    """
+    present = {r[1] for r in (await conn.execute(text("PRAGMA table_info(games)"))).all()}
+    if not present:
+        return "no games table"
+    added = [c for c in ACCURACY_COLUMNS if c not in present]
+    for col in added:
+        await conn.execute(text(f"ALTER TABLE games ADD COLUMN {col} {_STEP9_COLUMN_TYPE}"))
+
+    game_ids = list((await conn.execute(
+        select(Game.id).where(Game.analyzed_at.isnot(None)).order_by(Game.id)
+    )).scalars().all())
+    filled = 0
+    for chunk in _chunks(game_ids, _ACCURACY_GAMES_PER_BATCH):
+        move_rows = (await conn.execute(
+            select(
+                GameMove.game_id, GameMove.ply, GameMove.is_user_move,
+                GameMove.eval_before_cp, GameMove.eval_after_cp, GameMove.cp_loss,
+            )
+            .where(GameMove.game_id.in_(chunk))
+            .order_by(GameMove.game_id, GameMove.ply)
+        )).all()
+        by_game: dict[uuid.UUID, list[Any]] = {gid: [] for gid in chunk}
+        for r in move_rows:
+            by_game[r.game_id].append(r)
+        rows = [
+            {"b_id": gid, **{f"b_{k}": v for k, v in game_accuracy_values(moves).items()}}
+            for gid, moves in by_game.items()
+        ]
+        await _write_accuracy(conn, rows)
+        filled += sum(1 for r in rows if r["b_white_accuracy"] is not None
+                      or r["b_black_accuracy"] is not None)
+    logger.info(
+        "Migration 9: added %d column(s); stored accuracy for %d of %d analyzed game(s)",
+        len(added), filled, len(game_ids),
+    )
+    return f"{len(added)} column(s) added, accuracy stored for {filled} game(s)"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -636,6 +785,9 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (4, "fix-tablebase-scores-and-reclassify", _step4_fix_tablebase_scores_and_reclassify),
     (5, "add-deep-progress-columns", _step5_add_deep_progress_columns),
     (6, "add-app-settings-table", _step6_add_app_settings_table),
+    (7, "add-query-indexes", _step7_add_query_indexes),
+    (8, "dedupe-position-evals", _step8_dedupe_position_evals),
+    (9, "store-game-accuracy", _step9_store_game_accuracy),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

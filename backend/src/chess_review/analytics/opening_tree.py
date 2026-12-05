@@ -7,10 +7,9 @@ from datetime import datetime
 
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from chess_review.analytics.common import capped_cpl, time_class_filter
-from chess_review.models import Game, GameMove
+from chess_review.models import Game, GameMove, Position
 
 logger = logging.getLogger(__name__)
 
@@ -100,44 +99,48 @@ async def build_opening_tree(
     if color in ("white", "black"):
         filters.append(Game.user_color == color)
     filters += time_class_filter(time_class)
-    games = (await session.execute(
-        select(Game)
-        .where(and_(*filters))
-        .options(
-            selectinload(Game.moves).selectinload(GameMove.position_after),
+    # Only the columns the tree needs and only the plies it shows: no PGN,
+    # no ORM objects, no moves past ``max_ply``. Ordered by game, then ply.
+    rows = (await session.execute(
+        select(
+            GameMove.game_id, Game.user_result, GameMove.ply, GameMove.san,
+            GameMove.is_user_move, GameMove.cp_loss, Position.fen_key,
         )
-    )).scalars().all()
+        .join(Game, Game.id == GameMove.game_id)
+        .join(Position, Position.id == GameMove.position_after_id)
+        .where(and_(*filters), GameMove.ply <= max_ply)
+        .order_by(Game.played_at, Game.id, GameMove.ply)
+    )).all()
 
     root = TreeNode(fen_key="start", san="root")
 
-    for game in games:
-        moves = sorted(game.moves, key=lambda m: m.ply)
-        current = root
-        outcome = game.user_result
-
-        for move in moves:
-            if move.ply > max_ply:
-                break
-            # Key each child by the RESULTING position, not the source position.
-            # All first moves share the same starting position, so keying by
-            # position_before would collapse e4/d4/c4 into a single node. The
-            # position AFTER a move uniquely identifies which move was played,
-            # and naturally merges transpositions deeper in the tree.
-            key = move.position_after.fen_key if move.position_after else move.san
-            if key not in current.children:
-                current.children[key] = TreeNode(fen_key=key, san=move.san)
-            node = current.children[key]
-            node.visits += 1
-            if outcome == "win":
-                node.wins += 1
-            elif outcome == "draw":
-                node.draws += 1
-            elif outcome == "loss":
-                node.losses += 1
-            if move.is_user_move:
-                node.user_move_count += 1
-                node.total_cp_loss += capped_cpl(move.cp_loss or 0)
-            current = node
+    current = root
+    game_id = None
+    for move in rows:
+        if move.game_id != game_id:
+            game_id = move.game_id
+            current = root
+        outcome = move.user_result
+        # Key each child by the RESULTING position, not the source position.
+        # All first moves share the same starting position, so keying by
+        # position_before would collapse e4/d4/c4 into a single node. The
+        # position AFTER a move uniquely identifies which move was played,
+        # and naturally merges transpositions deeper in the tree.
+        key = move.fen_key
+        if key not in current.children:
+            current.children[key] = TreeNode(fen_key=key, san=move.san)
+        node = current.children[key]
+        node.visits += 1
+        if outcome == "win":
+            node.wins += 1
+        elif outcome == "draw":
+            node.draws += 1
+        elif outcome == "loss":
+            node.losses += 1
+        if move.is_user_move:
+            node.user_move_count += 1
+            node.total_cp_loss += capped_cpl(move.cp_loss or 0)
+        current = node
 
     # Flatten root's children as the top-level nodes
     top: list[dict] = []

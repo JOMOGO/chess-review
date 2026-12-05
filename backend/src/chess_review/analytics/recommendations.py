@@ -10,6 +10,7 @@ justified flagging it.
 """
 
 import logging
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -24,14 +25,13 @@ from sqlalchemy.orm import aliased
 
 from chess_review.analysis.motifs import _PIECE_VALUE
 from chess_review.analysis.winning import WINNING_CP, WON_MIN_PLIES, won_run_starts
-from chess_review.analytics.accuracy import compute_game_accuracy
 from chess_review.analytics.common import (
-    capped_cpl,
     capped_cpl_sql,
     CLOCKED_TIME_CLASSES,
     count_decided_sql,
     decided_sql,
     time_class_filter,
+    user_accuracy_sql,
 )
 from chess_review.analytics.openings_winrate import get_opening_stats
 from chess_review.analytics.phase_split import get_phase_performance
@@ -52,7 +52,7 @@ from chess_review.analytics.stats import (
     wilson_interval,
     z_for_one_sided,
 )
-from chess_review.analytics.time_pressure import get_time_pressure
+from chess_review.analytics.time_pressure import get_time_pressure_by_class
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
 
 logger = logging.getLogger(__name__)
@@ -336,47 +336,38 @@ async def _player_baseline(
     until: datetime | None = None,
     time_class: str | None = None,
 ) -> dict:
-    """Player-wide baseline: total games, accuracy, CPL, blunder rate."""
+    """Player-wide baseline: total games, accuracy, CPL, blunder rate.
+
+    Accuracy is the stored per-game value (games without one, i.e. without a
+    scored move of the user's, don't count); CPL and blunders are summed
+    over the user's scored moves in SQL."""
     game_filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None)]
     game_filters += _window(since, until, time_class)
 
-    games = (await session.execute(
-        select(Game.id).where(and_(*game_filters))
-    )).scalars().all()
-    if not games:
-        return {
-            "games": 0, "accuracy": 0.0, "avg_cpl": 0.0, "cpl_sd": 0.0,
-            "blunder_rate": 0.0, "user_moves": 0,
-        }
+    accs = [float(a) for a in (await session.execute(
+        select(user_accuracy_sql())
+        .where(and_(*game_filters), user_accuracy_sql().isnot(None))
+        .order_by(Game.id)
+    )).scalars().all()]
 
-    move_rows = (await session.execute(
-        select(GameMove)
-        .where(GameMove.game_id.in_(games))
-        .order_by(GameMove.game_id, GameMove.ply)
-    )).scalars().all()
-
-    by_game: dict[uuid.UUID, list[GameMove]] = {}
-    for m in move_rows:
-        by_game.setdefault(m.game_id, []).append(m)
-
-    accs: list[float] = []
-    cpls: list[float] = []
-    blunders = 0
-    user_moves = 0
-    for gid, moves in by_game.items():
-        acc, _, n = compute_game_accuracy(moves)
-        if n == 0:
-            continue
-        accs.append(acc)
-        for m in moves:
-            if not m.is_user_move or m.cp_loss is None:
-                continue
-            user_moves += 1
-            cpls.append(capped_cpl(m.cp_loss))
-            if m.classification in ("blunder", "miss"):
-                blunders += 1
-
-    avg_cpl, cpl_sd, _ = mean_sd_se(cpls)
+    cpl = capped_cpl_sql()
+    row = (await session.execute(
+        select(
+            func.count().label("n"),
+            func.sum(cpl).label("cpl_sum"),
+            func.sum(cpl * cpl).label("cpl_sq"),
+            func.sum(case(
+                (GameMove.classification.in_(("blunder", "miss")), 1), else_=0,
+            )).label("blunders"),
+        )
+        .join(Game, Game.id == GameMove.game_id)
+        .where(and_(
+            *game_filters, GameMove.is_user_move.is_(True), GameMove.cp_loss.isnot(None),
+        ))
+    )).one()
+    user_moves = int(row.n or 0)
+    blunders = int(row.blunders or 0)
+    avg_cpl, cpl_sd = _mean_sd(user_moves, int(row.cpl_sum or 0), int(row.cpl_sq or 0))
     return {
         "games": len(accs),
         "accuracy": round(sum(accs) / len(accs), 1) if accs else 0.0,
@@ -387,6 +378,18 @@ async def _player_baseline(
         "blunder_rate": round(blunders / user_moves, 4) if user_moves else 0.0,
         "user_moves": user_moves,
     }
+
+
+def _mean_sd(n: int, total: int, total_sq: int) -> tuple[float, float]:
+    """Mean and sample standard deviation of ``n`` integers from their sum
+    and sum of squares: the statistic ``stats.mean_sd_se`` computes from the
+    values themselves, here with exact integer arithmetic (no cancellation)."""
+    if n == 0:
+        return 0.0, 0.0
+    mean = total / n
+    if n < 2:
+        return mean, 0.0
+    return mean, math.sqrt((n * total_sq - total * total) / (n * (n - 1)))
 
 
 async def _score_baseline(
@@ -483,6 +486,96 @@ async def _color_split(
         if color in out:
             out[color]["avg_cpl"] = round(float(cpl or 0), 1)
     return out
+
+
+class _PeriodQueries:
+    """Results of the queries several detectors share, for one period
+    (``[since, until)`` and tempo) of one request: each is computed at most
+    once and then handed to every detector that needs it. Lives only as
+    long as the request; nothing is kept across requests.
+
+    Every detector takes an optional instance and makes its own when called
+    without one (as the tests do), so it gets the same numbers either way.
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        player_id: uuid.UUID,
+        since: datetime | None,
+        until: datetime | None,
+        time_class: str | None,
+    ) -> None:
+        self.session = session
+        self.player_id = player_id
+        self.since = since
+        self.until = until
+        self.time_class = time_class
+        self._done: dict[object, Any] = {}
+
+    async def _once(self, key: object, make: Callable[[], Awaitable[Any]]) -> Any:
+        if key not in self._done:
+            self._done[key] = await make()
+        return self._done[key]
+
+    async def score_baseline(self) -> tuple[int, float]:
+        result: tuple[int, float] = await self._once("score", lambda: _score_baseline(
+            self.session, self.player_id, self.since, self.until, self.time_class,
+        ))
+        return result
+
+    async def analyzed_game_count(self) -> int:
+        result: int = await self._once("analyzed", lambda: _analyzed_game_count(
+            self.session, self.player_id, self.since, self.until, self.time_class,
+        ))
+        return result
+
+    async def opening_stats(self, min_games: int) -> list[dict[str, Any]]:
+        """``get_opening_stats`` with ``min_games``: one query for every
+        opening, filtered here (the same rows, in the same order, as asking
+        with that minimum)."""
+        rows: list[dict[str, Any]] = await self._once("openings", lambda: get_opening_stats(
+            self.session, self.player_id, min_games=1, since=self.since, until=self.until,
+            time_class=self.time_class,
+        ))
+        return [o for o in rows if o["games"] >= min_games]
+
+    async def opening_cpl(self) -> dict[tuple[str | None, str, str], ClusteredMean]:
+        result: dict[tuple[str | None, str, str], ClusteredMean] = await self._once(
+            "opening_cpl", lambda: _opening_cpl(
+                self.session, self.player_id, self.since, self.until, self.time_class,
+            ),
+        )
+        return result
+
+    async def phase_cpl_rows(self) -> list["_PhaseRow"]:
+        result: list[_PhaseRow] = await self._once("phase_rows", lambda: _phase_cpl_rows(
+            self.session, self.player_id, self.since, self.until, self.time_class,
+        ))
+        return result
+
+    async def time_pressure(self, classes: list[str]) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = await self._once(
+            ("time_pressure", tuple(classes)), lambda: get_time_pressure_by_class(
+                self.session, self.player_id, classes, since=self.since, until=self.until,
+            ),
+        )
+        return result
+
+
+def _queries_for(
+    queries: "_PeriodQueries | None",
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    since: datetime | None,
+    until: datetime | None,
+    time_class: str | None,
+) -> "_PeriodQueries":
+    """The shared query results of this period, or a private set when the
+    caller passed none."""
+    if queries is not None:
+        return queries
+    return _PeriodQueries(session, player_id, since, until, time_class)
 
 
 # --- Action-link builders ---------------------------------------------------
@@ -735,6 +828,7 @@ async def _opening_family(
     min_games: int,
     max_games: int | None,
     time_class: str | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Test every opening (eco, name, colour) with ``min_games <= games <
     max_games`` decided games against the player's own baseline score and
@@ -742,22 +836,20 @@ async def _opening_family(
     statistics: ``layer`` "confirmed" when an arm passes the corrected test,
     else "tentative" (with ``tentative`` evidence) when an arm qualifies for
     the second layer."""
-    n_all, points_all = await _score_baseline(session, player_id, since, until, time_class)
+    q = _queries_for(queries, session, player_id, since, until, time_class)
+    n_all, points_all = await q.score_baseline()
     if n_all == 0:
         return []
     base_score = points_all / n_all
     base_cpl = baseline["avg_cpl"]
     base_sd = baseline.get("cpl_sd") or 0.0
 
-    stats = await get_opening_stats(
-        session, player_id, min_games=min_games, since=since, until=until,
-        time_class=time_class,
-    )
+    stats = await q.opening_stats(min_games)
     stats = [
         o for o in stats
         if o["opening_name"] and (max_games is None or o["games"] < max_games)
     ]
-    cpl_by_group = await _opening_cpl(session, player_id, since, until, time_class)
+    cpl_by_group = await q.opening_cpl()
 
     tests: list[_Test] = []
     for o in stats:
@@ -875,6 +967,7 @@ async def _detect_opening_leaks(
     until: datetime | None = None,
     time_class: str | None = None,
     tentative: list[dict] | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Openings (>= 5 games) where you score clearly below your own overall
     score, or play clearly less accurately than your own overall CPL.
@@ -886,6 +979,7 @@ async def _detect_opening_leaks(
     items = await _opening_family(
         session, player_id, baseline, since, until,
         min_games=MIN_GAMES_FOR_OPENING_LEAK, max_games=None, time_class=time_class,
+        queries=queries,
     )
     out: list[dict] = []
     for it in items:
@@ -954,6 +1048,7 @@ async def _detect_anti_repertoire(
     until: datetime | None = None,
     time_class: str | None = None,
     tentative: list[dict] | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Openings you have met only 3-4 times but score badly in.
 
@@ -965,7 +1060,7 @@ async def _detect_anti_repertoire(
     items = await _opening_family(
         session, player_id, baseline, since, until,
         min_games=ANTI_REP_MIN_GAMES, max_games=MIN_GAMES_FOR_OPENING_LEAK,
-        time_class=time_class,
+        time_class=time_class, queries=queries,
     )
     out: list[dict] = []
     for it in items:
@@ -1072,14 +1167,16 @@ async def _detect_phase_weakness(
     until: datetime | None = None,
     time_class: str | None = None,
     tentative: list[dict] | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """A phase where your CPL is clearly higher than in your other phases."""
     if baseline["avg_cpl"] == 0:
         return []
+    q = _queries_for(queries, session, player_id, since, until, time_class)
     phases = await get_phase_performance(
         session, player_id, since, until=until, time_class=time_class,
     )
-    rows = await _phase_cpl_rows(session, player_id, since, until, time_class)
+    rows = await q.phase_cpl_rows()
     total_moves = sum(r[3] for r in rows if r[2])
 
     tests: list[_Test] = []
@@ -1170,6 +1267,7 @@ async def _detect_time_pressure(
     until: datetime | None = None,
     time_class: str | None = None,
     tentative: list[dict] | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Per time class: a clock bucket whose CPL is clearly higher than in the
     calmest bucket that has enough data.
@@ -1186,9 +1284,10 @@ async def _detect_time_pressure(
     classes: list[str] = [
         c for c in CLOCKED_TIME_CLASSES if time_class is None or c == time_class
     ]
+    q = _queries_for(queries, session, player_id, since, until, time_class)
+    by_class = await q.time_pressure(classes) if classes else {}
     for tc in classes:
-        tp = await get_time_pressure(session, player_id, tc, since=since, until=until)
-        buckets = tp["buckets"]
+        buckets = by_class[tc]["buckets"]
         total_moves += sum(b["sample_size"] for b in buckets)
         eligible = [
             b for b in buckets
@@ -1608,13 +1707,13 @@ async def _detect_missed_wins(
     if not rows:
         return []
 
-    game_ids = [r.id for r in rows]
     moves = (await session.execute(
         select(
             GameMove.game_id, GameMove.ply, GameMove.eval_after_cp,
             GameMove.is_user_move, GameMove.classification,
         )
-        .where(GameMove.game_id.in_(game_ids))
+        .join(Game, Game.id == GameMove.game_id)
+        .where(and_(*filters))
         .order_by(GameMove.game_id, GameMove.ply)
     )).all()
 
@@ -2089,28 +2188,20 @@ async def _detect_tilt(
     game_filters += _window(since, until, time_class)
 
     games = (await session.execute(
-        select(Game.id, Game.played_at, Game.user_result)
+        select(
+            Game.id, Game.played_at, Game.user_result,
+            user_accuracy_sql().label("accuracy"),
+        )
         .where(and_(*game_filters))
         .order_by(Game.played_at.asc())
     )).all()
     if len(games) < TILT_MIN_SAMPLES_EACH * 2:
         return []
 
-    game_ids = [g.id for g in games]
-    move_rows = (await session.execute(
-        select(GameMove)
-        .where(GameMove.game_id.in_(game_ids))
-        .order_by(GameMove.game_id, GameMove.ply)
-    )).scalars().all()
-    moves_by_game: dict[uuid.UUID, list[GameMove]] = {}
-    for m in move_rows:
-        moves_by_game.setdefault(m.game_id, []).append(m)
-
-    accuracy_by_game: dict[uuid.UUID, float] = {}
-    for gid, ms in moves_by_game.items():
-        acc, _cpl, n = compute_game_accuracy(ms)
-        if n > 0:
-            accuracy_by_game[gid] = acc
+    # The stored accuracy (None for a game without a scored move of yours).
+    accuracy_by_game: dict[uuid.UUID, float] = {
+        g.id: float(g.accuracy) for g in games if g.accuracy is not None
+    }
 
     post_loss: list[float] = []
     post_other: list[float] = []
@@ -2200,6 +2291,7 @@ async def _detect_tactic_blindspot(
     since: datetime | None,
     until: datetime | None = None,
     time_class: str | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Which tactical motifs your missed tactics contain (descriptive).
 
@@ -2243,7 +2335,9 @@ async def _detect_tactic_blindspot(
     moves = int(top.moves)
     if moves < BLINDSPOT_MIN_MISSES:
         return []
-    analysed = await _analyzed_game_count(session, player_id, since, until, time_class)
+    analysed = await _queries_for(
+        queries, session, player_id, since, until, time_class,
+    ).analyzed_game_count()
     share = moves / total_moves if total_moves else 0.0
     distribution = {
         r.motif: int(r.moves)
@@ -2311,6 +2405,7 @@ async def _detect_endgame_pattern(
     until: datetime | None = None,
     time_class: str | None = None,
     tentative: list[dict] | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Endgame buckets (KRPvKR, KPvK, etc.) where you score clearly worse
     after reaching a won position than you do in won endgames overall.
@@ -2335,7 +2430,9 @@ async def _detect_endgame_pattern(
     )).all()
     if not rows:
         return []
-    n_games, _ = await _score_baseline(session, player_id, since, until, time_class)
+    n_games, _ = await _queries_for(
+        queries, session, player_id, since, until, time_class,
+    ).score_baseline()
 
     buckets: dict[str, dict] = {}
     all_points = 0.0
@@ -2446,6 +2543,7 @@ async def _detect_phase_vs_peer(
     until: datetime | None = None,
     time_class: str | None = None,
     tentative: list[dict] | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Phases where your CPL is clearly worse than your opponents' in the
     same games.
@@ -2460,7 +2558,9 @@ async def _detect_phase_vs_peer(
     wrong together; treating the two means as independent overstates the
     error of their difference, so the test errs on the cautious side.
     """
-    rows = await _phase_cpl_rows(session, player_id, since, until, time_class)
+    rows = await _queries_for(
+        queries, session, player_id, since, until, time_class,
+    ).phase_cpl_rows()
     total_user_moves = sum(r[3] for r in rows if r[2])
 
     tests: list[_Test] = []
@@ -2705,10 +2805,19 @@ async def get_recommendations(
     # already promoted to a full leak in that same period.
     leak_keys: dict[_Period, set[str]] = {}
 
+    # Queries several detectors share run once per period (this request only).
+    shared: dict[_Period, _PeriodQueries] = {}
+
+    def q(p: _Period) -> _PeriodQueries:
+        if p not in shared:
+            shared[p] = _PeriodQueries(session, player_id, p.since, p.until, p.time_class)
+        return shared[p]
+
     async def opening_leaks_run(p: _Period) -> list[dict]:
         recs = await _detect_opening_leaks(
             session, player_id, p.baseline, p.baseline["games"],
             since=p.since, until=p.until, time_class=p.time_class, tentative=sink(p),
+            queries=q(p),
         )
         leak_keys[p] = {_leak_key(r) for r in recs}
         return recs
@@ -2717,15 +2826,15 @@ async def get_recommendations(
         opening_leaks_run,
         lambda p: _detect_phase_weakness(
             session, player_id, p.baseline, since=p.since, until=p.until,
-            time_class=p.time_class, tentative=sink(p),
+            time_class=p.time_class, tentative=sink(p), queries=q(p),
         ),
         lambda p: _detect_phase_vs_peer(
             session, player_id, since=p.since, until=p.until,
-            time_class=p.time_class, tentative=sink(p),
+            time_class=p.time_class, tentative=sink(p), queries=q(p),
         ),
         lambda p: _detect_time_pressure(
             session, player_id, since=p.since, until=p.until,
-            time_class=p.time_class, tentative=sink(p),
+            time_class=p.time_class, tentative=sink(p), queries=q(p),
         ),
         lambda p: _detect_rating_walls(
             session, player_id, p.baseline, since=p.since, until=p.until,
@@ -2741,10 +2850,11 @@ async def get_recommendations(
         ),
         lambda p: _detect_endgame_pattern(
             session, player_id, since=p.since, until=p.until,
-            time_class=p.time_class, tentative=sink(p),
+            time_class=p.time_class, tentative=sink(p), queries=q(p),
         ),
         lambda p: _detect_tactic_blindspot(
             session, player_id, since=p.since, until=p.until, time_class=p.time_class,
+            queries=q(p),
         ),
         lambda p: _detect_blunder_pattern(
             session, player_id, p.baseline, since=p.since, until=p.until,
@@ -2762,7 +2872,7 @@ async def get_recommendations(
         lambda p: _detect_anti_repertoire(
             session, player_id, p.baseline, since=p.since, until=p.until,
             skip_keys=leak_keys.get(p, set()),
-            time_class=p.time_class, tentative=sink(p),
+            time_class=p.time_class, tentative=sink(p), queries=q(p),
         ),
     ]
 

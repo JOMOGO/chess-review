@@ -8,7 +8,15 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from chess_review.analytics.time_pressure import BUCKETS, bucket_index, get_time_pressure
+from sqlalchemy import select
+
+from chess_review.analytics.time_pressure import (
+    BUCKETS,
+    _base_seconds_sql,
+    _bucket_sql,
+    bucket_index,
+    get_time_pressure,
+)
 from chess_review.db import Base
 from chess_review.models import Game, GameMove, Player, Position
 from chess_review.util.time_control import TimeControl, parse_time_control
@@ -136,3 +144,52 @@ async def test_time_pressure_reports_skipped_games(mem_session: AsyncSession) ->
     assert tp["games"] == 1
     assert sum(b["sample_size"] for b in tp["buckets"]) == 2
     assert tp["skipped"] == {"no_clock": 2, "unknown_time_control": 1, "total": 3}
+
+
+# --- the SQL version of the parsing and the buckets -----------------------------------
+
+_TRICKY_CONTROLS = [
+    "600", "180+2", "60+0", "1/86400", "?", "", " 300 ", "0", "0+5", "180+", "+5",
+    "abc", "60+1+2", "120 + 1", "010", "1e3", "-60", "60.5", "15+10", "1/259200",
+]
+
+
+async def test_sql_reads_the_starting_time_like_parse_time_control(
+    mem_session: AsyncSession,
+) -> None:
+    """The time-pressure query reads the starting time in SQL; it must
+    accept and reject exactly what ``parse_time_control`` does."""
+    pid, pos = await _seed_player(mem_session)
+    for tc in _TRICKY_CONTROLS:
+        await _game(mem_session, pid, pos, time_control=tc, clocks=[1000])
+    rows = (await mem_session.execute(
+        select(Game.time_control, _base_seconds_sql())
+    )).all()
+    assert len(rows) == len(_TRICKY_CONTROLS)
+    for raw, base in rows:
+        parsed = parse_time_control(raw)
+        assert base == (parsed.base_seconds if parsed else None), raw
+
+
+async def test_sql_buckets_match_bucket_index(mem_session: AsyncSession) -> None:
+    """Same bucket as ``bucket_index`` for clocks on and next to every edge
+    (the SQL divides the same doubles, so no rounding drift)."""
+    pid, pos = await _seed_player(mem_session)
+    cases: list[tuple[str, int]] = []
+    for tc, base in (("180", 180), ("7+2", 7), ("600", 600), ("15+10", 15)):
+        clocks = sorted({
+            max(0, int(base * 1000 * low) + d)
+            for _k, _l, low, _h in BUCKETS for d in (-1, 0, 1)
+        } | {base * 1000 * 3})
+        await _game(mem_session, pid, pos, time_control=tc, clocks=clocks)  # type: ignore[arg-type]
+        cases += [(tc, c) for c in clocks]
+    rows = (await mem_session.execute(
+        select(Game.time_control, GameMove.clock_remaining_ms, _bucket_sql(_base_seconds_sql()))
+        .join(Game, Game.id == GameMove.game_id)
+    )).all()
+    assert len(rows) == len(cases)
+    for tc, clock, bucket in rows:
+        parsed = parse_time_control(tc)
+        assert parsed is not None
+        assert bucket == bucket_index(clock, parsed.base_seconds), (tc, clock)
+
