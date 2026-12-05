@@ -16,38 +16,19 @@ import InfoTip from '../components/InfoTip'
 import ExampleCard from '../components/ExampleCard'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
+import MotifName, { MotifExplanation } from '../components/MotifName'
 import { motifColor } from '../lib/palette'
+import { motifDescription, motifInSentence, motifLabel } from '../lib/motifs'
+import { useMotifHostTip } from '../lib/useMotifHostTip'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLinks'
 
-const MOTIF_LABEL: Record<string, string> = {
-  fork: 'Forks',
-  pin: 'Pins',
-  skewer: 'Skewers',
-  discovered_attack: 'Discovered Attacks',
-  removal_of_defender: 'Removal of Defender',
-  back_rank_mate: 'Back-Rank Mates',
-  smothered_mate: 'Smothered Mates',
-  trapped_piece: 'Trapped Pieces',
-  deflection: 'Deflections',
-  pawn_promotion: 'Pawn Promotions',
-}
-
-const MOTIF_DESCRIPTION: Record<string, string> = {
-  fork: 'Engine could have moved a piece to attack two enemy targets at once. You played something else.',
-  pin: 'Engine could have pinned an enemy piece against a more valuable piece behind it. You played something else.',
-  skewer: 'Engine could have attacked a valuable enemy piece, forcing it to move and exposing a less valuable piece behind. You played something else.',
-  discovered_attack: 'Engine could have moved a piece that, by moving, uncovered an attack from a second piece behind it. You played something else.',
-  removal_of_defender: 'Engine could have captured a piece whose only job was defending another piece, leaving that piece hanging. You played something else.',
-  back_rank_mate: 'Engine had a short forced mate on the back rank. You played something else.',
-  smothered_mate: 'Engine had a knight checkmate where the enemy king was blocked in by its own pieces. You played something else.',
-  trapped_piece: 'Engine could have attacked an enemy piece that had no safe square left to go to, and won it. You played something else.',
-  deflection: 'Engine could have played a check that forced an enemy piece away from a key defensive duty, winning material on the follow-up. You played something else.',
-  pawn_promotion: 'Engine could have pushed a pawn to promotion. You played something else.',
-}
-
 // Motif colours: lib/palette.ts (motifColor), values per theme in index.css.
+
+// Marks a motif name inside a button or link that has an explanation on
+// hover/focus (the same dotted underline as a MotifName).
+const DOTTED = 'underline decoration-dotted underline-offset-2'
 
 export default function TacticalPatterns() {
   const { id } = useParams<{ id: string }>()
@@ -80,7 +61,7 @@ export default function TacticalPatterns() {
   const data: MotifSummary[] = summaryQuery.data ?? []
   const total = data.reduce((s, d) => s + d.count, 0)
   const chartData = data.map((d) => ({
-    label: MOTIF_LABEL[d.motif] ?? d.motif,
+    label: motifLabel(d.motif),
     motif: d.motif,
     count: d.count,
     fill: motifColor(d.motif),
@@ -129,53 +110,14 @@ export default function TacticalPatterns() {
       ) : (
         <>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-6">
-            {data.map((d) => {
-              const label = MOTIF_LABEL[d.motif] ?? d.motif
-              const isSelected = selected === d.motif
-              return (
-                // The button is laid over the card (not around it) so the
-                // InfoTip stays a button of its own, not one nested in another.
-                <div
-                  key={d.motif}
-                  className={`relative text-left rounded-lg p-4 border transition-colors ${
-                    isSelected ? 'border-indigo-500' : 'hover:border-indigo-500'
-                  }`}
-                  style={{
-                    background: 'var(--bg-card)',
-                    borderColor: isSelected ? '#6366f1' : 'var(--border)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setSelected(isSelected ? null : d.motif)}
-                    aria-pressed={isSelected}
-                    aria-label={`${label}: ${d.count} missed in ${d.games} game${d.games === 1 ? '' : 's'}. Show examples`}
-                    className="absolute inset-0 w-full h-full rounded-lg"
-                  />
-                  <div className="pointer-events-none">
-                    <p
-                      className="text-sm inline-flex items-center gap-1"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {label}
-                      <span className="pointer-events-auto relative">
-                        <InfoTip label={`About ${label}`}>
-                          {MOTIF_DESCRIPTION[d.motif] ??
-                            'A tactical pattern detected on the engine’s preferred move.'}
-                        </InfoTip>
-                      </span>
-                    </p>
-                    <p className="text-2xl font-bold mt-0.5" style={{ color: motifColor(d.motif) }}>
-                      {d.count}
-                    </p>
-                    <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      in {d.games} game{d.games === 1 ? '' : 's'}
-                      {d.blunders > 0 && ` · ${d.blunders} blunder${d.blunders === 1 ? '' : 's'}`}
-                    </p>
-                  </div>
-                </div>
-              )
-            })}
+            {data.map((d) => (
+              <MotifCard
+                key={d.motif}
+                d={d}
+                isSelected={selected === d.motif}
+                onToggle={() => setSelected(selected === d.motif ? null : d.motif)}
+              />
+            ))}
           </div>
 
           <div
@@ -193,12 +135,26 @@ export default function TacticalPatterns() {
                 />
                 <YAxis tick={{ fill: 'var(--chart-axis)' }} allowDecimals={false} />
                 <Tooltip
-                  contentStyle={{
-                    background: 'var(--tooltip-bg)',
-                    border: '1px solid var(--tooltip-border)',
-                    color: 'var(--text-primary)',
-                  }}
                   cursor={{ fill: 'rgba(99, 102, 241, 0.1)' }}
+                  content={({ active, payload }) => {
+                    const bar = payload?.[0]?.payload as (typeof chartData)[number] | undefined
+                    if (!active || !bar) return null
+                    return (
+                      <div
+                        className="w-64 p-2.5 text-xs rounded-md border shadow-lg"
+                        style={{
+                          background: 'var(--tooltip-bg)',
+                          borderColor: 'var(--tooltip-border)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <p className="font-semibold">{bar.label}: {bar.count}</p>
+                        {motifDescription(bar.motif) && (
+                          <p className="mt-1"><MotifExplanation motif={bar.motif} /></p>
+                        )}
+                      </div>
+                    )
+                  }}
                 />
                 <Bar dataKey="count" radius={[4, 4, 0, 0]}>
                   {chartData.map((d) => (
@@ -213,7 +169,7 @@ export default function TacticalPatterns() {
             <div>
               <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
                 <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Recent {MOTIF_LABEL[selected] ?? selected}
+                  Recent <MotifName motif={selected} />
                 </h2>
                 <Link
                   to={practiceHref(id!, { motif: selected })}
@@ -255,6 +211,56 @@ export default function TacticalPatterns() {
       )}
 
       <PunishmentSection playerId={id!} range={range} timeClass={timeClass} />
+    </div>
+  )
+}
+
+// A motif's card. The button is laid over the card (not around it) and the
+// explanation is not a control of its own: hovering the card or giving the
+// button keyboard focus shows it next to the name, and the button is
+// described by it (useMotifHostTip), so nothing focusable sits in the button.
+function MotifCard({
+  d,
+  isSelected,
+  onToggle,
+}: {
+  d: MotifSummary
+  isSelected: boolean
+  onToggle: () => void
+}) {
+  const label = motifLabel(d.motif)
+  const { hostProps, anchorRef, nodes } = useMotifHostTip([d.motif], { hoverHost: true })
+  return (
+    <div
+      className={`relative text-left rounded-lg p-4 border transition-colors ${
+        isSelected ? 'border-indigo-500' : 'hover:border-indigo-500'
+      }`}
+      style={{
+        background: 'var(--bg-card)',
+        borderColor: isSelected ? '#6366f1' : 'var(--border)',
+      }}
+    >
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-pressed={isSelected}
+        aria-label={`${label}: ${d.count} missed in ${d.games} game${d.games === 1 ? '' : 's'}. Show examples`}
+        className="absolute inset-0 w-full h-full rounded-lg"
+        {...hostProps}
+      />
+      <div className="pointer-events-none">
+        <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+          <span ref={anchorRef} className={nodes ? DOTTED : undefined}>{label}</span>
+        </p>
+        <p className="text-2xl font-bold mt-0.5" style={{ color: motifColor(d.motif) }}>
+          {d.count}
+        </p>
+        <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+          in {d.games} game{d.games === 1 ? '' : 's'}
+          {d.blunders > 0 && ` · ${d.blunders} blunder${d.blunders === 1 ? '' : 's'}`}
+        </p>
+      </div>
+      {nodes}
     </div>
   )
 }
@@ -374,8 +380,6 @@ function PunishmentSection({
     )
   }
 
-  const punishLabel = punish ? MOTIF_LABEL[punish] ?? punish.replace(/_/g, ' ') : null
-
   return (
     <section className="mt-10">
       {heading}
@@ -425,45 +429,21 @@ function PunishmentSection({
             motifs with at least 20. Pick a motif to see where you missed it.
           </p>
           <div>
-            {data.by_motif.map((r) => {
-              const label = MOTIF_LABEL[r.motif] ?? r.motif.replace(/_/g, ' ')
-              const isSelected = punish === r.motif
-              return (
-                <button
-                  key={r.motif}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => setPunish(isSelected ? null : r.motif)}
-                  className={`w-full grid grid-cols-[1fr_auto_auto] md:grid-cols-[1fr_140px_auto_auto] gap-3 items-center px-3 py-2 border-t text-left text-sm transition-colors ${
-                    isSelected ? '' : 'hover:bg-gray-700/50'
-                  }`}
-                  style={{
-                    borderColor: 'var(--border)',
-                    background: isSelected ? 'var(--bg-hover)' : undefined,
-                    boxShadow: isSelected ? 'inset 3px 0 0 var(--accent-bg)' : undefined,
-                  }}
-                >
-                  <span className="inline-flex items-center gap-2 min-w-0">
-                    <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: motifColor(r.motif) }} aria-hidden />
-                    <span className="truncate" style={{ color: motifColor(r.motif) }}>{label}</span>
-                  </span>
-                  <span className="hidden md:block"><OutcomeBar t={r} compact /></span>
-                  <span className="text-xs whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
-                    {r.punished}/{r.opportunities} punished · {r.partly} partly · {r.missed} missed
-                  </span>
-                  <span className="font-semibold w-12 text-right" style={{ color: 'var(--text-primary)' }}>
-                    {shareText(r.punished_share)}
-                  </span>
-                </button>
-              )
-            })}
+            {data.by_motif.map((r) => (
+              <PunishMotifRow
+                key={r.motif}
+                r={r}
+                isSelected={punish === r.motif}
+                onToggle={() => setPunish(punish === r.motif ? null : r.motif)}
+              />
+            ))}
           </div>
         </div>
       )}
 
       <div className="flex items-center gap-3 mb-2 flex-wrap">
         <h3 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
-          Missed opportunities{punishLabel ? `: ${punishLabel}` : ''}
+          Missed opportunities{punish && <>: <MotifName motif={punish} /></>}
         </h3>
         {punish && (
           <button
@@ -482,7 +462,7 @@ function PunishmentSection({
       {data.examples.length === 0 ? (
         <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
           {punish
-            ? `No missed opportunities with ${punishLabel} in this range.`
+            ? <>No missed opportunities with <MotifName motif={punish}>{motifInSentence(punish)}</MotifName> in this range.</>
             : 'No missed opportunities in this range: you answered every opponent error at least partly.'}
         </p>
       ) : (
@@ -560,8 +540,62 @@ function TallyTable({
   )
 }
 
-/** A missed opportunity, opening at the position you faced (after the opponent's error). */
+// A motif row of "By motif in the punishing line": the whole row is the
+// button, so its explanation comes from useMotifHostTip (hovering the row or
+// keyboard focus on it shows it next to the name; the button is described by
+// it), not from a control inside the button.
+function PunishMotifRow({
+  r,
+  isSelected,
+  onToggle,
+}: {
+  r: PunishTally & { motif: string }
+  isSelected: boolean
+  onToggle: () => void
+}) {
+  const { hostProps, anchorRef, nodes } = useMotifHostTip([r.motif], { hoverHost: true })
+  return (
+    <button
+      type="button"
+      aria-pressed={isSelected}
+      onClick={onToggle}
+      className={`w-full grid grid-cols-[1fr_auto_auto] md:grid-cols-[1fr_140px_auto_auto] gap-3 items-center px-3 py-2 border-t text-left text-sm transition-colors ${
+        isSelected ? '' : 'hover:bg-gray-700/50'
+      }`}
+      style={{
+        borderColor: 'var(--border)',
+        background: isSelected ? 'var(--bg-hover)' : undefined,
+        boxShadow: isSelected ? 'inset 3px 0 0 var(--accent-bg)' : undefined,
+      }}
+      {...hostProps}
+    >
+      <span className="inline-flex items-center gap-2 min-w-0">
+        <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: motifColor(r.motif) }} aria-hidden />
+        <span ref={anchorRef} className={`truncate ${nodes ? DOTTED : ''}`} style={{ color: motifColor(r.motif) }}>
+          {motifLabel(r.motif)}
+        </span>
+      </span>
+      <span className="hidden md:block"><OutcomeBar t={r} compact /></span>
+      <span className="text-xs whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
+        {r.punished}/{r.opportunities} punished · {r.partly} partly · {r.missed} missed
+      </span>
+      <span className="font-semibold w-12 text-right" style={{ color: 'var(--text-primary)' }}>
+        {shareText(r.punished_share)}
+      </span>
+      {nodes}
+    </button>
+  )
+}
+
+/**
+ * A missed opportunity, opening at the position you faced (after the
+ * opponent's error). The motif names sit inside the link, so their
+ * explanation comes from useMotifHostTip: hovering the names or giving the
+ * link keyboard focus shows it, and the link is described by it. (`title=""`
+ * on the names keeps the link's own title from showing over it.)
+ */
 function PunishCard({ ex, from }: { ex: PunishExample; from: string }) {
+  const { hostProps, zoneProps, anchorRef, nodes } = useMotifHostTip(ex.motifs)
   return (
     <Link
       to={gameHref(ex.game_id, beforeMove(ex.ply))}
@@ -569,6 +603,7 @@ function PunishCard({ ex, from }: { ex: PunishExample; from: string }) {
       title="Opens at the position after your opponent's error"
       className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+      {...hostProps}
     >
       <div className="flex justify-between items-center gap-3">
         <div className="flex items-center gap-2 flex-wrap text-sm">
@@ -597,17 +632,20 @@ function PunishCard({ ex, from }: { ex: PunishExample; from: string }) {
           {ex.motifs.length > 0 && (
             <>
               {' · '}
-              {ex.motifs.map((m, i) => (
-                <span key={m} style={{ color: motifColor(m) }}>
-                  {i > 0 && ', '}
-                  {MOTIF_LABEL[m] ?? m.replace(/_/g, ' ')}
-                </span>
-              ))}
+              <span ref={anchorRef} title={nodes ? '' : undefined} {...zoneProps}>
+                {ex.motifs.map((m, i) => (
+                  <span key={m} style={{ color: motifColor(m) }}>
+                    {i > 0 && ', '}
+                    <span className={motifDescription(m) ? DOTTED : undefined}>{motifLabel(m)}</span>
+                  </span>
+                ))}
+              </span>
             </>
           )}
         </span>
         <span className="flex-shrink-0">{formatDate(ex.played_at)}</span>
       </div>
+      {nodes}
     </Link>
   )
 }

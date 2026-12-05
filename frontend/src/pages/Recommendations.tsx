@@ -20,6 +20,7 @@ import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { withScope } from '../lib/gameLinks'
 import { kindColor, tint } from '../lib/palette'
+import { useMotifHostTip } from '../lib/useMotifHostTip'
 
 const KIND_LABELS: Record<RecommendationKind, string> = {
   opening_leak: 'Opening',
@@ -235,6 +236,12 @@ function RecommendationCard({
   // Tentative items reuse the card but read quieter: dashed border, muted
   // badge, no rank and no trend chip.
   const color = kindColor(r.kind)
+  // A missed-tactic item names its motif in the title (backend text, inside
+  // the toggle button): hovering the title or keyboard focus on the button
+  // explains the motif, without a control inside the button.
+  const { hostProps, zoneProps, anchorRef, nodes } = useMotifHostTip(
+    r.kind === 'tactic_blindspot' ? [r.evidence.motif] : [],
+  )
   return (
     <div
       className={`rounded-lg border ${tentative ? 'border-dashed' : ''}`}
@@ -244,7 +251,13 @@ function RecommendationCard({
         opacity: tentative ? 0.85 : undefined,
       }}
     >
-      <button type="button" onClick={onToggle} aria-expanded={isOpen} className="w-full p-3 text-left flex items-start gap-3">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={isOpen}
+        className="w-full p-3 text-left flex items-start gap-3"
+        {...hostProps}
+      >
         <span
           className="mt-0.5 w-7 h-7 flex items-center justify-center rounded-full font-bold text-xs flex-shrink-0"
           style={
@@ -268,8 +281,10 @@ function RecommendationCard({
               {kindLabel(r.kind)}
             </span>
             <span
+              ref={anchorRef}
               className={tentative ? 'font-medium' : 'font-semibold'}
               style={{ color: tentative ? 'var(--text-secondary)' : 'var(--text-primary)' }}
+              {...zoneProps}
             >
               {r.title}
             </span>
@@ -285,6 +300,7 @@ function RecommendationCard({
         <span className="w-5 text-center self-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
           {isOpen ? '▴' : '▾'}
         </span>
+        {nodes}
       </button>
       {isOpen && <RecommendationDetail rec={r} />}
     </div>

@@ -1,77 +1,82 @@
-import { useState, useRef, useEffect, useId, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
+import TipBubble from './TipBubble'
+import { useTip } from '../lib/useTip'
 
 /**
- * Inline help icon. Hovering, focusing (keyboard) or clicking it shows a
+ * Inline help. Hovering, focusing (keyboard) or clicking it shows a
  * popover with the explanation; Escape, moving focus away or clicking
- * elsewhere hides it. The button is linked to the popover with
- * `aria-describedby`, so a screen reader reads the text when it is open.
+ * elsewhere hides it. The trigger is linked to the explanation with
+ * `aria-describedby`, so a screen reader reads it.
+ *
+ * Without `term` the trigger is a small "i" button. With `term` the trigger
+ * is that piece of text itself (a motif name, say): focusable with Tab,
+ * dotted underline, and the popover is a `TipBubble` (fixed position, kept
+ * inside the window, not clipped by a card or a `truncate` label). The text
+ * stays inline, so it wraps and truncates like the text around it.
  *
  * Don't put it inside another button or link (invalid HTML, and a click
  * would also trigger the outer element): lay the outer button over the
- * card instead, as Tactical Patterns and Rating Performance do.
+ * card instead, as Rating Performance does, or use `useMotifHostTip` for a
+ * motif name inside a button or link (the Tactical Patterns cards).
  */
 export default function InfoTip({
   children,
   label = 'More info',
+  term,
   side = 'top',
   align = 'center',
   wide = false,
 }: {
   children: ReactNode
   label?: string
+  /** The text to put the explanation on, instead of the "i" button. */
+  term?: ReactNode
   side?: 'top' | 'bottom'
   align?: 'center' | 'left' | 'right'
   wide?: boolean
 }) {
-  const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLSpanElement>(null)
-  const tipId = useId()
-  // When it was last opened. A click right after focus/hover opened it (the
-  // mouse-down that focuses the button) must not close it again at once.
-  const openedAt = useRef(0)
-  const show = () => {
-    if (!open) openedAt.current = Date.now()
-    setOpen(true)
-  }
-  const toggle = () => {
-    if (open && Date.now() - openedAt.current > 300) setOpen(false)
-    else show()
-  }
+  const { open, id, rootRef, show, hide, toggle } = useTip()
 
-  useEffect(() => {
-    const handler = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
-    }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [])
-
-  // Escape closes it wherever the focus is (also when it was opened by
-  // hovering), without reaching page-level key handlers.
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        setOpen(false)
-      }
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [open])
+  if (term !== undefined) {
+    return (
+      <>
+        <span
+          ref={rootRef}
+          tabIndex={0}
+          aria-describedby={id}
+          onClick={toggle}
+          onMouseEnter={show}
+          onMouseLeave={hide}
+          onFocus={show}
+          onBlur={hide}
+          className="underline decoration-dotted underline-offset-2 cursor-help rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--focus-ring)]"
+        >
+          {term}
+        </span>
+        <span id={id} hidden>
+          {children}
+        </span>
+        {open && (
+          <TipBubble anchorRef={rootRef} side={side} align={align} wide={wide}>
+            {children}
+          </TipBubble>
+        )}
+      </>
+    )
+  }
 
   return (
-    <span ref={ref} className="relative inline-block align-middle">
+    <span ref={rootRef} className="relative inline-block align-middle">
       <button
         type="button"
         aria-label={label}
         aria-expanded={open}
-        aria-describedby={open ? tipId : undefined}
+        aria-describedby={open ? id : undefined}
         onClick={toggle}
         onMouseEnter={show}
-        onMouseLeave={() => setOpen(false)}
+        onMouseLeave={hide}
         onFocus={show}
-        onBlur={() => setOpen(false)}
+        onBlur={hide}
         className="w-4 h-4 inline-flex items-center justify-center rounded-full text-[10px] font-bold border align-middle leading-none"
         style={{
           color: 'var(--text-secondary)',
@@ -83,7 +88,7 @@ export default function InfoTip({
       </button>
       {open && (
         <span
-          id={tipId}
+          id={id}
           role="tooltip"
           className={`absolute z-50 ${wide ? 'w-80' : 'w-64'} p-2.5 text-xs rounded-md border shadow-lg ${
             align === 'right' ? 'right-0' : align === 'left' ? 'left-0' : 'left-1/2 -translate-x-1/2'

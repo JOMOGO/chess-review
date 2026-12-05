@@ -22,6 +22,7 @@ import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLinks'
 import { MOTIFS, isMotif, motifLabel } from '../lib/motifs'
+import MotifName, { MotifExplanation } from '../components/MotifName'
 import { boardColor, motifColor, tint } from '../lib/palette'
 import { formatDate, formatDueIn, formatUserEval, timeClassLabel } from '../lib/format'
 
@@ -398,6 +399,7 @@ export default function Practice() {
             <select
               id="practice-motif"
               value={motif ?? ''}
+              aria-describedby={motif ? 'practice-motif-help' : undefined}
               onChange={(e) => setParam({ motif: e.target.value || null })}
               className={`px-2 py-1 text-sm rounded-md border ${FOCUS}`}
               style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
@@ -426,6 +428,13 @@ export default function Practice() {
               </span>
             )}
           </div>
+          {/* What the chosen motif means (a title on an <option> isn't
+              shown reliably). You picked it yourself, so it gives nothing away. */}
+          {motif && (
+            <p id="practice-motif-help" className="text-xs -mt-3 mb-5" style={{ color: 'var(--text-secondary)' }}>
+              <MotifExplanation motif={motif} />
+            </p>
+          )}
 
           <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
             <div className="min-w-0">
@@ -555,7 +564,11 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
             {available === daily.size ? 'Ten positions' : `${available} position${available === 1 ? '' : 's'}`}{' '}
             for today: first the ones due again (the ones you missed last time
             first), then new ones: up to half of the remaining places
-            {focus ? <> from <b style={{ color: 'var(--text-primary)' }}>{focus}</b></> : null}
+            {focus ? (
+              <> from <b style={{ color: 'var(--text-primary)' }}>
+                {daily.focus?.kind === 'motif' ? <MotifName motif={daily.focus.key} /> : focus}
+              </b></>
+            ) : null}
             {daily.focus?.basis === 'practice'
               ? ' (where you score lowest in practice)'
               : daily.focus?.basis === 'games' ? ' (where most of your errors are)' : ''},
@@ -1987,7 +2000,7 @@ function AfterPuzzle({
               className="text-xs px-2 py-0.5 rounded"
               style={{ color: motifColor(m), background: tint(motifColor(m), 15) }}
             >
-              {motifLabel(m)}
+              <MotifName motif={m} />
             </span>
           ))}
         </div>
@@ -2048,7 +2061,13 @@ function ProgressPanel({ playerId, queue }: { playerId: string; queue: PracticeQ
           </dl>
           <TallyList
             title="By motif"
-            rows={p.by_motif.map((r) => ({ key: r.motif, label: motifLabel(r.motif), color: motifColor(r.motif), t: r }))}
+            rows={p.by_motif.map((r) => ({
+              key: r.motif,
+              label: motifLabel(r.motif),
+              name: <MotifName motif={r.motif} />,
+              color: motifColor(r.motif),
+              t: r,
+            }))}
           />
           <TallyList
             title="By phase"
@@ -2074,7 +2093,8 @@ function TallyList({
   rows,
 }: {
   title: string
-  rows: { key: string; label: string; color?: string; t: PracticeTally }[]
+  /** `name`, when given, is shown instead of `label` (a motif name with its explanation). */
+  rows: { key: string; label: string; name?: ReactNode; color?: string; t: PracticeTally }[]
 }) {
   if (rows.length === 0) return null
   return (
@@ -2083,7 +2103,8 @@ function TallyList({
       <ul className="space-y-0.5">
         {rows.map((r) => (
           <li key={r.key} className="flex justify-between gap-2">
-            <span className="truncate" style={{ color: r.color ?? 'var(--text-primary)' }}>{r.label}</span>
+            {/* p-1 -m-1: room inside the truncation for the focus ring of a motif name. */}
+            <span className="truncate p-1 -m-1" style={{ color: r.color ?? 'var(--text-primary)' }}>{r.name ?? r.label}</span>
             <span className="whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
               {r.t.attempts} attempt{r.t.attempts === 1 ? '' : 's'}
               <b className="ml-2 inline-block w-10 text-right" style={{ color: 'var(--text-primary)' }}>

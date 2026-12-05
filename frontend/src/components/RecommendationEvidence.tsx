@@ -7,6 +7,8 @@ import type {
   TentativeEvidence,
 } from '../api/client'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
+import { motifInSentence } from '../lib/motifs'
+import MotifName from './MotifName'
 
 // The evidence behind a recommendation in plain words: the two or three
 // numbers it rests on, the number of games, and example games that open on
@@ -18,19 +20,6 @@ const one = (x: number) => (Math.round(x * 10) / 10).toLocaleString()
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`
 const lc = (s: string) => s.charAt(0).toLowerCase() + s.slice(1)
 
-const MOTIF_LABEL: Record<string, string> = {
-  fork: 'forks',
-  pin: 'pins',
-  skewer: 'skewers',
-  discovered_attack: 'discovered attacks',
-  removal_of_defender: 'defender removals',
-  back_rank_mate: 'back-rank mates',
-  smothered_mate: 'smothered mates',
-  trapped_piece: 'trapped pieces',
-  deflection: 'deflections',
-  pawn_promotion: 'promotions',
-}
-const motifLabel = (m: string) => MOTIF_LABEL[m] ?? m.replace(/_/g, ' ')
 
 export default function RecommendationEvidence({ rec }: { rec: Recommendation }) {
   const tentative = (rec.evidence as { tentative?: TentativeEvidence } | undefined)?.tentative
@@ -177,11 +166,12 @@ function KindEvidence({ rec }: { rec: Recommendation }) {
     case 'tactic_blindspot': {
       const e = rec.evidence
       if (e.tested && e.opportunities != null && e.found != null && e.found_rate != null) {
-        const label = motifLabel(e.motif)
+        const label = motifInSentence(e.motif)
         return (
           <>
             <p>
-              When an opponent&apos;s error left {label} on the board, you punished it{' '}
+              When an opponent&apos;s error left <MotifName motif={e.motif}>{label}</MotifName> on
+              the board, you punished it{' '}
               <b>{e.found} of {plural(e.opportunities, 'time')}</b> ({pct(e.found_rate)}
               {e.found_rate_ci && `, plausible range ${range(e.found_rate_ci)}`}), against{' '}
               <b>{e.other_found_rate != null ? pct(e.other_found_rate) : '?'}</b> in your other
@@ -203,13 +193,23 @@ function KindEvidence({ rec }: { rec: Recommendation }) {
       return (
         <>
           <p>
-            {motifLabel(e.motif).replace(/^./, (c) => c.toUpperCase())} were on the board in{' '}
+            <MotifName motif={e.motif}>{motifInSentence(e.motif).replace(/^./, (c) => c.toUpperCase())}</MotifName>{' '}
+            were on the board in{' '}
             <b>{e.moves} of your {e.total_missed_tactic_moves}</b> missed-tactic moves (
             {pct(e.share_of_missed_tactic_moves)}), in {plural(e.games_affected, 'game')}; on average
             they cost {one(e.avg_cp_loss)} cp.
           </p>
           {rest.length > 0 && (
-            <p>Next: {rest.map(([m, n]) => `${motifLabel(m)} ${n}`).join(', ')}.</p>
+            <p>
+              Next:{' '}
+              {rest.map(([m, n], i) => (
+                <span key={m}>
+                  {i > 0 && ', '}
+                  <MotifName motif={m}>{motifInSentence(m)}</MotifName> {n}
+                </span>
+              ))}
+              .
+            </p>
           )}
         </>
       )

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useId } from 'react'
+import { useState, useRef, useEffect, useMemo, useId, type ReactNode } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
 import GameRow from '../components/GameRow'
@@ -8,6 +8,8 @@ import {
   listGames, TERMINATIONS, type GameListParams, type Termination, type TimeRange,
 } from '../api/client'
 import QueryError from '../components/QueryError'
+import MotifName from '../components/MotifName'
+import { motifInSentence } from '../lib/motifs'
 import { rangeToPlayedFrom } from '../lib/timeRange'
 import { terminationLabel } from '../lib/format'
 
@@ -333,9 +335,11 @@ export default function GameList() {
           )}
           {motif && (
             <FilterChip
-              label={`Missed tactic: ${motif.replace(/_/g, ' ')}`}
+              label={`Missed tactic: ${motifInSentence(motif)}`}
               onClear={() => { setMotif(''); resetPage() }}
-            />
+            >
+              Missed tactic: <MotifName motif={motif}>{motifInSentence(motif)}</MotifName>
+            </FilterChip>
           )}
           {position && (
             <FilterChip
@@ -533,13 +537,20 @@ export default function GameList() {
   )
 }
 
-function FilterChip({ label, title, onClear }: { label: string; title?: string; onClear: () => void }) {
+// `children`, when given, is shown instead of `label` (a motif name with its
+// explanation); `label` stays the plain text for the remove button's name.
+function FilterChip({ label, title, onClear, children }: {
+  label: string
+  title?: string
+  onClear: () => void
+  children?: ReactNode
+}) {
   return (
     <span
       className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border bg-indigo-600/20 border-indigo-500 text-indigo-300"
       title={title}
     >
-      {label}
+      <span>{children ?? label}</span>
       <button onClick={onClear} className="ml-0.5 hover:text-white" title="Remove this filter" aria-label={`Remove filter: ${label}`}>
         ✕
       </button>
