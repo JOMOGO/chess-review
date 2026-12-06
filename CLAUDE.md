@@ -73,6 +73,12 @@ python build.py --smoke                 # also starts the packaged app against a
 - A script that imports app code must redirect the database URL **and** the app-data dir first, or it writes into the owner's real log file.
 - The interface is in English.
 
+### Several agents at once
+
+- Split work so that no two agents change the same file. A backend part and a frontend part can run side by side; two parts that both touch the analysis tasks, the startup or one page cannot, and run one after the other.
+- Heavy runs stay one at a time on this PC: `pytest`, `npm run build`, `npm run lint`, a measurement with Stockfish, a PyInstaller build. Either one coordinating agent directs the others and is the only one that builds and tests, or every agent takes a shared lock before a heavy run and releases it right after.
+- An agent that hands work to a helper reads the result itself before reporting it.
+
 ## Documentation that goes with a change
 
 - **Keep `README.md` up to date.** Whenever a change affects what the README describes (what the app shows, its pages and features, the sources it imports from, how to install, build, test or configure it, requirements, the engine version), update the README in the same piece of work. The README describes the app as it is now, for someone who has never seen it; it is not a list of changes.
