@@ -144,15 +144,49 @@ export function formatSpent(ms: number): string {
   return formatClock(ms)
 }
 
-/** A date for an example card; empty when unknown. */
-export function formatDate(iso: string | null | undefined): string {
-  return iso ? new Date(iso).toLocaleDateString() : ''
+const TIME_ZONE_RE = /([zZ]|[+-]\d{2}:?\d{2})$/
+const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+
+/**
+ * A timestamp from the backend as a Date. The backend stores every moment
+ * in UTC, but SQLite hands it back without a time zone
+ * ("2026-06-05T23:30:00"), and `new Date()` would read that as local time
+ * (a game played just after midnight would show the day before). A value
+ * without a zone is therefore read as UTC. A day alone ("2026-06-05") is
+ * that day in the PC's own calendar.
+ */
+export function parseTimestamp(value: string): Date {
+  const day = DAY_RE.exec(value)
+  if (day) return new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3]))
+  return new Date(TIME_ZONE_RE.test(value) ? value : `${value}Z`)
 }
 
-/** When something comes up: "in 8 minutes (5 Dec 2026, 14:32)". `now` is
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function toDate(value: string | Date | null | undefined): Date | null {
+  if (!value) return null
+  const d = typeof value === 'string' ? parseTimestamp(value) : value
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+/** A date as dd-mm-yyyy ("05-06-2026"), in the PC's local time, whatever the
+ * language of the window; empty when unknown. */
+export function formatDate(value: string | Date | null | undefined): string {
+  const d = toDate(value)
+  return d ? `${pad2(d.getDate())}-${pad2(d.getMonth() + 1)}-${d.getFullYear()}` : ''
+}
+
+/** A date with its time as dd-mm-yyyy hh:mm ("05-06-2026 14:32", 24-hour
+ * clock), in the PC's local time; empty when unknown. */
+export function formatDateTime(value: string | Date | null | undefined): string {
+  const d = toDate(value)
+  return d ? `${formatDate(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ''
+}
+
+/** When something comes up: "in 8 minutes (05-12-2026 14:32)". `now` is
  * when the answer it comes from was fetched (Practice). */
 export function formatDueIn(iso: string, now: number): string {
-  const due = new Date(iso)
+  const due = parseTimestamp(iso)
   const minutes = Math.round((due.getTime() - now) / 60_000)
   const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
   let rel: string
@@ -160,7 +194,6 @@ export function formatDueIn(iso: string, now: number): string {
   else if (minutes < 60) rel = rtf.format(minutes, 'minute')
   else if (minutes < 48 * 60) rel = rtf.format(Math.round(minutes / 60), 'hour')
   else rel = rtf.format(Math.round(minutes / 1440), 'day')
-  const abs = due.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
-  return `${rel} (${abs})`
+  return `${rel} (${formatDateTime(due)})`
 }
 

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import ClassificationBadge from './ClassificationBadge'
 import ResultBadge from './ResultBadge'
+import { formatDate } from '../lib/format'
 
 export interface ExampleMove {
   ply: number
@@ -42,7 +43,7 @@ export default function ExampleCard({
   extra?: ReactNode
   title?: string
 }) {
-  const date = ex.played_at ? new Date(ex.played_at).toLocaleDateString() : ''
+  const date = formatDate(ex.played_at)
   if (variant === 'compact') {
     return (
       <Link

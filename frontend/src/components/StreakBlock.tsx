@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react'
 import { Check, Flame, Minus } from 'lucide-react'
 import type { PracticeDaily, PracticeDayState } from '../api/client'
-import { formatDueIn } from '../lib/format'
+import { formatDate, formatDueIn } from '../lib/format'
 import InfoTip from './InfoTip'
 
 // The streak of Today's 10 (days in a row the daily set counted), on the
@@ -110,7 +110,8 @@ function DayMark({ day, state, today, small }: {
   } else {
     style = { boxShadow: 'inset 0 0 0 1px var(--border)' }
   }
-  const label = `${today ? `Today (${name})` : name}: ${STATE_TEXT[state]}`
+  const date = `${name} ${formatDate(day)}`
+  const label = `${today ? `Today (${date})` : date}: ${STATE_TEXT[state]}`
   return (
     <li className="flex flex-col items-center gap-0.5" title={label}>
       <span aria-hidden className={`${size} rounded-full inline-flex items-center justify-center`}

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { colorIcon } from '../lib/format'
+import { colorIcon, formatDate } from '../lib/format'
 import ResultBadge from './ResultBadge'
 
 /**
@@ -47,7 +47,7 @@ export default function GameRow({
    * link to the game at its source). */
   external?: ReactNode
 }) {
-  const date = new Date(playedAt).toLocaleDateString()
+  const date = formatDate(playedAt)
   if (variant === 'compact') {
     return (
       <Link

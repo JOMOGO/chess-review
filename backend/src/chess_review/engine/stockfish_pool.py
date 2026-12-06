@@ -57,6 +57,11 @@ def _detect_total_ram_mb() -> int | None:
         return None
 
 
+def total_ram_mb() -> int | None:
+    """Total physical RAM in MB, or None when it can't be read."""
+    return _detect_total_ram_mb()
+
+
 # Per-engine Hash bounds (MB) for ``auto_hash_mb``. The upper bound keeps a
 # workstation from handing gigabytes to one single-threaded engine; the lower
 # bound is small on purpose, so the total never exceeds the RAM share (a
@@ -587,6 +592,26 @@ class StockfishPool:
     @property
     def pool_size(self) -> int:
         return self._pool_size
+
+    @property
+    def engine_count(self) -> int:
+        """Engines of the pool that are running now (fewer than
+        ``pool_size`` when one could not be started or replaced)."""
+        return len(self._engines)
+
+    @property
+    def hash_mb(self) -> int:
+        """Hash (MB) of each pool engine."""
+        return self._hash_mb
+
+    async def wait_interactive_idle(self, timeout: float) -> None:
+        """Wait (up to ``timeout`` s) until no live-analysis search runs on
+        the interactive engine, so ``stop`` doesn't cut one off."""
+        try:
+            await asyncio.wait_for(self._interactive_lock.acquire(), timeout)
+        except TimeoutError:
+            return
+        self._interactive_lock.release()
 
     async def acquire(self) -> chess.engine.UciProtocol | None:
         """Reserve one engine for an extended series of analyses (e.g., a whole

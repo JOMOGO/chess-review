@@ -1,7 +1,9 @@
 import { useEffect, useState, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { cancelImport, getImportStatus, getHealth, isFinalJobStatus, retryEngine, startImport } from '../api/client'
-import type { ImportStatus } from '../api/client'
+import {
+  cancelImport, getImportStatus, getHealth, isFinalJobStatus, retryEngine, startImport, startReanalysis,
+} from '../api/client'
+import type { ImportStatus, ReanalysisMode } from '../api/client'
 import {
   getStoredImport, getStoredPlayer, setStoredImport, onImportChanged, isToastVisible, setToastVisible,
   suppressAutoImport,
@@ -39,6 +41,7 @@ function isQuietAutoImport(stored: { auto?: boolean }, s: ImportStatus): boolean
 interface FinishedJob {
   playerId: string
   full: boolean
+  reanalysis?: ReanalysisMode
   status: ImportStatus
 }
 
@@ -75,7 +78,7 @@ export default function ImportToast() {
     // final status (that would end the new one immediately).
     queryKey: ['importStatus', stored?.playerId, stored?.jobId],
     queryFn: async () => {
-      const { playerId, jobId, full = false } = stored!
+      const { playerId, jobId, full = false, reanalysis } = stored!
       const s = await getImportStatus(playerId)
       // A newer job was stored while this request was in flight (e.g. the
       // on-open import replacing a leftover entry): leave it alone.
@@ -85,7 +88,7 @@ export default function ImportToast() {
       // and Force import are never blocked by a finished job. A failure or a
       // warning pops the toast open even if it was minimized.
       if (s && isFinalJobStatus(s.status)) {
-        setFinished(isQuietAutoImport(stored!, s) ? null : { playerId, full, status: s })
+        setFinished(isQuietAutoImport(stored!, s) ? null : { playerId, full, reanalysis, status: s })
         setRetryError(null)
         setStoredImport(null)
         if (s.status === 'failed' || s.error) setToastVisible(true)
@@ -100,15 +103,18 @@ export default function ImportToast() {
   })
 
   // The one ongoing health poll of the app: every 10 s, every second while
-  // an engine retry is downloading/starting Stockfish.
+  // an engine retry is downloading/starting Stockfish or an update to a
+  // newer Stockfish is being installed.
   const healthQuery = useQuery({
     queryKey: ['health'],
     queryFn: getHealth,
     refetchInterval: (q) => {
       const e = q.state.data?.engine_state
-      return e === 'downloading' || e === 'starting' ? 1000 : 10000
+      return e === 'downloading' || e === 'starting' || q.state.data?.engine_updating ? 1000 : 10000
     },
   })
+  // A dismissed engine notice stays hidden until its text changes.
+  const [dismissedNotice, setDismissedNotice] = useState<string | null>(null)
   const [engineRetryError, setEngineRetryError] = useState<string | null>(null)
   const engineRetried = useRef(false)
   const retryEngineNow = () => {
@@ -192,12 +198,13 @@ export default function ImportToast() {
 
   const retry = () => {
     if (!finished) return
-    const { playerId, full } = finished
+    const { playerId, full, reanalysis } = finished
     setRetrying(true)
     setRetryError(null)
-    startImport(playerId, { full })
-      .then(({ job_id }) => setStoredImport({ playerId, jobId: job_id, full }))
-      .catch((e: unknown) => setRetryError(e instanceof Error ? e.message : 'Could not start the import'))
+    const start = reanalysis ? startReanalysis(playerId, reanalysis) : startImport(playerId, { full })
+    start
+      .then(({ job_id }) => setStoredImport({ playerId, jobId: job_id, full, reanalysis }))
+      .catch((e: unknown) => setRetryError(e instanceof Error ? e.message : 'Could not start it again'))
       .finally(() => setRetrying(false))
   }
 
@@ -270,8 +277,16 @@ export default function ImportToast() {
     : ''
 
   const engineOk = health?.engine && health.engine !== 'unavailable'
+  const engineUpdating = !!health?.engine_updating
   const engineBusy = health?.engine_state === 'downloading' || health?.engine_state === 'starting'
-  const engineLabel = engineOk
+    || engineUpdating
+  // A failed update to a newer Stockfish: the current engine keeps working.
+  const engineNotice = health?.engine_notice && health.engine_notice !== dismissedNotice
+    ? health.engine_notice
+    : null
+  const engineLabel = engineUpdating
+    ? 'Updating Stockfish…'
+    : engineOk
     ? health!.engine
     : health?.engine_state === 'downloading'
       ? 'Downloading Stockfish…'
@@ -280,27 +295,39 @@ export default function ImportToast() {
         : 'Engine unavailable'
 
   const result = !stored ? finished?.status : undefined
+  // A job that analyzes stored games (re-analysis, or games still without
+  // analysis after a restart): nothing is downloaded.
+  const jobKind = (stored ? status : result)?.kind
+  const isReanalysis = jobKind === 'reanalysis'
+  const noDownload = isReanalysis || jobKind === 'recovery'
 
   // Read out by screen readers when it changes: job started / finished /
   // failed / cancelled, engine problems. Never the counters, which change
   // every second. Always rendered, also while the toast is hidden.
   const announcement = result?.status === 'failed'
-    ? `Import failed. ${result.error ?? ''}`
+    ? `${isReanalysis ? 'Re-analysis' : 'Import'} failed. ${result.error ?? ''}`
     : result?.status === 'cancelled'
-      ? 'Analysis cancelled.'
+      ? (isReanalysis ? 'Re-analysis cancelled.' : 'Analysis cancelled.')
       : result?.status === 'done'
-        ? (result.total_games === 0 ? 'Up to date: no new games.' : 'Analysis complete.')
+        ? (isReanalysis
+          ? 'Re-analysis complete.'
+          : result.total_games === 0 ? 'Up to date: no new games.' : 'Analysis complete.')
         : stored
-          ? 'Importing and analyzing games.'
-          : health && !engineOk && !engineBusy
-            ? `Engine unavailable. ${health.engine_error ?? ''}`
-            : ''
+          ? (isReanalysis ? 'Re-analyzing games.' : 'Importing and analyzing games.')
+          : engineUpdating
+            ? 'Updating Stockfish.'
+            : health && !engineOk && !engineBusy
+              ? `Engine unavailable. ${health.engine_error ?? ''}`
+              : engineNotice
+                ? `Stockfish was not updated. ${engineNotice}`
+                : ''
   const live = (
     <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
   )
 
-  // Nothing to show
-  if (!stored && !finished && engineOk) return live
+  // Nothing to show. An engine that works hides the panel, unless an update
+  // is being installed or one failed (the notice stays until dismissed).
+  if (!stored && !finished && engineOk && !engineNotice && !engineUpdating) return live
   if (!stored && !finished && !health) return live
 
   // Minimized — don't render (navbar icon handles reopening)
@@ -317,7 +344,8 @@ export default function ImportToast() {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2 text-xs">
           <span className={`w-2 h-2 rounded-full ${
-            engineOk ? 'bg-green-500' : engineBusy ? 'bg-amber-400 animate-pulse' : 'bg-red-500'}`} />
+            engineUpdating ? 'bg-amber-400 animate-pulse'
+              : engineOk ? 'bg-green-500' : engineBusy ? 'bg-amber-400 animate-pulse' : 'bg-red-500'}`} />
           <span className="text-gray-400">{engineLabel}</span>
         </div>
         {stored && (
@@ -330,7 +358,33 @@ export default function ImportToast() {
             className="text-gray-500 hover:text-white text-xs" title="Dismiss"
             aria-label="Dismiss">✕</button>
         )}
+        {!stored && !result && engineNotice && (
+          <button type="button" onClick={() => setDismissedNotice(engineNotice)}
+            className="text-gray-500 hover:text-white text-xs" title="Dismiss"
+            aria-label="Dismiss the Stockfish notice">✕</button>
+        )}
       </div>
+
+      {/* An update to a newer Stockfish: being installed, or it failed while
+          the current engine keeps working (try again without restarting). */}
+      {engineUpdating && (
+        <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+          A newer Stockfish is downloaded once and tested. If that fails, the current engine keeps working.
+        </p>
+      )}
+      {engineOk && !engineUpdating && engineNotice && (
+        <div>
+          <p className="text-xs" style={{ color: 'var(--warning)' }}>⚠ {engineNotice}</p>
+          <button type="button" onClick={retryEngineNow}
+            className="mt-1.5 px-2 py-1 border border-gray-600 rounded text-xs text-gray-300
+                       hover:border-indigo-500 hover:text-white transition-colors">
+            ↻ Try again
+          </button>
+          {engineRetryError && (
+            <p className="text-[10px] mt-1" style={{ color: 'var(--text-danger)' }}>{engineRetryError}</p>
+          )}
+        </div>
+      )}
 
       {/* Engine missing: why, and a way to try again without restarting */}
       {health && !engineOk && !engineBusy && (
@@ -341,7 +395,7 @@ export default function ImportToast() {
           <p className="text-gray-500 text-[11px] mt-0.5">
             Games can still be imported; they are analyzed once the engine works.
           </p>
-          <button onClick={retryEngineNow}
+          <button type="button" onClick={retryEngineNow}
             className="mt-1.5 px-2 py-1 border border-gray-600 rounded text-xs text-gray-300
                        hover:border-indigo-500 hover:text-white transition-colors">
             ↻ Try again
@@ -362,16 +416,25 @@ export default function ImportToast() {
       {/* Active job */}
       {isActive && (
         <>
-          {/* Step 1: Download games from the player's source */}
-          <StepBlock
-            icon="♟"
-            title="Download games"
-            subtitle={source ? `Fetching from ${source}` : 'Fetching games'}
-            current={status!.imported_games}
-            total={status!.total_games}
-            active={!!importing}
-            done={!importing}
-          />
+          {/* Step 1: Download games from the player's source (not for a job
+              that only analyzes stored games) */}
+          {noDownload ? (
+            <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
+              {isReanalysis
+                ? `Re-analyzing ${status!.total_games.toLocaleString()} game${status!.total_games === 1 ? '' : 's'} with the current settings`
+                : `Analyzing ${status!.total_games.toLocaleString()} game${status!.total_games === 1 ? '' : 's'} left from last time`}
+            </p>
+          ) : (
+            <StepBlock
+              icon="♟"
+              title="Download games"
+              subtitle={source ? `Fetching from ${source}` : 'Fetching games'}
+              current={status!.imported_games}
+              total={status!.total_games}
+              active={!!importing}
+              done={!importing}
+            />
+          )}
 
           {/* Step 2: Stockfish analysis (runs concurrently).
               Once every imported game has entered analysis, switch to a
@@ -470,8 +533,9 @@ export default function ImportToast() {
           {confirmCancel ? (
             <div className="rounded border p-2 text-xs" style={{ borderColor: 'var(--border)' }}>
               <p style={{ color: 'var(--text-secondary)' }}>
-                Stop the import and analysis? Games that are finished stay analyzed;
-                the rest is analyzed the next time Chess Review starts.
+                {isReanalysis
+                  ? 'Stop the re-analysis? Games that are finished keep their new analysis; the others keep their previous one.'
+                  : 'Stop the import and analysis? Games that are finished stay analyzed; the rest is analyzed the next time Chess Review starts.'}
               </p>
               <div className="mt-1.5 flex gap-2">
                 <button type="button" onClick={cancelNow} disabled={cancelling}
@@ -502,7 +566,7 @@ export default function ImportToast() {
 
       {result?.status === 'failed' && (
         <div>
-          <p className="text-red-400 text-xs">✕ {result.error || 'Import failed.'}</p>
+          <p className="text-red-400 text-xs">✕ {result.error || (isReanalysis ? 'Re-analysis failed.' : 'Import failed.')}</p>
           <button onClick={retry} disabled={retrying}
             className="mt-1.5 px-2 py-1 border border-gray-600 rounded text-xs text-gray-300
                        hover:border-indigo-500 hover:text-white disabled:opacity-40 transition-colors">
@@ -521,9 +585,11 @@ export default function ImportToast() {
           </div>
           <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
             {result.analyzed_games > 0
-              ? `${result.analyzed_games} game${result.analyzed_games === 1 ? '' : 's'} analyzed before stopping. `
+              ? `${result.analyzed_games} game${result.analyzed_games === 1 ? '' : 's'} ${isReanalysis ? 're-analyzed' : 'analyzed'} before stopping. `
               : ''}
-            The games that are left are analyzed the next time you start Chess Review.
+            {isReanalysis
+              ? 'The other games keep their previous analysis; start the re-analysis again on the Settings page to continue.'
+              : 'The games that are left are analyzed the next time you start Chess Review.'}
           </p>
         </div>
       )}
@@ -533,7 +599,11 @@ export default function ImportToast() {
           className="border rounded p-2"
           style={{ background: tint('var(--success)', 10), borderColor: tint('var(--success)', 30), color: 'var(--success)' }}
         >
-          {result.total_games === 0 ? (
+          {result.total_games === 0 && isReanalysis ? (
+            <div className="flex items-center gap-1.5 text-sm font-medium">
+              <span aria-hidden>✓</span> Nothing to re-analyze
+            </div>
+          ) : result.total_games === 0 ? (
             <>
               <div className="flex items-center gap-1.5 text-sm font-medium">
                 <span aria-hidden>✓</span> Up to date
@@ -543,7 +613,7 @@ export default function ImportToast() {
           ) : (
             <>
               <div className="flex items-center gap-1.5 text-sm font-medium">
-                <span aria-hidden>✓</span> Analysis complete
+                <span aria-hidden>✓</span> {isReanalysis ? 'Re-analysis complete' : 'Analysis complete'}
               </div>
               <p className="text-xs mt-0.5">
                 {result.imported_games} games · {result.analyzed_positions.toLocaleString()} positions

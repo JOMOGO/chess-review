@@ -117,6 +117,8 @@ class ImportStatusResponse(BaseModel):
     error: str | None
     started_at: datetime
     completed_at: datetime | None
+    # import | recovery | reanalysis (NULL on old rows: an import).
+    kind: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -138,6 +140,52 @@ class SettingItem(BaseModel):
     maximum: int | None = None
 
 
+class BenchmarkOut(BaseModel):
+    """The speed of this PC (``engine/pc_benchmark.py``)."""
+
+    engine: str
+    workers: int
+    hash_mb: int
+    # Nodes per second of one engine while all of them search / alone.
+    nps_all: int
+    nps_one: int
+    measured_at: datetime
+    seconds: float
+    # Measured with another engine, number of engines or Hash size than
+    # the app runs now (a new measurement follows when it can).
+    stale: bool
+
+
+class EstimateOut(BaseModel):
+    """How long analysis with one setting takes on this PC."""
+
+    seconds_per_game: float
+    seconds_per_100: float
+    seconds_per_deep_position: float
+    deep_positions_per_game: float
+
+
+class ProfileOut(BaseModel):
+    key: str
+    label: str
+    inventory_depth: int
+    deep_depth: int
+    deep_nodes: int
+    deep_max_positions: int
+    summary: str
+    # None until this PC has been measured.
+    estimate: EstimateOut | None = None
+
+
+class WorkModelOut(BaseModel):
+    positions_per_game: float
+    deep_positions_per_game: float
+    # "database" (the player's own analysed games) or "measurement".
+    positions_source: str
+    deep_source: str
+    games: int
+
+
 class SettingsResponse(BaseModel):
     version: str
     data_dir: str
@@ -146,10 +194,39 @@ class SettingsResponse(BaseModel):
     # migration go (db_backup.py); None for a database that is not a file.
     backup_dir: str | None
     cpu_count: int
-    # Stockfish engines this session was started with, and what "auto"
-    # (sf_workers = 0) means on this machine.
+    # Stockfish engines running now, and what "auto" (sf_workers = 0) means
+    # on this machine.
     workers_running: int
     workers_auto: int
+    # A saved worker count that waits for the running job (or engine
+    # update) to end; None when nothing waits.
+    workers_pending: int | None = None
+    # Why the last worker change could not be applied, if it failed.
+    workers_error: str | None = None
+    # Total RAM (MB, None when unknown), Hash per engine (MB) now, and
+    # whether that is sized automatically (CHESS_REVIEW_SF_HASH_MB unset).
+    ram_mb: int | None = None
+    hash_mb: int = 0
+    hash_auto: bool = True
+    # Hash per engine for every possible worker count (1..cpu_count), so
+    # the page can show the memory of a choice before it is saved.
+    hash_by_workers: dict[int, int] = {}
+    # UCI name of the running engine ("Stockfish 19"), None when none runs.
+    engine_name: str | None = None
+    engine_state: str = "pending"
+    engine_error: str | None = None
+    engine_updating: bool = False
+    engine_notice: str | None = None
+    benchmark: BenchmarkOut | None = None
+    # idle | running | busy (a job runs) | no_engine
+    benchmark_status: str = "idle"
+    benchmark_message: str | None = None
+    profiles: list[ProfileOut] = []
+    # The profile the saved values match, or "custom".
+    profile: str = "custom"
+    recommended: str | None = None
+    recommended_reason: str | None = None
+    work_model: WorkModelOut | None = None
     settings: dict[str, SettingItem]
 
 
@@ -167,6 +244,30 @@ class SettingsUpdate(BaseModel):
     deep_nodes: StrictInt | None = None
     # 0 = no cap.
     deep_max_positions: StrictInt | None = None
+
+
+class BenchmarkStartResponse(BaseModel):
+    # started | running | busy | no_engine
+    status: str
+    message: str | None = None
+
+
+class ReanalysisEstimate(BaseModel):
+    """``GET /api/players/{id}/reanalyze/estimate``."""
+
+    mode: str
+    games: int
+    # Of those, games whose deep-pass settings are not known (analysed
+    # before Chess Review recorded them).
+    unknown_settings: int
+    # Analysed games whose evals mostly come from another engine than the
+    # one running now (by its PositionEval name), and that engine's name.
+    other_engine_games: int
+    engine_label: str | None
+    inventory_searches: int
+    deep_searches: int
+    # None until this PC has been measured.
+    seconds: float | None
 
 
 class OpenPathRequest(BaseModel):

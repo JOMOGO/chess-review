@@ -322,7 +322,7 @@ async def test_skipped_month_is_reported_and_retried_next_time(
         stored = await s.get(ImportJob, job.id)
         assert stored is not None
         assert stored.status == "done"
-        assert stored.error is not None and "2026/04" in stored.error
+        assert stored.error is not None and "04-2026" in stored.error
         assert stored.imported_games == 2
         stored_player = await s.get(Player, player.id)
         assert stored_player is not None and stored_player.last_imported_at is not None

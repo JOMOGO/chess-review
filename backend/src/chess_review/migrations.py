@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, TypeVar
 
@@ -47,6 +48,7 @@ from chess_review.engine.scores import TB_WIN_CP
 from chess_review.ingestion.termination import UNKNOWN as TERMINATION_UNKNOWN
 from chess_review.ingestion.termination import termination_from_pgn
 from chess_review.models import (
+    AppSetting,
     EndgameReach,
     Game,
     GameMove,
@@ -1181,6 +1183,176 @@ async def _step18_reclassify_castling_best_moves(conn: AsyncConnection) -> str:
     return f"{reclassified} game(s) re-classified, {moves_changed} move(s) changed, {len(reset)} reset"
 
 
+# --- step 19 -------------------------------------------------------------------
+
+# Literal definitions (never user input), matching the ``Game.analysis_*``
+# columns and ``ImportJob.kind``.
+_STEP19_GAME_COLUMNS = (
+    ("analysis_engine", "TEXT"),
+    ("analysis_inventory_depth", "INTEGER"),
+    ("analysis_deep_depth", "INTEGER"),
+    ("analysis_deep_nodes", "BIGINT"),
+    ("analysis_deep_max_positions", "INTEGER"),
+    ("analysis_deep_wanted", "INTEGER"),
+)
+_STEP19_JOB_COLUMNS = (("kind", "TEXT"),)
+# Eval sources that are not a local engine search: their depth says nothing
+# about the settings a game was analysed with. Same names as
+# ``engine/stockfish_pool.py::_RESERVED_EVAL_ENGINES``.
+_NON_ENGINE_EVALS = ("terminal", "lichess-cloud", "lichess-tablebase", "forced-move")
+_EXACT_DEPTH = 254
+_STEP19_WRITE_BATCH = 500
+
+
+async def _add_columns(
+    conn: AsyncConnection, table: str, columns: Sequence[tuple[str, str]],
+) -> int | None:
+    """Add the columns ``table`` lacks; None when the table doesn't exist.
+    ``table`` and the definitions are literals from this module."""
+    present = {r[1] for r in (await conn.execute(text(f"PRAGMA table_info({table})"))).all()}
+    if not present:
+        return None
+    added = 0
+    for name, definition in columns:
+        if name not in present:
+            await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}"))
+            added += 1
+    return added
+
+
+async def _step19_record_analysis_settings(conn: AsyncConnection) -> str:
+    """Add the columns that record what a game's analysis was made with
+    (``Game.analysis_*``) and what a job does (``ImportJob.kind``).
+
+    For games that are already analysed, two of them can be read off the
+    stored evals: per position the shallowest row of a local engine search
+    (not the cloud, the tablebase or a checkmate), which is its inventory
+    search (a deep-pass position has a deeper row besides), then per game
+    the engine that gave most of those rows and their most common depth:
+    the inventory depth the game was analysed with. The deep-pass limits
+    and the number of critical
+    positions are not visible in the evals; they stay NULL ("not known")
+    until the game is analysed again. Notes, bookmarks, practice data and
+    the classification are not touched.
+    """
+    games_added = await _add_columns(conn, "games", _STEP19_GAME_COLUMNS)
+    jobs_added = await _add_columns(conn, "import_jobs", _STEP19_JOB_COLUMNS)
+    if games_added is None:
+        return "no games table"
+
+    # Shallowest local-engine row per position (its inventory search; a
+    # deep-pass position has a deeper row besides). SQLite returns the bare
+    # ``engine`` column from the row that holds the MIN(depth).
+    best: dict[uuid.UUID, tuple[int, str]] = {}
+    rows = await conn.stream(
+        select(PositionEval.position_id, PositionEval.engine, func.min(PositionEval.depth))
+        .where(
+            PositionEval.engine.notin_(_NON_ENGINE_EVALS),
+            PositionEval.depth < _EXACT_DEPTH,
+            or_(PositionEval.eval_cp.isnot(None), PositionEval.eval_mate.isnot(None)),
+        )
+        .group_by(PositionEval.position_id)
+    )
+    async for pid, engine_name, depth in rows:
+        best[pid] = (int(depth), str(engine_name))
+
+    moves = await conn.stream(
+        select(GameMove.game_id, GameMove.position_before_id, GameMove.position_after_id)
+        .join(Game, Game.id == GameMove.game_id)
+        .where(
+            Game.analyzed_at.isnot(None),
+            Game.analysis_engine.is_(None),
+            Game.analysis_inventory_depth.is_(None),
+        )
+        .order_by(GameMove.game_id)
+    )
+    # Rows are written after the read has finished (writing to ``games``
+    # while a SELECT that filters on it is still open is undefined in SQLite).
+    pending: list[dict[str, Any]] = []
+    current: uuid.UUID | None = None
+    positions: set[uuid.UUID] = set()
+
+    def derive(gid: uuid.UUID, pids: set[uuid.UUID]) -> dict[str, Any] | None:
+        found = [best[p] for p in pids if p in best]
+        if not found:
+            return None
+        engines: dict[str, int] = {}
+        depths: dict[int, int] = {}
+        for depth, name in found:
+            engines[name] = engines.get(name, 0) + 1
+            depths[depth] = depths.get(depth, 0) + 1
+        engine_name = max(sorted(engines), key=lambda n: engines[n])
+        # The most common one (the deeper on a tie): a row left by another
+        # game with a lower setting doesn't decide it.
+        depth = max(sorted(depths), key=lambda d: depths[d])
+        return {"b_id": gid, "b_engine": engine_name, "b_depth": depth}
+
+    async for gid, before_id, after_id in moves:
+        if gid != current:
+            if current is not None:
+                row = derive(current, positions)
+                if row is not None:
+                    pending.append(row)
+            current, positions = gid, set()
+        positions.add(before_id)
+        positions.add(after_id)
+    if current is not None:
+        row = derive(current, positions)
+        if row is not None:
+            pending.append(row)
+    for batch in _chunks(pending, _STEP19_WRITE_BATCH):
+        await conn.execute(
+            update(Game).where(Game.id == bindparam("b_id")).values(
+                analysis_engine=bindparam("b_engine"),
+                analysis_inventory_depth=bindparam("b_depth"),
+            ),
+            list(batch),
+        )
+    filled = len(pending)
+    pinned = await _keep_previous_defaults(conn)
+    logger.info(
+        "Migration 19: added %d column(s) to games and %d to import_jobs; "
+        "engine and inventory depth read for %d analysed game(s)",
+        games_added, jobs_added or 0, filled,
+    )
+    summary = f"{games_added + (jobs_added or 0)} column(s) added, {filled} game(s) filled"
+    if pinned:
+        logger.info("Migration 19: kept the earlier defaults as saved settings: %s", pinned)
+        summary += f", earlier defaults kept: {', '.join(pinned)}"
+    return summary
+
+
+# The analysis defaults before the profiles (config.py has the "Balanced"
+# profile since migration 19). Literal values, never user input.
+_PREVIOUS_DEFAULTS = (("deep_depth", "25"), ("deep_nodes", "2000000"))
+
+
+async def _keep_previous_defaults(conn: AsyncConnection) -> list[str]:
+    """A database with analysed games was analysed with the earlier defaults
+    unless the user saved other values: save those defaults for the keys
+    that have no saved value, so updating the app doesn't change the
+    analysis setting by itself (the Settings page then shows them as
+    "Custom" next to the profiles). An environment variable still wins. A
+    new, empty database gets the new defaults. Returns the keys saved."""
+    if not (await conn.execute(text("PRAGMA table_info(app_settings)"))).all():
+        return []
+    analysed = (await conn.execute(
+        select(func.count()).select_from(Game).where(Game.analyzed_at.isnot(None))
+    )).scalar_one()
+    if not analysed:
+        return []
+    saved = set((await conn.execute(text("SELECT key FROM app_settings"))).scalars().all())
+    pinned: list[str] = []
+    for key, value in _PREVIOUS_DEFAULTS:
+        if key in saved:
+            continue
+        await conn.execute(
+            insert(AppSetting).values(key=key, value=value, updated_at=datetime.now(timezone.utc))
+        )
+        pinned.append(key)
+    return pinned
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1200,6 +1372,7 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (16, "add-practice-daily-items-table", _step16_add_practice_daily_items_table),
     (17, "add-practice-daily-no-set-table", _step17_add_practice_daily_no_set_table),
     (18, "reclassify-castling-best-moves", _step18_reclassify_castling_best_moves),
+    (19, "record-analysis-settings", _step19_record_analysis_settings),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

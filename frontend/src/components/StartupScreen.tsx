@@ -20,6 +20,12 @@ const STEPS: Record<Exclude<StartupPhase, 'ready' | 'error'>, { title: string; d
   },
 }
 
+// An older Stockfish is replaced by the release this version expects.
+const UPDATING = {
+  title: 'Updating Stockfish…',
+  detail: 'A newer Stockfish is downloaded once and tested. If that fails, the current engine keeps working.',
+}
+
 /**
  * Shown instead of the pages while the backend is still starting up
  * (database migrations, Stockfish download/start). Every data request
@@ -46,7 +52,9 @@ export default function StartupScreen({ health, unreachable }: {
     )
   }
 
-  const step = health && health.startup !== 'ready'
+  const step = health && health.startup === 'downloading_engine' && health.engine_updating
+    ? UPDATING
+    : health && health.startup !== 'ready'
     ? STEPS[health.startup]
     : unreachable
       ? { title: 'Connecting…', detail: 'Waiting for the app to respond.' }

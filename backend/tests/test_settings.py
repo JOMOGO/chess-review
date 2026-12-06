@@ -143,7 +143,7 @@ async def test_get_settings(http: httpx.AsyncClient) -> None:
     assert body["cpu_count"] >= 1 and body["workers_auto"] >= 1
     items = body["settings"]
     assert set(items) == set(app_settings.SPECS)
-    assert items["deep_depth"]["default"] == 25 and items["inventory_depth"]["minimum"] == 8
+    assert items["deep_depth"]["default"] == 22 and items["inventory_depth"]["minimum"] == 8
     assert items["sf_workers"]["maximum"] == body["cpu_count"]
     # conftest sets CHESS_REVIEW_LICHESS_CLOUD_ENABLED, so it is fixed here.
     assert items["lichess_cloud_enabled"]["locked"] is True
@@ -162,14 +162,16 @@ async def test_saving_depth_applies_at_once_and_is_stored(http: httpx.AsyncClien
     assert await _stored() == {"inventory_depth": 16, "deep_depth": 24}
 
 
-async def test_workers_are_stored_but_only_used_after_restart(http: httpx.AsyncClient) -> None:
-    before = settings.sf_workers
+async def test_workers_are_stored_and_applied_to_the_settings(http: httpx.AsyncClient) -> None:
+    """The saved worker count is the live setting; without an engine pool
+    (this bare app) nothing else changes yet. Replacing a running pool is
+    tested in test_pc_speed.py."""
     resp = await http.put("/api/settings", json={"sf_workers": 1})
     assert resp.status_code == 200
     body = resp.json()
     assert body["settings"]["sf_workers"]["value"] == 1
     assert body["workers_running"] == 3
-    assert settings.sf_workers == before
+    assert settings.sf_workers == 1
     assert await _stored() == {"sf_workers": 1}
 
 

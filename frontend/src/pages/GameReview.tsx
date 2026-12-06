@@ -22,7 +22,7 @@ import SourceLink from '../components/SourceLink'
 import ClassificationBadge from '../components/ClassificationBadge'
 import { CLASS_DESCRIPTIONS, CLASS_ICONS, CLASS_ORDER } from '../lib/classification'
 import { boardColor, classChartColor, classColor, type BoardColor } from '../lib/palette'
-import { resultPhrase } from '../lib/format'
+import { resultPhrase, formatDate } from '../lib/format'
 
 const PHASE_COLORS: Record<string, string> = {
   opening: '#3b82f6',
@@ -664,7 +664,7 @@ export default function GameReview() {
           <span style={{ color: 'var(--text-muted)' }}>&middot;</span>
           <span className="whitespace-nowrap">{game.time_class} {game.time_control}</span>
           <span style={{ color: 'var(--text-muted)' }}>&middot;</span>
-          <span className="whitespace-nowrap">{new Date(game.played_at).toLocaleDateString()}</span>
+          <span className="whitespace-nowrap">{formatDate(game.played_at)}</span>
         </div>
         <ResultBadge result={game.user_result} variant="pill" className="text-sm font-medium whitespace-nowrap">
           {game.result} &middot; {resultPhrase(game.user_result)}

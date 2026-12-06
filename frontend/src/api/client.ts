@@ -519,6 +519,34 @@ export function updateSettings(changes: SettingsUpdate) {
   return request<AppSettings>('/settings', { method: 'PUT', body: JSON.stringify(changes) });
 }
 
+// How long analysis with these four values takes on this PC (null until
+// the PC has been measured).
+export function getSettingEstimate(values: {
+  inventory_depth: number; deep_depth: number; deep_nodes: number; deep_max_positions: number
+}) {
+  const q = new URLSearchParams(Object.entries(values).map(([k, v]) => [k, String(v)]));
+  return request<SettingEstimate | null>(`/settings/estimate?${q.toString()}`);
+}
+
+// Measure the speed of this PC again (in the background; follow
+// `benchmark_status` in the settings).
+export function startBenchmark() {
+  return request<{ status: string; message: string | null }>('/settings/benchmark', { method: 'POST' });
+}
+
+// How many games a re-analysis would take, and roughly how long.
+export function getReanalysisEstimate(playerId: string, mode: ReanalysisMode) {
+  return request<ReanalysisEstimate>(`/players/${playerId}/reanalyze/estimate?mode=${mode}`);
+}
+
+// Re-analyze the player's analyzed games with the current settings, or
+// returns the job already running for this player (`started: false`).
+export function startReanalysis(playerId: string, mode: ReanalysisMode) {
+  return request<{ job_id: string; started: boolean }>(
+    `/players/${playerId}/reanalyze?mode=${mode}`, { method: 'POST' },
+  );
+}
+
 // Opens the data folder, or shows the log file, in Windows Explorer.
 export function openSettingsPath(target: 'data_dir' | 'log_file') {
   return request<{ opened: string }>('/settings/open', {
@@ -563,6 +591,13 @@ export interface PlayerSummary {
 /** Final statuses are 'done', 'failed' and 'cancelled' (stopped by the user). */
 export type ImportJobStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
 
+/** What a job does; null on jobs from before this was recorded (an import). */
+export type ImportJobKind = 'import' | 'recovery' | 'reanalysis';
+
+/** Re-analysis: games analyzed with a lower setting than the current one
+ * (or an unknown one), or every analyzed game by the current engine. */
+export type ReanalysisMode = 'lower' | 'engine';
+
 export const FINAL_JOB_STATUSES: readonly string[] = ['done', 'failed', 'cancelled'];
 
 export function isFinalJobStatus(status: string | undefined): boolean {
@@ -587,6 +622,7 @@ export interface ImportStatus {
   error: string | null;
   started_at: string;
   completed_at: string | null;
+  kind: ImportJobKind | null;
 }
 
 export interface GameListParams {
@@ -1041,12 +1077,20 @@ export interface HealthStatus {
   startup_error: string | null;
   engine_state: EngineState;
   engine_error: string | null;
+  /** True while an older Stockfish is being replaced by the release the app
+   * expects (downloaded once and tested; at startup during 'downloading_engine'). */
+  engine_updating: boolean;
+  /** Why that replacement failed while the current engine keeps working;
+   * `retryEngine` tries again. */
+  engine_notice: string | null;
 }
 
 export interface EngineRetryResult {
   started: boolean;
   engine_state: EngineState;
   engine_error: string | null;
+  engine_updating: boolean;
+  engine_notice: string | null;
 }
 
 export interface UpdateCheck {
@@ -1646,6 +1690,44 @@ export interface SettingItem {
   maximum: number | null;
 }
 
+/** How fast Stockfish runs on this PC (nodes per second of one engine). */
+export interface PcBenchmark {
+  engine: string;
+  workers: number;
+  hash_mb: number;
+  /** With all engines searching at once (as during an analysis). */
+  nps_all: number;
+  /** One engine alone. */
+  nps_one: number;
+  measured_at: string;
+  seconds: number;
+  /** Measured with another engine, number of engines or Hash than now. */
+  stale: boolean;
+}
+
+export interface SettingEstimate {
+  seconds_per_game: number;
+  seconds_per_100: number;
+  /** One critical position (one deep search) on this PC. */
+  seconds_per_deep_position: number;
+  deep_positions_per_game: number;
+}
+
+export type ProfileKey = 'fast' | 'balanced' | 'thorough';
+
+export interface AnalysisProfile {
+  key: ProfileKey;
+  label: string;
+  inventory_depth: number;
+  deep_depth: number;
+  deep_nodes: number;
+  deep_max_positions: number;
+  /** One sentence: what this profile gives up or gains. */
+  summary: string;
+  /** null until this PC has been measured. */
+  estimate: SettingEstimate | null;
+}
+
 export interface AppSettings {
   version: string;
   data_dir: string;
@@ -1654,11 +1736,54 @@ export interface AppSettings {
    * update changes the database; null when the database is not a file. */
   backup_dir: string | null;
   cpu_count: number;
-  /** Stockfish engines running in this session. */
+  /** Stockfish engines running now. */
   workers_running: number;
   /** What "auto" (sf_workers = 0) means on this machine. */
   workers_auto: number;
+  /** A saved worker count waiting for the running job to end. */
+  workers_pending: number | null;
+  workers_error: string | null;
+  ram_mb: number | null;
+  /** Hash per engine (MB) now; sized automatically unless set by the environment. */
+  hash_mb: number;
+  hash_auto: boolean;
+  /** Hash per engine for each possible worker count (keys are counts). */
+  hash_by_workers: Record<string, number>;
+  engine_name: string | null;
+  engine_state: EngineState;
+  engine_error: string | null;
+  engine_updating: boolean;
+  engine_notice: string | null;
+  benchmark: PcBenchmark | null;
+  benchmark_status: 'idle' | 'running' | 'busy' | 'no_engine';
+  benchmark_message: string | null;
+  profiles: AnalysisProfile[];
+  /** The profile the saved values match, or 'custom'. */
+  profile: ProfileKey | 'custom';
+  recommended: ProfileKey | null;
+  recommended_reason: string | null;
+  work_model: {
+    positions_per_game: number;
+    deep_positions_per_game: number;
+    positions_source: 'database' | 'measurement';
+    deep_source: 'database' | 'measurement';
+    games: number;
+  } | null;
   settings: Record<SettingKey, SettingItem>;
+}
+
+export interface ReanalysisEstimate {
+  mode: ReanalysisMode;
+  games: number;
+  /** Games analyzed before Chess Review recorded the deep-pass settings. */
+  unknown_settings: number;
+  /** Analyzed games whose evals mostly come from another engine. */
+  other_engine_games: number;
+  engine_label: string | null;
+  inventory_searches: number;
+  deep_searches: number;
+  /** null until this PC has been measured. */
+  seconds: number | null;
 }
 
 export type SettingsUpdate = Partial<{

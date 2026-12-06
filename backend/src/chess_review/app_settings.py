@@ -17,8 +17,9 @@ When a change takes effect:
   per game by the analysis, so from the next game analyzed, also within a
   run that is going on;
 * Lichess cloud: read once per analysis run, so from the next run;
-* Stockfish workers: the engine pool and task queue are sized at startup,
-  so only after a restart.
+* Stockfish workers: the running pool is replaced by one of the new size
+  as soon as no import or analysis uses it (``engine_control.py``): at once
+  when nothing runs, otherwise when the job has finished.
 """
 
 from __future__ import annotations
@@ -68,10 +69,11 @@ SPECS: dict[str, SettingSpec] = {
     "deep_max_positions": SettingSpec("deep_max_positions", int, 0, DEEP_POSITIONS_MAX),
 }
 
-# Applied to ``config.settings`` as soon as they are saved. ``sf_workers``
-# is not: the running pool keeps its size until the app restarts.
+# Applied to ``config.settings`` as soon as they are saved (the pool follows
+# a new ``sf_workers`` when no job uses it, see ``engine_control.py``).
 LIVE_KEYS = frozenset({
     "inventory_depth", "deep_depth", "lichess_cloud_enabled", "deep_nodes", "deep_max_positions",
+    "sf_workers",
 })
 
 

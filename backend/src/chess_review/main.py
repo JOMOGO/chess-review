@@ -24,6 +24,7 @@ from chess_review.api.updates import router as updates_router
 from chess_review.config import settings
 from chess_review.db import Base, async_session, engine
 from chess_review.engine.stockfish_pool import StockfishPool
+from chess_review.engine_control import EngineControl
 from chess_review.schemas import EngineRetryResponse, HealthResponse
 from chess_review.startup import (
     PHASE_DOWNLOADING_ENGINE,
@@ -79,7 +80,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # per remaining core with Threads=1. That maximises parallelism on
     # multi-game imports (each game pins one engine, so more workers = more
     # games in flight). Set on the Settings page or CHESS_REVIEW_SF_WORKERS;
-    # a change takes effect at the next start.
+    # a change on the Settings page replaces the running pool once no job
+    # uses it (engine_control.py).
     cpu_count = app_settings.cpu_count()
     worker_count = app_settings.resolve_worker_count(settings.sf_workers, cpu_count)
     app.state.worker_count = worker_count
@@ -98,12 +100,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     startup = Startup(app.state, worker_count)
     app.state.startup = startup
+    # Worker changes and the speed measurement after startup.
+    engine_control = EngineControl(app.state)
+    app.state.engine_control = engine_control
     startup.start()
 
     yield
 
-    # Cancel startup first (it may be about to start engines), then the
-    # queue, then the engines that are actually running.
+    # Cancel startup and pool maintenance first (they may be about to start
+    # engines), then the queue, then the engines that are actually running.
+    await engine_control.stop()
     await startup.stop()
     await tm.stop()
     await app.state.sf_pool.stop()

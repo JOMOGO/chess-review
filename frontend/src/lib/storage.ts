@@ -1,4 +1,4 @@
-import type { Provider } from '../api/client'
+import type { Provider, ReanalysisMode } from '../api/client'
 
 const PLAYER_KEY = 'chess_review_player'
 const IMPORT_KEY = 'chess_review_import'
@@ -19,6 +19,8 @@ export interface StoredImport {
   jobId: string
   // Started as a full import (Force import); a retry repeats that.
   full?: boolean
+  // Started as a re-analysis (Settings page); a retry repeats that.
+  reanalysis?: ReanalysisMode
   // Started by the check for new games when the app opens. Such a job that
   // found nothing to do ends without a result card (see ImportToast).
   auto?: boolean

@@ -61,6 +61,31 @@ ALL_MOTIFS = (
     PAWN_PROMOTION,
 )
 
+# How the app names each motif: (label, singular, in a sentence), the same
+# words as ``frontend/src/lib/motifs.ts`` (``motifLabel``, ``motifSingular``,
+# ``motifInSentence``), so a recommendation's title and the page around it
+# use one name. ``tests/test_motif_names.py`` keeps the two equal.
+MOTIF_NAMES: dict[str, tuple[str, str, str]] = {
+    FORK: ("Forks", "Fork", "forks"),
+    PIN: ("Pins", "Pin", "pins"),
+    SKEWER: ("Skewers", "Skewer", "skewers"),
+    DISCOVERED_ATTACK: ("Discovered Attacks", "Discovered attack", "discovered attacks"),
+    REMOVAL_OF_DEFENDER: ("Removal of Defender", "Removal of defender", "defender removals"),
+    BACK_RANK_MATE: ("Back-Rank Mates", "Back-rank mate", "back-rank mates"),
+    SMOTHERED_MATE: ("Smothered Mates", "Smothered mate", "smothered mates"),
+    TRAPPED_PIECE: ("Trapped Pieces", "Trapped piece", "trapped pieces"),
+    DEFLECTION: ("Deflections", "Deflection", "deflections"),
+    PAWN_PROMOTION: ("Pawn Promotions", "Pawn promotion", "pawn promotions"),
+}
+
+
+def motif_in_sentence(motif: str) -> str:
+    """The motif as a plural in the middle of a sentence ("forks"); an
+    unknown one made readable ("double_check" -> "double check")."""
+    names = MOTIF_NAMES.get(motif)
+    return names[2] if names else motif.replace("_", " ")
+
+
 _DIAGONALS = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 _ORTHOGONALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 

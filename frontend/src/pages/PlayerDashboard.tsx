@@ -27,12 +27,12 @@ export default function PlayerDashboard() {
 
   // Counts and lists refresh while a job runs and when it ends: the
   // ImportToast (the one poller of the job) invalidates them, throttled.
-  // useAnalysisCoverage re-renders when the stored import changes, so Force
-  // import becomes clickable again the moment the toast clears it.
+  // useAnalysisCoverage re-renders when the stored import changes, so the
+  // download button of an empty dashboard becomes clickable again the
+  // moment the toast clears it.
   const coverage = useAnalysisCoverage(id)
   const importRunning = coverage.importRunning
-  // Force import is a separate job for any player; keep it disabled while
-  // one is being followed.
+  // Keep the download button disabled while any job is being followed.
   const anyImportRunning = !!getStoredImport()
 
   const playerQuery = usePlayer(id)
@@ -78,11 +78,11 @@ export default function PlayerDashboard() {
     enabled: !!id,
   })
 
-  // "Force import" is a full import: it walks every archive month at the
-  // player's source (the automatic import on open only reads the months
-  // since the last import) and pulls in any game that isn't already in the
-  // local DB.
-  // Existing games are left alone (see taskqueue/tasks.py::_import_games).
+  // A player without games gets a button to download them here: a full
+  // import, which walks every archive month at the player's source and
+  // pulls in any game that isn't already in the local DB (existing games
+  // are left alone, see taskqueue/tasks.py::_import_games). Otherwise the
+  // check on open fetches new games; Force import is on the Settings page.
   const forceImportMutation = useMutation({
     mutationFn: async () => {
       const { job_id } = await startImport(id!, { full: true })
@@ -129,29 +129,31 @@ export default function PlayerDashboard() {
   const lastImport = lastImportQuery.data
   const source = providerName(player.provider)
 
-  // One or two sentences on why the cards are empty, and what to do.
+  // One or two sentences on why the cards are empty, and what to do. Without
+  // games (and no import running) the note gets a button that downloads them.
   let emptyNote: ReactNode = null
+  const offerDownload = totalGames === 0 && !importRunning
   if (totalGames === 0) {
     if (importRunning) {
       emptyNote = `Importing your games from ${source}. The numbers below fill in as games are downloaded and analyzed; the panel at the top right shows the progress.`
     } else if (lastImport?.status === 'failed') {
       emptyNote = (
         <>
-          The last import failed: {lastImport.error || 'unknown error.'} Use
-          Force import to try again, or{' '}
+          The last import failed: {lastImport.error || 'unknown error.'} Download your games
+          again with the button below, or{' '}
           <Link to="/import" className="text-indigo-400 hover:text-indigo-300">switch player</Link>{' '}
           if the username or the source is wrong.
         </>
       )
     } else if (lastImport?.status === 'cancelled') {
-      emptyNote = 'The last import was cancelled before any games were downloaded. Use Force import to start it again.'
+      emptyNote = 'The last import was cancelled before any games were downloaded. Start it again with the button below.'
     } else if (lastImport?.status === 'done' && lastImport.error) {
       // Finished, but with a warning (e.g. months that could not be downloaded).
-      emptyNote = <>The last import found no games: {lastImport.error} Use Force import to try again.</>
+      emptyNote = <>The last import found no games: {lastImport.error} Try again with the button below.</>
     } else if (lastImport?.status === 'done') {
-      emptyNote = `${source} has no finished games for this account yet. Once you have played some, use Force import to fetch them.`
+      emptyNote = `${source} has no finished games for this account yet. Once you have played some, fetch them with the button below.`
     } else {
-      emptyNote = `No games imported yet. Use Force import to download your games from ${source}.`
+      emptyNote = `No games imported yet. Download your games from ${source} with the button below.`
     }
   } else if (analyzedGames === 0) {
     emptyNote = importRunning
@@ -185,20 +187,6 @@ export default function PlayerDashboard() {
             <span className="sr-only">Games from </span>{source}
           </span>
         </div>
-        <button
-          onClick={() => forceImportMutation.mutate()}
-          disabled={forceImportMutation.isPending || anyImportRunning}
-          title={`Check your whole ${source} history and download any games that aren't already in your local database. Existing games are left untouched.`}
-          className="px-4 py-2 border rounded-lg text-sm
-                     hover:border-indigo-500 disabled:opacity-40 transition-colors"
-          style={{
-            background: 'var(--bg-card)',
-            borderColor: 'var(--border)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          ↓ Force import
-        </button>
       </div>
 
       <div className="mb-4 flex items-center gap-3 flex-wrap">
@@ -209,12 +197,6 @@ export default function PlayerDashboard() {
           onTimeClassChange={setTimeClass}
         />
       </div>
-
-      {forceImportMutation.isError && (
-        <p className="text-red-400 text-sm mb-3">
-          Could not start the import: {forceImportMutation.error.message}
-        </p>
-      )}
 
       {trendQuery.isError ? (
         <QueryError
@@ -229,6 +211,24 @@ export default function PlayerDashboard() {
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
         >
           {emptyNote}
+          {offerDownload && (
+            <div className="mt-3 flex items-center gap-3 flex-wrap">
+              <button
+                type="button"
+                onClick={() => forceImportMutation.mutate()}
+                disabled={forceImportMutation.isPending || anyImportRunning}
+                className="px-4 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-medium
+                           hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {forceImportMutation.isPending ? 'Starting…' : `↓ Download games from ${source}`}
+              </button>
+              {forceImportMutation.isError && (
+                <p role="alert" className="text-sm" style={{ color: 'var(--text-danger)' }}>
+                  Could not start the import: {forceImportMutation.error.message}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       )}
 

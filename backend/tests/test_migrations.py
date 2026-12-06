@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 
-from chess_review import migrations
+from chess_review import app_settings, migrations
 from chess_review.analytics.accuracy import ACCURACY_COLUMNS, game_accuracy_values
 from chess_review.config import settings
 from chess_review.db import Base, async_session, engine as app_engine
@@ -608,3 +608,89 @@ async def test_steps_12_to_14_are_noops_on_a_fresh_database(file_engine: AsyncEn
             "0 column(s) added, 1 index ensured"
         )
         assert await migrations._step14_add_practice_attempts_table(conn) == "table already present"
+
+
+# --- step 19 (what a game's analysis was made with) ------------------------------
+
+_STEP19_DROPPED = (
+    "analysis_engine", "analysis_inventory_depth", "analysis_deep_depth",
+    "analysis_deep_nodes", "analysis_deep_max_positions", "analysis_deep_wanted",
+)
+
+
+async def test_step19_reads_engine_and_inventory_depth_on_an_older_database(
+    session: AsyncSession,
+) -> None:
+    gid = await _analyze(session, RUY_EXCHANGE)
+    player = await make_player(session, username="unanalysed")
+    open_game = await make_game(session, player, ["d4"])
+    await session.commit()
+    async with async_session() as s:
+        game = await s.get(Game, gid)
+        assert game is not None
+        game.notes = "keep"
+        # A newer engine searched one position deeper: most evals stay 18's.
+        first_move = (await s.execute(
+            select(GameMove).where(GameMove.game_id == gid).order_by(GameMove.ply)
+        )).scalars().first()
+        assert first_move is not None
+        s.add(PositionEval(position_id=first_move.position_after_id, engine="stockfish-19",
+                           depth=30, eval_cp=10, best_move_uci="e7e5", pv="e7e5"))
+        await s.commit()
+    before = await _snapshot(gid)
+    # As before this version: none of the columns exist.
+    async with app_engine.begin() as conn:
+        for name in _STEP19_DROPPED:
+            await conn.execute(text(f"ALTER TABLE games DROP COLUMN {name}"))
+        await conn.execute(text("ALTER TABLE import_jobs DROP COLUMN kind"))
+
+    assert await _run_step(migrations._step19_record_analysis_settings) == (
+        "7 column(s) added, 1 game(s) filled, earlier defaults kept: deep_depth, deep_nodes"
+    )
+    # The games were analysed with the earlier defaults: they stay the setting.
+    async with async_session() as s:
+        saved = await app_settings.load_stored(s)
+    assert saved == {"deep_depth": 25, "deep_nodes": 2_000_000}
+    async with async_session() as s:
+        game = await s.get(Game, gid)
+        other = await s.get(Game, open_game.id)
+        job_kinds = (await s.execute(select(ImportJob.kind))).scalars().all()
+    assert game is not None and other is not None
+    assert game.analysis_engine == "stockfish-18"
+    assert game.analysis_inventory_depth == settings.inventory_depth
+    # The deep-pass settings are not visible in the evals: not known.
+    assert game.analysis_deep_depth is None and game.analysis_deep_nodes is None
+    assert game.analysis_deep_max_positions is None and game.analysis_deep_wanted is None
+    assert other.analysis_engine is None and other.analysis_inventory_depth is None
+    assert set(job_kinds) == {None}
+    assert game.notes == "keep" and await _snapshot(gid) == before
+    # Run again (or on a database created after the change): nothing to do.
+    assert await _run_step(migrations._step19_record_analysis_settings) == (
+        "0 column(s) added, 0 game(s) filled"
+    )
+
+
+async def test_step19_is_a_noop_on_a_fresh_database(file_engine: AsyncEngine) -> None:
+    async with file_engine.begin() as conn:
+        assert await migrations._step19_record_analysis_settings(conn) == (
+            "0 column(s) added, 0 game(s) filled"
+        )
+
+
+async def test_all_steps_run_on_an_empty_database_up_to_19(file_engine: AsyncEngine) -> None:
+    assert migrations.LATEST_VERSION == 19
+    assert await migrations.run_migrations(file_engine) == 19
+
+
+async def test_step19_keeps_a_saved_value_and_leaves_a_new_database_alone(
+    session: AsyncSession,
+) -> None:
+    # No analysed games: nothing to keep, the new defaults apply.
+    assert "earlier defaults" not in await _run_step(migrations._step19_record_analysis_settings)
+    await _analyze(session, ["e4", "e5"])
+    async with async_session() as s:
+        await app_settings.save(s, {"deep_depth": 20})
+    summary = await _run_step(migrations._step19_record_analysis_settings)
+    assert summary.endswith("earlier defaults kept: deep_nodes")
+    async with async_session() as s:
+        assert await app_settings.load_stored(s) == {"deep_depth": 20, "deep_nodes": 2_000_000}

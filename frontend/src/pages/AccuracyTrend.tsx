@@ -13,6 +13,7 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
+import { formatDate } from '../lib/format'
 
 export default function AccuracyTrend() {
   const { id } = useParams<{ id: string }>()
@@ -34,7 +35,7 @@ export default function AccuracyTrend() {
   const withRolling = data.map((d, i) => {
     const window = data.slice(Math.max(0, i - 19), i + 1)
     const avg = window.reduce((s, p) => s + p.accuracy, 0) / window.length
-    return { ...d, rollingAccuracy: Math.round(avg * 10) / 10, date: d.played_at?.slice(0, 10) }
+    return { ...d, rollingAccuracy: Math.round(avg * 10) / 10, date: formatDate(d.played_at) }
   })
 
   const avgAccuracy = data.length > 0

@@ -186,8 +186,8 @@ async def test_step18_reclassifies_castling_and_keeps_notes_practice_and_streak(
 
 
 async def test_step18_is_registered_and_a_noop_on_a_fresh_database(app_db: None) -> None:
-    assert migrations.MIGRATIONS[-1][:2] == (18, "reclassify-castling-best-moves")
-    assert migrations.LATEST_VERSION == 18
+    assert (18, "reclassify-castling-best-moves") in [m[:2] for m in migrations.MIGRATIONS]
+    assert migrations.LATEST_VERSION >= 18
     async with app_engine.begin() as conn:
         assert await migrations._step18_reclassify_castling_best_moves(conn) == (
             "0 game(s) re-classified, 0 move(s) changed, 0 reset"

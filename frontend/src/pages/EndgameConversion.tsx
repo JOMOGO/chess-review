@@ -14,7 +14,7 @@ import { useTimeClass } from '../lib/useTimeClass'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
-import { colorIcon } from '../lib/format'
+import { colorIcon, formatDate } from '../lib/format'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
 
 function bucketLabel(bucket: string): string {
@@ -266,7 +266,7 @@ export default function EndgameConversion() {
                       </div>
                       <div className="flex justify-between text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
                         <span>{ex.opening_name ?? '?'}</span>
-                        <span>{new Date(ex.played_at).toLocaleDateString()}</span>
+                        <span>{formatDate(ex.played_at)}</span>
                       </div>
                     </Link>
                   ))}

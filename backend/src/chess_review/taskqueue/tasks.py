@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
-from sqlalchemy import Table, func, select, union, update
+from sqlalchemy import ColumnElement, Table, and_, delete, func, or_, select, union, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -24,10 +24,11 @@ from chess_review.analysis.game_classification import (
     missing_positions,
     replace_game_findings,
 )
+from chess_review.analytics.cache import insights_cache
 from chess_review.config import settings
 from chess_review.db import async_session, optimize_database
 from chess_review.engine.analysis_orchestrator import TERMINAL_ENGINE
-from chess_review.engine.stockfish_pool import EngineRejectedError
+from chess_review.engine.stockfish_pool import EngineRejectedError, eval_engine_name
 from chess_review.ingestion import pgn_parser
 from chess_review.ingestion.chesscom import ChessComClient, Month, archive_month
 from chess_review.ingestion.lichess import LichessClient
@@ -79,6 +80,41 @@ _CHUNK = 500  # keeps IN (...) lists well under SQLite's parameter limit
 # keeps moving during a long game instead of only when a game finishes.
 PROGRESS_WRITE_INTERVAL_S = 5.0
 
+# ``ImportJob.kind`` values (NULL on old rows reads as an import).
+JOB_IMPORT = "import"
+JOB_RECOVERY = "recovery"
+JOB_REANALYSIS = "reanalysis"
+
+# Re-analysis modes (``reanalyze_with_current``): games analysed with a
+# lower setting than the current one, or every analysed game by the
+# current engine.
+REANALYZE_LOWER = "lower"
+REANALYZE_ENGINE = "engine"
+REANALYZE_MODES = (REANALYZE_LOWER, REANALYZE_ENGINE)
+
+# Eval sources that are not a local engine search: exact (checkmate or
+# stalemate on the board, the tablebase) or Lichess's cloud. They count as
+# current for every engine. A forced-move row ("forced-move", or the name of
+# the engine whose eval it copies) is derived again whenever its game is.
+ENGINE_INDEPENDENT_EVALS = (TERMINAL_ENGINE, "lichess-tablebase", "lichess-cloud")
+NON_ENGINE_EVALS = frozenset({*ENGINE_INDEPENDENT_EVALS, "forced-move"})
+EXACT_EVAL_DEPTH = 254
+
+
+@dataclass(frozen=True)
+class Refresh:
+    """A game that already has an analysis is analysed again
+    (``reanalyze_with_current``). Its old analysis stays in place until the
+    new one is complete: the new evals are only written in the transaction
+    that replaces the classification, and a game that fails or is cancelled
+    keeps everything it had. ``engine``: only evals of this engine (and the
+    engine-independent sources) count as cache; when the game is done, the
+    other engines' rows of its positions are removed once no other game
+    still rests on them (``_drop_superseded_evals``), so every reader (they
+    take the deepest row) sees the new ones."""
+
+    engine: str | None = None
+
 
 def _incomplete_message(n: int, rejected: int = 0) -> str:
     """The job's note about games left unanalyzed. ``rejected`` of the ``n``
@@ -101,10 +137,17 @@ def _incomplete_message(n: int, rejected: int = 0) -> str:
     return " ".join(parts)
 
 
+def month_label(label: str) -> str:
+    """A "YYYY/MM" archive month as the app shows a month: "MM-YYYY"
+    (day-month-year order). Other labels are shown as they are."""
+    month = archive_month(label)
+    return f"{month[1]:02d}-{month[0]}" if month is not None else label
+
+
 def _skipped_months_message(months: Sequence[str], source_name: str = "chess.com") -> str:
     return (
         f"{len(months)} month(s) could not be downloaded from {source_name} "
-        f"({', '.join(months)}); they will be retried on the next import."
+        f"({', '.join(month_label(m) for m in months)}); they will be retried on the next import."
     )
 
 
@@ -257,7 +300,60 @@ async def create_reanalysis_job(player_id: uuid_mod.UUID, n_games: int) -> uuid_
             status="pending",
             total_games=n_games,
             imported_games=n_games,
+            kind=JOB_RECOVERY,
         )
+        session.add(job)
+        await session.commit()
+        return job.id
+
+
+def _lower_limit(column: Any, current: int) -> ColumnElement[bool]:
+    """``column`` (a recorded limit where 0 means none) is below ``current``,
+    or not known."""
+    if current <= 0:
+        return or_(column.is_(None), column != 0)
+    return or_(column.is_(None), and_(column != 0, column < current))
+
+
+def lower_setting_filter(values: dict[str, int]) -> ColumnElement[bool]:
+    """Games whose analysis used a lower setting than ``values`` (the four
+    analysis settings), or whose setting is not known: a lower inventory
+    depth or deep depth, a lower node limit or a lower cap on deep
+    positions (0 counts as no limit, the highest)."""
+    return or_(
+        Game.analysis_inventory_depth.is_(None),
+        Game.analysis_inventory_depth < values["inventory_depth"],
+        Game.analysis_deep_depth.is_(None),
+        Game.analysis_deep_depth < values["deep_depth"],
+        _lower_limit(Game.analysis_deep_nodes, values["deep_nodes"]),
+        _lower_limit(Game.analysis_deep_max_positions, values["deep_max_positions"]),
+    )
+
+
+def current_analysis_values() -> dict[str, int]:
+    return {
+        "inventory_depth": settings.inventory_depth,
+        "deep_depth": settings.deep_depth,
+        "deep_nodes": settings.deep_nodes,
+        "deep_max_positions": settings.deep_max_positions,
+    }
+
+
+def reanalysis_scope(
+    player_id: uuid_mod.UUID, mode: str, values: dict[str, int],
+) -> ColumnElement[bool]:
+    """WHERE clause for the games a re-analysis in ``mode`` takes: the
+    player's analysed games, for ``lower`` only those with a lower or
+    unknown setting."""
+    where = and_(Game.player_id == player_id, Game.analyzed_at.isnot(None))
+    if mode == REANALYZE_LOWER:
+        where = and_(where, lower_setting_filter(values))
+    return where
+
+
+async def create_job(player_id: uuid_mod.UUID, kind: str) -> uuid_mod.UUID:
+    async with async_session() as session:
+        job = ImportJob(player_id=player_id, status="pending", kind=kind)
         session.add(job)
         await session.commit()
         return job.id
@@ -529,21 +625,70 @@ async def _finish_job(jid: uuid_mod.UUID, status: str, error: str | None) -> Non
         await session.commit()
 
 
+REANALYSIS_KEPT_MESSAGE = (
+    "{n} game(s) could not be re-analyzed (engine error) and keep their previous "
+    "analysis; the details are in chess_review.log in %LOCALAPPDATA%\\ChessReview."
+)
+
+
+async def reanalyze_with_current(
+    player_id: str,
+    *,
+    sf_pool: object,
+    progress: JobState,
+    job_id: str,
+    mode: str = REANALYZE_LOWER,
+) -> None:
+    """Analyse the player's already analysed games again with the current
+    settings: ``lower`` takes the games whose recorded setting is lower than
+    the current one or not known (``lower_setting_filter``), ``engine`` takes
+    every analysed game and lets only the current engine's evals count (an
+    older engine's evals are searched again and then removed).
+
+    Each game keeps its previous analysis until the new one is complete
+    (``Refresh``); a cancel or an engine failure leaves the games that were
+    not finished exactly as they were. Notes, bookmarks, practice attempts
+    and daily sets are never touched (the moves are updated in place). The
+    job is not resumed after a restart: the games keep ``analyzed_at``, so
+    the startup recovery leaves them alone.
+    """
+    pid = uuid_mod.UUID(player_id)
+    jid = uuid_mod.UUID(job_id)
+    if mode not in REANALYZE_MODES:
+        raise ValueError(f"Unknown re-analysis mode: {mode}")
+    if not getattr(sf_pool, "available", False):
+        await _finish_job(jid, "failed", ENGINE_UNAVAILABLE_REANALYSIS_MESSAGE)
+        return
+    engine = (
+        eval_engine_name(getattr(sf_pool, "engine_name", None))
+        if mode == REANALYZE_ENGINE else None
+    )
+    async with _player_lock(pid):
+        # The settings at the moment the job starts choose the games.
+        where = reanalysis_scope(pid, mode, current_analysis_values())
+        await _reanalyze_locked(pid, jid, sf_pool, progress, where=where, refresh=Refresh(engine))
+    insights_cache.clear()
+
+
 async def _reanalyze_locked(
     pid: uuid_mod.UUID,
     jid: uuid_mod.UUID | None,
     sf_pool: object,
     progress: JobState,
+    *,
+    where: ColumnElement[bool] | None = None,
+    refresh: Refresh | None = None,
 ) -> None:
+    """Analyse the games ``where`` selects (default: the player's games
+    without analysis) on the job ``jid`` (created when None)."""
     stats = _Stats()
     game_queue: asyncio.Queue[str] = asyncio.Queue()
+    if where is None:
+        where = and_(Game.player_id == pid, Game.analyzed_at.is_(None))
 
     async with async_session() as session:
         game_ids = (await session.execute(
-            select(Game.id).where(
-                Game.player_id == pid,
-                Game.analyzed_at.is_(None),
-            ).order_by(Game.played_at.desc())
+            select(Game.id).where(where).order_by(Game.played_at.desc())
         )).scalars().all()
         if not game_ids:
             # Another job (e.g. an import that held the lock first) already
@@ -559,7 +704,7 @@ async def _reanalyze_locked(
             return
 
         if jid is None:
-            job = ImportJob(player_id=pid)
+            job = ImportJob(player_id=pid, kind=JOB_RECOVERY)
             session.add(job)
         else:
             job = (await session.execute(
@@ -582,7 +727,12 @@ async def _reanalyze_locked(
     await game_queue.put(_SENTINEL)
 
     try:
-        await _analyze_from_queue(pid, jid, sf_pool, stats, progress, game_queue)
+        if refresh is None:
+            await _analyze_from_queue(pid, jid, sf_pool, stats, progress, game_queue)
+        else:
+            await _analyze_from_queue(
+                pid, jid, sf_pool, stats, progress, game_queue, refresh=refresh,
+            )
         async with async_session() as session:
             job = (await session.execute(
                 select(ImportJob).where(ImportJob.id == jid)
@@ -591,10 +741,18 @@ async def _reanalyze_locked(
             job.completed_at = datetime.now(timezone.utc)
             job.analyzed_games = stats.games_done
             job.analyzed_positions = stats.analyzed
+            job.cache_hits = stats.cache_hits
+            job.cloud_hits = stats.cloud_hits
+            job.tablebase_hits = stats.tablebase_hits
+            job.engine_hits = stats.engine_hits
             job.deep_analyzed_positions = stats.deep_done
             job.deep_total_positions = stats.deep_total
             if stats.games_incomplete:
-                job.error = _incomplete_message(stats.games_incomplete, stats.games_rejected)
+                job.error = (
+                    REANALYSIS_KEPT_MESSAGE.format(n=stats.games_incomplete)
+                    if refresh is not None
+                    else _incomplete_message(stats.games_incomplete, stats.games_rejected)
+                )
             await session.commit()
         await optimize_database()
         logger.info(
@@ -976,13 +1134,16 @@ async def _analyze_from_queue(
     stats: _Stats,
     progress: JobState,
     game_queue: asyncio.Queue[str],
+    *,
+    refresh: Refresh | None = None,
 ) -> None:
     """Consume game IDs from the queue and analyze them.
 
     Runs up to ``sf_pool.pool_size`` games concurrently. Each game pins one
     Stockfish engine for its lifetime so positions of that game flow serially
     through the same engine — keeping the transposition table warm across
-    moves that share most of their search tree.
+    moves that share most of their search tree. ``refresh``: the games
+    already have an analysis and get a new one (see ``Refresh``).
     """
     from chess_review.engine.analysis_orchestrator import AnalysisOrchestrator
 
@@ -1000,7 +1161,7 @@ async def _analyze_from_queue(
         interrupted = False
         try:
             await _analyze_single_game(
-                gid, jid, pinned_engine, orchestrator, stats, progress,
+                gid, jid, pinned_engine, orchestrator, stats, progress, refresh=refresh,
             )
         except asyncio.CancelledError:
             # Job cancelled (or app closing) mid-game: nothing of this game
@@ -1058,6 +1219,8 @@ async def _analyze_single_game(
     orchestrator: object,
     stats: _Stats,
     progress: JobState,
+    *,
+    refresh: Refresh | None = None,
 ) -> bool:
     """Analyze a single game: eval positions, classify moves, update DB.
 
@@ -1082,13 +1245,33 @@ async def _analyze_single_game(
     but the game is NOT classified and ``analyzed_at`` stays NULL so the
     startup recovery retries it — a missing eval must never be stored as if
     it were 0.00.
+
+    ``refresh``: the game already has an analysis and is analysed again with
+    the current settings (and, with ``refresh.engine``, by the current
+    engine only). Nothing is written until the new analysis is complete;
+    then the evals, the classification and ``analyzed_at`` change in one
+    transaction. A failure or a cancel leaves the old analysis as it was.
+    The settings the analysis used are recorded on the game either way
+    (``Game.analysis_*``).
     """
     from chess_review.analysis.deep_pass import (
         select_deep_positions,
         select_followup_positions,
     )
 
+    # The settings this game is analysed with, recorded on it at the end.
+    # (They are read again below; a change saved mid-game is rare and only
+    # makes the record slightly off for that one game.)
+    used = {
+        "analysis_inventory_depth": settings.inventory_depth,
+        "analysis_deep_depth": settings.deep_depth,
+        "analysis_deep_nodes": settings.deep_nodes,
+        "analysis_deep_max_positions": settings.deep_max_positions,
+    }
+
     async with async_session() as session:
+        if refresh is not None:
+            session.info[_DEFER_EVALS] = True
         game = (await session.execute(
             select(Game).where(Game.id == gid)
             .options(
@@ -1097,8 +1280,8 @@ async def _analyze_single_game(
             )
         )).scalar_one()
 
-        # Skip if already analyzed
-        if game.analyzed_at is not None:
+        # Skip if already analyzed (a re-analysis does it again)
+        if game.analyzed_at is not None and refresh is None:
             stats.games_done += 1
             return True
 
@@ -1126,7 +1309,10 @@ async def _analyze_single_game(
                 unique_positions.append(pos)
 
         # Bulk cache lookup — one query, best usable row per position.
-        cached = await _cached_evals(session, [pos.id for pos in unique_positions])
+        cached = await _cached_evals(
+            session, [pos.id for pos in unique_positions],
+            engine=refresh.engine if refresh is not None else None,
+        )
         # End the read transaction now: the connection goes back to the pool
         # while the engine works (loaded rows stay usable, expire_on_commit
         # is off; the evals are written right before the next commit).
@@ -1217,6 +1403,19 @@ async def _analyze_single_game(
         def deep_done(pid_s: str) -> bool:
             return _deep_enough(move_evals[pid_s])
 
+        # What the deep pass would want without its cap and without the
+        # cache (only exact evals need nothing): recorded on the game, so
+        # the Settings page can estimate the work of a setting.
+        wanted = select_deep_positions(
+            game.moves, move_evals,
+            trigger_win_pct=settings.deep_trigger_win_pct,
+            missed_tactic_max=settings.missed_tactic_max_per_game,
+            max_positions=0,
+            is_done=lambda p: _is_exact(move_evals[p]),
+            forced=forced,
+        )
+        used["analysis_deep_wanted"] = len(wanted.positions)
+
         selection = select_deep_positions(
             game.moves, move_evals,
             trigger_win_pct=settings.deep_trigger_win_pct,
@@ -1273,12 +1472,18 @@ async def _analyze_single_game(
         # as the re-classify migrations).
         for column, value in classified.accuracy.items():
             setattr(game, column, value)
+        used["analysis_engine"] = _main_engine(move_evals)
+        for column, value in used.items():
+            setattr(game, column, value)
         game.analyzed_at = datetime.now(timezone.utc)
         stats.games_done += 1
 
-        # Write stats + game result in same transaction
+        # Write stats + game result in same transaction (for a re-analysis
+        # also every eval it made, and only now).
         await _write_job_progress(session, jid, stats)
-        await _write_pending_evals(session)
+        await _write_pending_evals(session, final=True)
+        if refresh is not None and refresh.engine:
+            await _drop_superseded_evals(session, move_evals, refresh.engine, game.id)
         await session.commit()
 
     logger.info(
@@ -1452,19 +1657,25 @@ def _log_search_failure(msg: str, fen: object, exc: Exception, stats: _Stats) ->
 
 
 async def _cached_evals(
-    session: AsyncSession, position_ids: Sequence[uuid_mod.UUID],
+    session: AsyncSession,
+    position_ids: Sequence[uuid_mod.UUID],
+    *,
+    engine: str | None = None,
 ) -> dict[str, dict[str, object]]:
     """Best stored eval per position at >= ``inventory_depth``, as eval
     entries by ``str(position_id)``. A row that already counts for the deep
-    pass (``_deep_enough``) wins over one that doesn't, then the deeper one."""
+    pass (``_deep_enough``) wins over one that doesn't, then the deeper one.
+    ``engine``: only rows of that engine count, besides the sources that are
+    not a local search (checkmate/stalemate, tablebase, Lichess cloud)."""
     best: dict[str, PositionEval] = {}
     for i in range(0, len(position_ids), _CHUNK):
-        rows = (await session.execute(
-            select(PositionEval).where(
-                PositionEval.position_id.in_(list(position_ids[i:i + _CHUNK])),
-                PositionEval.depth >= settings.inventory_depth,
-            )
-        )).scalars().all()
+        query = select(PositionEval).where(
+            PositionEval.position_id.in_(list(position_ids[i:i + _CHUNK])),
+            PositionEval.depth >= settings.inventory_depth,
+        )
+        if engine is not None:
+            query = query.where(PositionEval.engine.in_((engine, *ENGINE_INDEPENDENT_EVALS)))
+        rows = (await session.execute(query)).scalars().all()
         for row in rows:
             if row.eval_cp is None and row.eval_mate is None:
                 continue
@@ -1506,6 +1717,65 @@ def _deep_enough(entry: dict[str, object]) -> bool:
     return bool(
         settings.deep_nodes > 0 and isinstance(nodes, int) and nodes >= settings.deep_nodes
     )
+
+
+def _is_exact(entry: dict[str, object]) -> bool:
+    """An eval no search can improve: checkmate/stalemate or the tablebase."""
+    depth = entry.get("depth")
+    return isinstance(depth, int) and depth >= EXACT_EVAL_DEPTH
+
+
+def _main_engine(move_evals: dict[str, dict[str, object]]) -> str | None:
+    """The engine most of the game's evals came from (sources that are not a
+    local search left out), or None when there is none."""
+    counts = Counter(
+        str(e.get("engine")) for e in move_evals.values()
+        if e.get("engine") and e.get("engine") not in NON_ENGINE_EVALS
+    )
+    if not counts:
+        return None
+    return max(sorted(counts), key=lambda name: counts[name])
+
+
+async def _drop_superseded_evals(
+    session: object, move_evals: dict[str, dict[str, object]], engine: str,
+    game_id: uuid_mod.UUID,
+) -> None:
+    """Remove the other engines' rows of the positions this game now has an
+    ``engine`` eval for (part of the commit that stores its new analysis),
+    so readers, which take the deepest row per position, show the new ones.
+
+    A position that another analysed game also passes through keeps its old
+    rows while that game's analysis still rests on another engine (or one
+    not known): its classification was made from them, and it must stay
+    reproducible until that game is re-analysed too. The last game through
+    a position to be re-analysed removes them. Rows of sources that are not
+    a local search always stay."""
+    pids = [uuid_mod.UUID(p) for p, e in move_evals.items() if e.get("engine") == engine]
+    for i in range(0, len(pids), _CHUNK):
+        chunk = pids[i:i + _CHUNK]
+        older = and_(
+            Game.id != game_id,
+            Game.analyzed_at.isnot(None),
+            or_(Game.analysis_engine.is_(None), Game.analysis_engine != engine),
+        )
+        blocked: set[uuid_mod.UUID] = set()
+        for column in (GameMove.position_before_id, GameMove.position_after_id):
+            rows = await session.execute(  # type: ignore[attr-defined]
+                select(column).distinct()
+                .join(Game, Game.id == GameMove.game_id)
+                .where(column.in_(chunk), older)
+            )
+            blocked.update(rows.scalars().all())
+        free = [p for p in chunk if p not in blocked]
+        if not free:
+            continue
+        await session.execute(  # type: ignore[attr-defined]
+            delete(PositionEval).where(
+                PositionEval.position_id.in_(free),
+                PositionEval.engine.notin_((engine, *NON_ENGINE_EVALS)),
+            )
+        )
 
 
 def _forced_moves(moves: Sequence[Any]) -> dict[str, tuple[str, str]]:
@@ -1570,11 +1840,19 @@ async def _leave_unanalyzed(
 ) -> bool:
     """Bail out of a game without classifying it. Already-recorded evals
     are committed (cache); ``analyzed_at`` stays NULL for a later retry.
-    ``rejected``: it stopped at a position the engine refused as invalid."""
+    ``rejected``: it stopped at a position the engine refused as invalid.
+
+    In a re-analysis (``Refresh``) the game keeps its previous analysis and
+    nothing of this attempt is written: the recorded evals are dropped."""
     stats.games_incomplete += 1
     if rejected:
         stats.games_rejected += 1
-    logger.warning("Game %s left unanalyzed (will be retried): %s", gid, reason)
+    info = session.info  # type: ignore[attr-defined]
+    if info.get(_DEFER_EVALS):
+        info.pop(_PENDING_EVALS, None)
+        logger.warning("Game %s keeps its previous analysis: %s", gid, reason)
+    else:
+        logger.warning("Game %s left unanalyzed (will be retried): %s", gid, reason)
     await _write_job_progress(session, jid, stats)
     await _write_pending_evals(session)
     await session.commit()  # type: ignore[attr-defined]
@@ -1733,6 +2011,9 @@ def _record_deep_eval(
 
 # Eval rows recorded on a game's session, written by ``_write_pending_evals``.
 _PENDING_EVALS = "pending_position_evals"
+# Set on the session of a re-analysed game: its eval rows wait for the final
+# commit (see ``Refresh``).
+_DEFER_EVALS = "defer_position_evals"
 _EVAL_VALUE_COLUMNS = ("eval_cp", "eval_mate", "best_move_uci", "pv", "nodes", "computed_at")
 
 
@@ -1745,12 +2026,18 @@ def _queue_eval(session: object, values: dict[str, object]) -> None:
     session.info.setdefault(_PENDING_EVALS, []).append(values)  # type: ignore[attr-defined]
 
 
-async def _write_pending_evals(session: object) -> None:
+async def _write_pending_evals(session: object, *, final: bool = False) -> None:
     """Upsert the recorded eval rows on ``(position_id, engine, depth)``
     (unique since migration 8). Two games analysed at the same time can
     evaluate the same position; the later write then replaces the values
-    of the earlier one (the most recent eval wins) instead of failing."""
-    rows = session.info.pop(_PENDING_EVALS, None)  # type: ignore[attr-defined]
+    of the earlier one (the most recent eval wins) instead of failing.
+
+    On a re-analysis session (``_DEFER_EVALS``) the rows are kept back until
+    ``final``: the commit that also replaces the game's classification."""
+    info = session.info  # type: ignore[attr-defined]
+    if info.get(_DEFER_EVALS) and not final:
+        return
+    rows = info.pop(_PENDING_EVALS, None)
     if not rows:
         return
     stmt = sqlite_insert(cast(Table, PositionEval.__table__))

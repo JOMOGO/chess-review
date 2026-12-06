@@ -94,6 +94,31 @@ class StartupState:
     engine_notice: str | None = None
 
 
+def hash_for(workers: int) -> int:
+    """Hash (MB) per engine for a pool of ``workers`` engines."""
+    return settings.sf_hash_mb if settings.sf_hash_mb > 0 else auto_hash_mb(workers)
+
+
+def make_pool(sf_path: str, workers: int) -> StockfishPool:
+    """A (not yet started) pool of ``workers`` engines: one thread each, for
+    import throughput. Its separate interactive engine (the live analysis
+    board) gets every core when idle and drops to the cores the pool leaves
+    free while an import runs, so it never oversubscribes the CPU. Used at
+    startup, by an engine retry and when the number of workers changes
+    (``engine_control.py``)."""
+    hash_mb = hash_for(workers)
+    logger.info("Stockfish Hash: %d MB per engine (%d engines)", hash_mb, workers)
+    cpu_count = app_settings.cpu_count()
+    return StockfishPool(
+        sf_path,
+        pool_size=workers,
+        hash_mb=hash_mb,
+        interactive_threads=cpu_count,
+        interactive_hash_mb=hash_mb,
+        interactive_busy_threads=max(1, cpu_count - workers),
+    )
+
+
 def update_notice(setup: sf_download.EngineSetup) -> str | None:
     """The readable notice for an update that did not happen, or None."""
     if not setup.update_error:
@@ -130,6 +155,20 @@ def _migrate_blocking() -> int:
             await eng.dispose()
 
     return asyncio.run(_run())
+
+
+async def reapply_saved_analysis_settings() -> None:
+    """Apply the saved analysis settings again (not the worker count, which
+    the running pool was sized with). Never raises."""
+    try:
+        async with async_session() as session:
+            stored = await app_settings.load_stored(session)
+        app_settings.apply_stored(
+            stored, settings, locked=app_settings.env_locked(),
+            keys=app_settings.LIVE_KEYS - {"sf_workers"},
+        )
+    except Exception:
+        logger.exception("Could not read the saved settings after the migrations")
 
 
 async def migrate_database() -> int:
@@ -211,6 +250,9 @@ class Startup:
             self.state.phase = PHASE_MIGRATING
             version = await migrate_database()
             logger.info("Database at migration version %d", version)
+            # A migration can save settings (migration 19 keeps the earlier
+            # analysis defaults); the lifespan read them before it ran.
+            await reapply_saved_analysis_settings()
             # Nothing runs yet (every other API call gets 503), so any job
             # still marked pending/running was cut off when the app last
             # closed. Close those rows before recovery is planned.
@@ -233,6 +275,17 @@ class Startup:
         logger.info("Startup complete")
 
     # --- engine ----------------------------------------------------------------
+
+    def set_worker_count(self, workers: int) -> None:
+        """The number of engines the next engine start (a retry) uses."""
+        self._worker_count = max(1, workers)
+
+    def engine_task_running(self) -> bool:
+        """An engine retry or update is in progress (or startup has not got
+        to a working engine yet): the pool must not be replaced meanwhile."""
+        if self._engine_task is not None and not self._engine_task.done():
+            return True
+        return self.state.phase != PHASE_READY and self.state.phase != PHASE_ERROR
 
     def retry_engine(self) -> bool:
         """Start another attempt in the background: to download/start
@@ -336,26 +389,7 @@ class Startup:
             st.engine_state = ENGINE_STARTING
             if initial:
                 st.phase = PHASE_STARTING_ENGINE
-            hash_mb = (
-                settings.sf_hash_mb if settings.sf_hash_mb > 0
-                else auto_hash_mb(self._worker_count)
-            )
-            logger.info(
-                "Stockfish Hash: %d MB per engine (%d engines)", hash_mb, self._worker_count,
-            )
-            # The pool runs one-thread engines for import throughput; its
-            # separate interactive engine (the live analysis board) gets every
-            # core when idle and drops to the cores the pool leaves free while
-            # an import runs, so it never oversubscribes the CPU.
-            cpu_count = app_settings.cpu_count()
-            pool = StockfishPool(
-                sf_path,
-                pool_size=self._worker_count,
-                hash_mb=hash_mb,
-                interactive_threads=cpu_count,
-                interactive_hash_mb=hash_mb,
-                interactive_busy_threads=max(1, cpu_count - self._worker_count),
-            )
+            pool = make_pool(sf_path, self._worker_count)
             await pool.start()
             if not pool.available:
                 await pool.stop()
@@ -368,6 +402,7 @@ class Startup:
             # no job holds one of its engines.
             old = self._app_state.sf_pool
             self._app_state.sf_pool = pool
+            self._app_state.worker_count = self._worker_count
             await old.stop()
         except sf_download.StockfishDownloadError as e:
             st.engine_state = ENGINE_ERROR

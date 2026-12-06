@@ -306,7 +306,7 @@ function RatingOverTime({
             <ResponsiveContainer width="100%" height="100%">
               <LineChart
                 data={series.points.map((p) => ({
-                  date: p.played_at?.slice(0, 10) ?? '',
+                  date: formatDate(p.played_at),
                   rating: p.rating,
                 }))}
               >

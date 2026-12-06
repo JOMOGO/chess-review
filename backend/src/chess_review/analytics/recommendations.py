@@ -23,7 +23,7 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from chess_review.analysis.motifs import _PIECE_VALUE
+from chess_review.analysis.motifs import _PIECE_VALUE, motif_in_sentence
 from chess_review.analysis.winning import (
     WINNING_CP,
     WON_MIN_PLIES,
@@ -201,18 +201,6 @@ BLINDSPOT_MIN_OPPORTUNITIES = 20
 BLINDSPOT_TENTATIVE_MIN_OPPORTUNITIES = 10
 BLINDSPOT_MIN_GAP = 0.15        # punish rate at least 15 points under the rest
 BLINDSPOT_SAMPLES = 3
-_MOTIF_HUMAN_LABEL = {
-    "fork": "forks",
-    "pin": "pins",
-    "skewer": "skewers",
-    "discovered_attack": "discovered attacks",
-    "removal_of_defender": "defender-removal tactics",
-    "back_rank_mate": "back-rank mates",
-    "smothered_mate": "smothered mates",
-    "trapped_piece": "trapped-piece tactics",
-    "deflection": "deflections",
-    "pawn_promotion": "promotion tactics",
-}
 # Lichess puzzle theme slugs (camelCase as Lichess serves them). Motifs
 # without a clean Lichess theme fall back to the mixed trainer via
 # _lichess_puzzle_url.
@@ -2461,7 +2449,8 @@ async def _detect_time_losses(
 
 
 def _motif_label(motif: str) -> str:
-    return _MOTIF_HUMAN_LABEL.get(motif, motif.replace("_", " "))
+    """The motif in a sentence, in the app's one set of names (``MOTIF_NAMES``)."""
+    return motif_in_sentence(motif)
 
 
 async def _punish_comparison(

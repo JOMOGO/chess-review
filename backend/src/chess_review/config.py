@@ -19,8 +19,11 @@ class Settings(BaseSettings):
     # own dedicated engine (max parallelism). Raise this only if you have
     # very few games to analyse and want each one to finish faster.
     sf_threads: int = 1
+    # The defaults are the "Balanced" profile (analysis_profiles.py). A
+    # database from before that profile keeps the earlier defaults (deep
+    # depth 25, 2 million nodes) as saved values (migration 19).
     inventory_depth: int = 14
-    deep_depth: int = 25
+    deep_depth: int = 22
     # Deep pass (see analysis/deep_pass.py). A move goes to the deep pass
     # when White's winning chances (Lichess curve) change by at least this
     # many percentage points over it; 9.2 is about 100 cp near equality,
@@ -28,8 +31,8 @@ class Settings(BaseSettings):
     deep_trigger_win_pct: float = 9.2
     # Node cap per deep-pass search, besides deep_depth (0 = depth only). A
     # node count gives the same result on a busy or a quiet PC, unlike a
-    # time limit; at Threads=1 it is roughly 1 s per million nodes here.
-    deep_nodes: int = 2_000_000
+    # time limit; at Threads=1 it is roughly 1.6 s per million nodes here.
+    deep_nodes: int = 1_000_000
     # Most positions searched per game in the deep pass (0 = no cap). The
     # user's largest swings go first, see analysis/deep_pass.py.
     deep_max_positions: int = 0

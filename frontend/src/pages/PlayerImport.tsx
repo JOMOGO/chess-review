@@ -199,7 +199,8 @@ export default function PlayerImport() {
 
 // The players already in the local database. Opening one makes it the
 // active player and shows its dashboard; it does not start an import
-// (Force import on the dashboard does that).
+// (the check for new games when the app opens, or Force import on the
+// Settings page, does that).
 function KnownPlayers({ currentId }: { currentId: string | undefined }) {
   const query = useQuery({ queryKey: ['players'], queryFn: listPlayers })
 

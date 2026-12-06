@@ -102,6 +102,22 @@ class Game(Base):
     is_bookmarked: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0",
     )
+    # What the game's current analysis was made with, written together with
+    # the classification (``taskqueue/tasks.py``): the engine the evals came
+    # from (``PositionEval.engine`` name, e.g. "stockfish-19"), the
+    # inventory depth, the deep-pass limits (``deep_nodes`` 0 = no node
+    # limit, ``deep_max_positions`` 0 = no cap) and how many critical
+    # positions the deep pass wanted before its cap. The Settings page uses
+    # them to find games analysed with a lower setting or an older engine
+    # and to estimate how long analysis takes. NULL = not known: games
+    # analysed before migration 19 get the engine and the inventory depth
+    # from their stored evals, the rest stays NULL.
+    analysis_engine: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analysis_inventory_depth: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    analysis_deep_depth: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    analysis_deep_nodes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    analysis_deep_max_positions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    analysis_deep_wanted: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     player: Mapped["Player"] = relationship(back_populates="games")
     moves: Mapped[list["GameMove"]] = relationship(
@@ -416,6 +432,12 @@ class ImportJob(Base):
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # What the job does: "import" (download + analysis), "recovery" (games
+    # still without analysis, planned at startup) or "reanalysis" (games
+    # that already have an analysis, re-done with the current settings or
+    # engine; see ``tasks.reanalyze_with_current``). NULL on rows written
+    # before migration 19 reads as an import.
+    kind: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     player: Mapped["Player"] = relationship(back_populates="import_jobs")
 

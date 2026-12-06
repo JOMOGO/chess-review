@@ -85,7 +85,8 @@ function useAutoImportOnOpen(ready: boolean) {
               })
             }
           }
-          // Otherwise leave it — the Force import button is still available.
+          // Otherwise leave it — Check for new games and Force import on the
+          // Settings page are still available.
           suppressAutoImport()
         })
         .finally(() => { autoImportInFlight = false })
