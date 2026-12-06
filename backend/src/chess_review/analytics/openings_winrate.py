@@ -185,7 +185,10 @@ async def get_opening_stats(
             "win_rate": round(r.wins / n, 3),
             # Chess-standard performance score: win=1, draw=0.5, loss=0.
             "score_rate": round(score_rate, 3),
-            "avg_cpl": round(float(cpl_row or 0), 1),
+            # None when no move of the user's in these games has a CPL (for
+            # instance games abandoned before the user's first move), so
+            # the page shows a dash instead of a misleading 0.
+            "avg_cpl": round(float(cpl_row), 1) if cpl_row is not None else None,
             "last_played_at": r.last_played_at.isoformat() if r.last_played_at else None,
             "avg_opponent_rating": (
                 round(r.opponent_rating_total / r.rated_games) if r.rated_games else None

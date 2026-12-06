@@ -32,5 +32,7 @@ The app runs in a WebView2 window with a minimum width of 900 px, in a dark and 
 ## Names and texts
 
 - Tactical motifs: names and explanations come from `lib/motifs.ts` (`motifLabel`, `motifSingular`, `motifInSentence`, `motifDescription`). Show a motif through `components/MotifName.tsx`, which explains it on hover and on keyboard focus; inside a button or link use `lib/useMotifHostTip.tsx`. On the Practice page a motif stays hidden until the puzzle is finished.
-- Dates and times are formatted by the functions in `lib/format.ts`, not by `toLocaleDateString()`.
+- Dates and times: read a timestamp from the backend with `parseTimestamp` (a timestamp without a zone is UTC) and show it with `formatDate` / `formatDateTime` from `lib/format.ts` (dd-mm-yyyy, local time), never with `toLocaleDateString()`. Time axes in charts use `timeAxisTicks` / `formatAxisDate`.
+- Other shared helpers in `lib/format.ts`: `plural()` for singular and plural, `formatMoveLoss()` for a loss that may be a mate.
+- A collapsible section uses `components/DisclosureArrow.tsx` with the `disclosure` class on its `<summary>`.
 - The interface is in English.

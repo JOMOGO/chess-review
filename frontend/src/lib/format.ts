@@ -130,6 +130,44 @@ export function formatUserEval(cp: number | null | undefined): string {
   return `${v > 0 ? '+' : v < 0 ? minus : ''}${Math.abs(v).toFixed(1)}`
 }
 
+/** A count with its noun: "1 game", "3 games"; `many` for an irregular
+ * plural ("1 opportunity", "2 opportunities"). */
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`
+}
+
+/** Evals at or beyond this (either sign) are a forced result: a mate or a
+ * tablebase win/loss (see formatUserEval). */
+const FORCED_CP = 8000
+
+/**
+ * What a move cost, for an example card. `before` and `after` are the evals
+ * before and after the move from your point of view (the eval before is
+ * what the best move keeps). A move that lets the opponent force mate is
+ * "allowed −M1"; one that lets your own forced mate go is "missed M3";
+ * other moves around a forced result show both sides ("M3 → M7"); anything
+ * else is the loss in pawns ("-8.29"), with `digits` decimals. A mate is
+ * stored as about ±10000 cp, so the plain number would read as "-101.58".
+ */
+export function formatMoveLoss(
+  cpLoss: number,
+  before: number | null | undefined,
+  after: number | null | undefined,
+  digits = 2,
+): string {
+  const forced = (cp: number | null | undefined) => cp != null && Math.abs(cp) >= FORCED_CP
+  if (after != null && after <= -FORCED_CP && (before == null || before > -FORCED_CP)) {
+    return `allowed ${formatUserEval(after)}`
+  }
+  if (before != null && before >= FORCED_CP && (after == null || after < FORCED_CP)) {
+    return `missed ${formatUserEval(before)}`
+  }
+  if (forced(before) || forced(after)) {
+    return `${formatUserEval(before)} → ${formatUserEval(after)}`
+  }
+  return `-${(cpLoss / 100).toFixed(digits)}`
+}
+
 /** A clock reading or a duration in milliseconds as m:ss ("1:05"). */
 export function formatClock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000))
@@ -181,6 +219,60 @@ export function formatDate(value: string | Date | null | undefined): string {
 export function formatDateTime(value: string | Date | null | undefined): string {
   const d = toDate(value)
   return d ? `${formatDate(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ''
+}
+
+/** How finely a time axis is labelled (see timeAxisTicks). */
+export type TimeTickUnit = 'day' | 'month' | 'year'
+
+/** A tick label on a time axis, in the order of formatDate: "05-06-2026"
+ * for days, "06-2026" for months, "2026" for years. */
+export function formatAxisDate(ms: number, unit: TimeTickUnit): string {
+  const d = new Date(ms)
+  if (unit === 'year') return String(d.getFullYear())
+  if (unit === 'month') return `${pad2(d.getMonth() + 1)}-${d.getFullYear()}`
+  return formatDate(d)
+}
+
+const TICK_STEPS: { unit: TimeTickUnit; n: number }[] = [
+  { unit: 'day', n: 1 }, { unit: 'day', n: 2 }, { unit: 'day', n: 7 }, { unit: 'day', n: 14 },
+  { unit: 'month', n: 1 }, { unit: 'month', n: 2 }, { unit: 'month', n: 3 }, { unit: 'month', n: 6 },
+  { unit: 'year', n: 1 }, { unit: 'year', n: 2 }, { unit: 'year', n: 5 }, { unit: 'year', n: 10 },
+]
+
+/**
+ * Ticks for a time axis from `min` to `max` (milliseconds): at most about
+ * `maxTicks` round moments (midnight, the first of a month, New Year, in
+ * the PC's local time) inside the range, and the unit their labels use
+ * (formatAxisDate). A range within one day gets that day.
+ */
+export function timeAxisTicks(min: number, max: number, maxTicks = 8): { ticks: number[]; unit: TimeTickUnit } {
+  const DAY = 86_400_000
+  const approx = { day: DAY, month: 30.44 * DAY, year: 365.25 * DAY }
+  const span = Math.max(0, max - min)
+  const step = TICK_STEPS.find((s) => span / (approx[s.unit] * s.n) <= maxTicks)
+    ?? TICK_STEPS[TICK_STEPS.length - 1]
+  const start = new Date(min)
+  let t: Date
+  if (step.unit === 'year') {
+    const y = Math.ceil(start.getFullYear() / step.n) * step.n
+    t = new Date(y, 0, 1)
+    if (t.getTime() < min) t = new Date(y + step.n, 0, 1)
+  } else if (step.unit === 'month') {
+    t = new Date(start.getFullYear(), start.getMonth(), 1)
+    while (t.getTime() < min || t.getMonth() % step.n !== 0) t = new Date(t.getFullYear(), t.getMonth() + 1, 1)
+  } else {
+    t = new Date(start.getFullYear(), start.getMonth(), start.getDate())
+    if (t.getTime() < min) t = new Date(t.getFullYear(), t.getMonth(), t.getDate() + 1)
+  }
+  const ticks: number[] = []
+  while (t.getTime() <= max && ticks.length < 50) {
+    ticks.push(t.getTime())
+    t = step.unit === 'year' ? new Date(t.getFullYear() + step.n, 0, 1)
+      : step.unit === 'month' ? new Date(t.getFullYear(), t.getMonth() + step.n, 1)
+        : new Date(t.getFullYear(), t.getMonth(), t.getDate() + step.n)
+  }
+  if (ticks.length === 0) ticks.push(min)
+  return { ticks, unit: step.unit }
 }
 
 /** When something comes up: "in 8 minutes (05-12-2026 14:32)". `now` is

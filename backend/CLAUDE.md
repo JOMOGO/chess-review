@@ -24,7 +24,7 @@ Re-classifying games from stored evals (no engine work) goes through the shared 
 
 Where a position's eval comes from, in order (`engine/analysis_orchestrator.py`): the in-DB cache (`PositionEval` rows that are deep enough, bulk-queried per game), the Lichess tablebase (7 pieces or fewer), the Lichess cloud (opening only, up to `cloud_max_ply`), then local Stockfish on the pinned engine. Tablebase and cloud are asked once per position.
 
-Two passes: an **inventory pass** at `inventory_depth` (14) for every position, then a **deep pass** (`analysis/deep_pass.py`) on both sides of any move whose winning chances swing by more than `deep_trigger_win_pct` (9.2 points; mate and tablebase results saturate and do not count). A deep search stops at `deep_depth` (25) or `deep_nodes` (2,000,000), whichever comes first; the node limit gives almost all of the speed and is repeatable where a time limit is not. A cached row counts as deep at either limit. `deep_max_positions` caps the positions per game (0 = no cap). One follow-up round gives a neighbouring move its other side deep too. Every search has an upper time bound (`search_timeout_s`); an engine that exceeds it is replaced and the game stays unanalyzed.
+Two passes: an **inventory pass** at `inventory_depth` (14) for every position, then a **deep pass** (`analysis/deep_pass.py`) on both sides of any move whose winning chances swing by more than `deep_trigger_win_pct` (9.2 points; mate and tablebase results saturate and do not count). A deep search stops at `deep_depth` (22) or `deep_nodes` (1,000,000), whichever comes first (the Balanced profile; see `analysis_profiles.py`); the node limit gives almost all of the speed and is repeatable where a time limit is not. A cached row counts as deep at either limit. `deep_max_positions` caps the positions per game (0 = no cap). One follow-up round gives a neighbouring move its other side deep too. Every search has an upper time bound (`search_timeout_s`); an engine that exceeds it is replaced and the game stays unanalyzed.
 
 Positions that need no search: a forced move takes the eval of the position after it; a finished position is scored from the position itself and stored as engine `terminal` at depth 254.
 
@@ -71,6 +71,10 @@ Stored moves from the Lichess cloud write castling as king-takes-rook (`e1h1`). 
 
 ## Configuration, version, updates
 
+- Analysis profiles (`analysis_profiles.py`): Fast, Balanced and Thorough set the inventory depth, deep depth, node limit and the cap per game together; the default is Balanced (deep depth 22, 1,000,000 nodes). Migration 19 pinned the older defaults for installations that had analyzed games.
+- `engine/pc_benchmark.py` measures nodes per second per engine (all engines at once, and one alone) and stores the result under the `pc_benchmark` key in `app_settings`; the estimates on the Settings page use it. It never measures while a job runs.
+- `engine_control.py` changes the number of workers without a restart when nothing runs.
+- A re-analysis is a job of `ImportJob.kind = reanalysis`. A game's new evals are written in the same transaction that replaces its classification, so a failure or a cancel leaves the old analysis intact. `Game.analysis_*` record the engine and settings a game was analyzed with; unknown counts as lower.
 - `config.py` uses `pydantic-settings` with the `CHESS_REVIEW_` prefix and `.env`. The Settings page stores its values in the database (`app_settings.py`, `api/settings.py`). Order of precedence: default, then stored value, then environment variable.
 - `util/version.py` is the only version source (pyproject in a source checkout, package metadata in the built app).
 - `updater.py` and `api/updates.py` check GitHub releases and install an update silently. `/api/update-check` answers in every startup phase; `/api/update/install` not while migrating.

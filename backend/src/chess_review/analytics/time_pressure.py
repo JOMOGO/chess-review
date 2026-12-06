@@ -33,7 +33,7 @@ from typing import Any
 from sqlalchemy import Float, Integer, and_, case, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql
+from chess_review.analytics.common import CLOCKED_TIME_CLASSES, capped_cpl_sql
 from chess_review.analytics.stats import ClusteredMean
 from chess_review.models import Game, GameMove
 
@@ -122,6 +122,34 @@ async def get_time_pressure(
         session, player_id, [time_class], since=since, until=until,
     )
     return by_class[time_class]
+
+
+# The tempo shown when none is asked for and no tempo has clocked games.
+DEFAULT_TIME_CLASS = "blitz"
+
+
+async def get_time_pressure_auto(
+    session: AsyncSession,
+    player_id: uuid.UUID,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> dict[str, Any]:
+    """:func:`get_time_pressure` for the tempo with the most games that
+    contributed moves (analysed games with clock data) in the window: what
+    the page shows before the user picks a tempo. A tie goes to the tempo
+    with more moves, then to the first in ``CLOCKED_TIME_CLASSES``; without
+    any such game it is :data:`DEFAULT_TIME_CLASS`. The chosen tempo is the
+    result's ``time_class``."""
+    by_class = await get_time_pressure_by_class(
+        session, player_id, CLOCKED_TIME_CLASSES, since=since, until=until,
+    )
+
+    def weight(tc: str) -> tuple[int, int]:
+        r = by_class[tc]
+        return r["games"], sum(b["sample_size"] for b in r["buckets"])
+
+    best = max(CLOCKED_TIME_CLASSES, key=weight)  # max keeps the first on a tie
+    return by_class[best] if by_class[best]["games"] > 0 else by_class[DEFAULT_TIME_CLASS]
 
 
 async def get_time_pressure_by_class(

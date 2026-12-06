@@ -22,7 +22,7 @@ from chess_review.analytics.openings_winrate import get_opening_stats
 from chess_review.analytics.phase_split import get_phase_examples, get_phase_performance
 from chess_review.analytics.rating_performance import get_rating_performance
 from chess_review.analytics.recommendations import get_recommendations
-from chess_review.analytics.time_pressure import get_time_pressure
+from chess_review.analytics.time_pressure import get_time_pressure, get_time_pressure_auto
 from chess_review.api.deps import parse_timestamp, require_player
 from chess_review.db import get_session
 
@@ -153,14 +153,21 @@ async def phase_examples(
 @router.get("/time-pressure")
 async def time_pressure(
     player_id: uuid.UUID,
-    time_class: ClockedTimeClass = "blitz",
+    time_class: ClockedTimeClass | None = None,
     range: Range | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    """Without ``time_class`` the tempo with the most clocked games in the
+    range is chosen (``get_time_pressure_auto``); the answer's
+    ``time_class`` says which."""
     cutoff = _resolve_since(range, None)
     return await _cached(session, player_id, "time-pressure", {
         "range": range, "time_class": time_class,
-    }, lambda: get_time_pressure(session, player_id, time_class, since=cutoff))
+    }, lambda: (
+        get_time_pressure(session, player_id, time_class, since=cutoff)
+        if time_class is not None
+        else get_time_pressure_auto(session, player_id, since=cutoff)
+    ))
 
 
 @router.get("/move-times")

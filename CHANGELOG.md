@@ -7,8 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-06
+
 ### Added
-- `CHESS_REVIEW_DATA_DIR`: an environment variable that moves everything the app keeps in `%LOCALAPPDATA%\ChessReview\` (database, log, downloaded Stockfish, WebView2 profile, backups, update downloads) to another folder, for a trial start that must not touch the real data. Without it nothing changes. Messages that point to the log name that folder.
+- **Stockfish 19.** The app downloads the official universal Windows build, checks it against its SHA-256 and test-runs it. An installation that still has Stockfish 18 downloads and tests the new engine at the first start and only then switches; if that fails the old engine keeps working, the app says why, and "Try again" retries without a restart. Existing analyses stay; new games are analyzed by Stockfish 19.
+- **Analysis profiles** on the Settings page: Fast, Balanced and Thorough set the depths and the search limit together, each with the estimated time per game and per hundred games on your PC and a recommendation for your PC. The single values are under Advanced. The new default is Balanced (deep depth 22, one million nodes per critical position); an existing installation keeps the values it had and shows them as Custom.
+- **This PC**: the app measures once how fast Stockfish runs on your PC (and again on request) and uses that for the estimates; the page also shows cores, memory and the hash memory per engine.
+- **Re-analyze your games** from the Settings page: only the games analyzed with a lower setting, or every game by the current engine. A game keeps its analysis until the new one is complete, so cancelling halfway leaves the other games as they were; notes, bookmarks and practice history stay.
+- **An explanation for every tactical motif** on hover and on keyboard focus, wherever a motif is named: the Tactics page, Practice (after a puzzle), recommendations and the game list. The explanation says what the app counts as that motif.
+- `CHESS_REVIEW_DATA_DIR` (environment variable): keeps all app data (database, log, engine, WebView2 profile, backups, update downloads) in another folder, for trial runs. Without it nothing changes.
+
+### Changed
+- **Settings page reorganised**: Analysis quality, This PC, Games, Engine and About, with one line per setting and the long explanation behind an info button.
+- **Force import** moved from the dashboard to Settings, next to "Check for new games now", with one sentence on the difference and a short confirmation. A new player without games gets a download button on the dashboard.
+- The number of **Stockfish workers** changes without a restart when nothing is running; otherwise it applies when the running analysis has finished.
+- **Dates** are shown as day-month-year in digits (05-06-2026, and 05-06-2026 14:32 with a time), in local time, everywhere.
+- Accuracy over time and rating over time use a **real time axis**: the distance on the axis is the time between games.
+- Performance by rating: win rate and average loss each have their own axis.
+- Time Pressure starts on the tempo with the most clocked games instead of always on blitz, and its chart has a legend.
+- Worst moves (Phases) and example cards show a loss that allows or misses a mate as "allowed -M1" or "missed M3" instead of a number of pawns; the list on Phases is ordered by grade, then by loss.
+- Openings: a missing average loss shows as a dash instead of 0, and each row says "as White" or "as Black".
+- Recommendations: the baseline is labelled "per move" (it averages over moves, where the dashboard averages over games). Motif names are the same words in titles and in the rest of the card.
+- The processor detection is gone: the universal Stockfish build picks the code for the processor itself.
+- Each stored evaluation records the engine that made it; evaluations by an older engine keep counting as cache.
+
+### Fixed
+- **A game that ended after midnight was shown a day early**: timestamps without a time zone were read as local time instead of UTC.
+- **Game review**: the top line had lost the opening and the date and the result label lay over the text; it now wraps. In the light theme the evaluation bar and the evaluation graph follow the theme.
+- A stored best move in king-takes-rook notation (how the Lichess cloud writes castling) is compared as the castling move it is, so "you played the best move" is recognised; existing games are re-classified from stored evaluations.
+- A **failed engine update** is shown with its reason and a retry button; it used to be invisible once the old engine worked.
+- An engine that had exited by itself could go back into the pool as if it were alive.
+- The analysis board no longer sends an impossible position to the engine (Stockfish 19 stops itself on one); a position the engine refuses is logged, the engine is replaced and the job reports the game.
+- Primary buttons keep white text in the light theme (the "Back to the dashboard" button was unreadable).
+- The engine message wraps a long path inside its card.
+- Settings said "Running now: 10" when no engine was running; collapsible sections had two arrows.
+- Tactics: "opportunityies". Game Endings: the sentence about draws says which draws it counts.
+- Bars of 0% stay visible, with a label.
 
 ## [2.2.3] - 2026-12-05
 

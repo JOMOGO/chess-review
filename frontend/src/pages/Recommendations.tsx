@@ -16,6 +16,7 @@ import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
+import DisclosureArrow from '../components/DisclosureArrow'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { withScope } from '../lib/gameLinks'
@@ -119,7 +120,9 @@ export default function Recommendations() {
       >
         <BaselineStat label="Games" value={baseline.games} />
         <BaselineStat label="Baseline accuracy" value={`${baseline.accuracy}%`} />
-        <BaselineStat label="Baseline CPL" value={baseline.avg_cpl.toFixed(1)} />
+        {/* Averaged over all your moves, so long games weigh more; the
+            dashboard's "Avg CPL" averages the per-game values instead. */}
+        <BaselineStat label="Baseline CPL per move" value={baseline.avg_cpl.toFixed(1)} />
         <BaselineStat
           label="Blunder rate"
           value={`${(baseline.blunder_rate * 100).toFixed(1)}%`}
@@ -530,10 +533,11 @@ function Catalogue() {
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       <summary
-        className="cursor-pointer select-none px-4 py-2 text-sm font-medium"
+        className="disclosure px-4 py-2 text-sm font-medium"
         style={{ color: 'var(--text-primary)' }}
       >
-        How does this work? {open ? '▴' : '▾'}
+        <DisclosureArrow open={open} />
+        How does this work?
       </summary>
       <div className="p-4 border-t" style={{ borderColor: 'var(--border)' }}>
         <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>

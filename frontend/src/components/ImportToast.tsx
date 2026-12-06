@@ -338,7 +338,9 @@ export default function ImportToast() {
     {live}
     <section
       aria-label="Import and analysis progress"
-      className="fixed top-16 right-4 bg-[#16162a] border border-gray-700 rounded-lg shadow-xl p-3 w-80 z-50 space-y-2"
+      // overflow-wrap is inherited: a long path or word in any message
+      // (an engine error names the full path) breaks inside the card.
+      className="fixed top-16 right-4 bg-[#16162a] border border-gray-700 rounded-lg shadow-xl p-3 w-80 z-50 space-y-2 [overflow-wrap:anywhere]"
     >
       {/* Engine status */}
       <div className="flex items-center justify-between">

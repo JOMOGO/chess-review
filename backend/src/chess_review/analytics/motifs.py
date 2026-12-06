@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import time_class_filter
+from chess_review.analytics.common import mover_eval, time_class_filter
 from chess_review.models import Game, GameMove, MoveTactic
 
 
@@ -95,6 +95,8 @@ async def get_motif_examples(
             GameMove.san,
             GameMove.classification,
             GameMove.cp_loss,
+            GameMove.eval_before_cp,
+            GameMove.eval_after_cp,
             Game.opening_name,
             Game.user_result,
             Game.played_at,
@@ -116,6 +118,8 @@ async def get_motif_examples(
             "san": row.san,
             "classification": row.classification,
             "cp_loss": row.cp_loss,
+            "user_eval_before": mover_eval(row.eval_before_cp, row.ply),
+            "user_eval_after": mover_eval(row.eval_after_cp, row.ply),
             "opening_name": row.opening_name,
             "user_result": row.user_result,
             "played_at": row.played_at,

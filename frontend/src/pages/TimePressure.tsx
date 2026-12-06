@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
-  LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
+  LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend,
 } from 'recharts'
 import {
   CLOCKED_TIME_CLASSES, getMoveTimes, getTimePressure,
@@ -18,34 +18,40 @@ import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
-import { formatClock, formatSpent, timeClassLabel } from '../lib/format'
+import { formatClock, formatSpent, plural, timeClassLabel } from '../lib/format'
 
 export default function TimePressure() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   // Time pressure needs one tempo with a running clock, so this page keeps
-  // its own choice. It starts from the app-wide tempo when that is one.
-  // A link can pick it with ?tempo= (e.g. from a time-pressure recommendation).
+  // its own choice. A link can pick it with ?tempo= (e.g. from a
+  // time-pressure recommendation); otherwise it starts from the app-wide
+  // tempo when that is one. Without either (null) the backend picks the
+  // tempo with the most clocked games in the range, until the user picks
+  // one in the menu.
   const [globalTimeClass] = useTimeClass()
   const [params] = useSearchParams()
-  const [timeClass, setTimeClass] = useState<ClockedTimeClass>(() => {
+  const [chosen, setTimeClass] = useState<ClockedTimeClass | null>(() => {
     const fromUrl = params.get('tempo')
     if (fromUrl && (CLOCKED_TIME_CLASSES as string[]).includes(fromUrl)) {
       return fromUrl as ClockedTimeClass
     }
     return (CLOCKED_TIME_CLASSES as string[]).includes(globalTimeClass)
       ? (globalTimeClass as ClockedTimeClass)
-      : 'blitz'
+      : null
   })
 
   const query = useQuery({
-    queryKey: ['timePressure', id, timeClass, range],
-    queryFn: () => getTimePressure(id!, timeClass, range),
+    queryKey: ['timePressure', id, chosen, range],
+    queryFn: () => getTimePressure(id!, chosen, range),
     enabled: !!id,
   })
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
+
+  // The tempo shown: the user's choice, or the one the backend picked.
+  const timeClass: ClockedTimeClass = chosen ?? query.data?.time_class ?? 'blitz'
 
   const data = query.data?.buckets ?? []
   const skipped = query.data?.skipped
@@ -96,14 +102,14 @@ export default function TimePressure() {
       </div>
 
       <p className="text-xs mb-4" style={{ color: 'var(--text-muted)' }}>
-        {query.data?.games ?? 0} games
+        {plural(query.data?.games ?? 0, 'game')}
         {controls.length > 0 &&
           ` (${controls.map((c) => `${c.time_control}: ${c.games}`).join(', ')})`}
         . Daily games have no running clock and are not part of this page.
         {skipped && skipped.total > 0 && (
           <>
             {' '}
-            {skipped.total} analysed game{skipped.total === 1 ? '' : 's'} left out:
+            {plural(skipped.total, 'analysed game')} left out:
             {skipped.no_clock > 0 && ` ${skipped.no_clock} without clock data`}
             {skipped.no_clock > 0 && skipped.unknown_time_control > 0 && ','}
             {skipped.unknown_time_control > 0 &&
@@ -133,7 +139,7 @@ export default function TimePressure() {
                 </p>
                 <p className="text-xl font-bold text-indigo-400">{d.avg_cpl.toFixed(0)}</p>
                 <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {d.sample_size} moves · {d.games} games
+                  {plural(d.sample_size, 'move')} · {plural(d.games, 'game')}
                 </p>
               </div>
             ))}
@@ -148,6 +154,15 @@ export default function TimePressure() {
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
                 <XAxis dataKey="bucket" tick={{ fill: 'var(--chart-axis)', fontSize: 12 }} />
                 <YAxis tick={{ fill: 'var(--chart-axis)' }} />
+                {/* Which line is which; the text in the theme's colour, the
+                    swatch in the line's. */}
+                <Legend
+                  formatter={(value) => (
+                    <span style={{ color: 'var(--chart-legend-text)' }}>
+                      {value === 'Avg CPL' ? 'Average CPL' : 'Blunder rate (%)'}
+                    </span>
+                  )}
+                />
                 <Tooltip
                   contentStyle={{
                     background: 'var(--tooltip-bg)',
@@ -158,14 +173,14 @@ export default function TimePressure() {
                 <Line
                   type="monotone"
                   dataKey="Avg CPL"
-                  stroke="#818cf8"
+                  stroke="var(--chart-series-1)"
                   strokeWidth={2}
                   dot={{ r: 4 }}
                 />
                 <Line
                   type="monotone"
                   dataKey="Blunder %"
-                  stroke="#ef4444"
+                  stroke="var(--text-danger)"
                   strokeWidth={2}
                   dot={{ r: 4 }}
                 />
@@ -266,8 +281,8 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
         </InfoTip>
       </h2>
       <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
-        How your errors split by thinking time, over {data.moves.toLocaleString()} moves in{' '}
-        {data.games.toLocaleString()} analysed {data.time_class} games.
+        How your errors split by thinking time, over {plural(data.moves, 'move')} in{' '}
+        {plural(data.games, `analysed ${data.time_class} game`)}.
       </p>
 
       <div
@@ -311,7 +326,7 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
         <p className="text-xs mb-4" style={{ color: 'var(--text-muted)' }}>
           Your usual time per move:{' '}
           {data.usual_times
-            .map((u) => `${formatSpent(u.usual_ms)} in ${u.time_control} (${u.moves.toLocaleString()} moves)`)
+            .map((u) => `${formatSpent(u.usual_ms)} in ${u.time_control} (${plural(u.moves, 'move')})`)
             .join(', ')}
           .
         </p>
@@ -324,7 +339,7 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
         {data.errors === 0
           ? 'No errors with a recorded time in this range.'
           : <>
-              {data.impulsive_errors.toLocaleString()} of your {data.errors.toLocaleString()} errors
+              {data.impulsive_errors.toLocaleString()} of your {plural(data.errors, 'error')}
               {' '}({share(data.impulsive_share)}) took under {quarter}% of your usual time;{' '}
               {data.impulsive_with_plenty.toLocaleString()} of those with at least {plenty}% of your
               starting time still on the clock, so the clock gave no reason to hurry.
@@ -387,7 +402,7 @@ function TimeOverTheGame({ data }: { data: MoveTimes }) {
               <span className="text-xs font-normal ml-1" style={{ color: 'var(--text-muted)' }}>per move</span>
             </p>
             <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
-              Error rate {rate(ph.error_rate)} · {ph.moves.toLocaleString()} moves
+              Error rate {rate(ph.error_rate)} · {plural(ph.moves, 'move')}
             </p>
             {ph.phase !== 'opening' && (
               <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
@@ -396,7 +411,7 @@ function TimeOverTheGame({ data }: { data: MoveTimes }) {
                   : <>
                       Clock at the start: {share(ph.clock_at_start_fraction)} of the starting time
                       {ph.clock_at_start_ms != null && ` (about ${formatClock(ph.clock_at_start_ms)})`}
-                      {ph.games_reached != null && `, over ${ph.games_reached.toLocaleString()} games`}
+                      {ph.games_reached != null && `, over ${plural(ph.games_reached, 'game')}`}
                     </>}
               </p>
             )}

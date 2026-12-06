@@ -359,12 +359,14 @@ export function getPhaseExamples(
   return request<PhaseExample[]>(`/players/${playerId}/insights/phase-performance/${phase}${qs}`);
 }
 
+/** Without `timeClass` the backend picks the tempo with the most clocked
+ * games in the range; the answer's `time_class` says which. */
 export function getTimePressure(
   playerId: string,
-  timeClass: ClockedTimeClass = 'blitz',
+  timeClass: ClockedTimeClass | null,
   range?: TimeRange,
 ) {
-  const qs = buildQs(`time_class=${timeClass}`, rangeQs(range));
+  const qs = buildQs(timeClass ? `time_class=${timeClass}` : undefined, rangeQs(range));
   return request<TimePressureResponse>(`/players/${playerId}/insights/time-pressure${qs}`);
 }
 
@@ -970,6 +972,10 @@ export interface PhaseExample {
   san: string;
   classification: string | null;
   cp_loss: number | null;
+  /** Evals before and after the move from your point of view (cp; a mate
+   * is about ±10000), so a loss that allows a mate can show as one. */
+  user_eval_before?: number | null;
+  user_eval_after?: number | null;
   opening_name: string | null;
   user_result: string;
   played_at: string;
@@ -1024,7 +1030,9 @@ export interface OpeningStat {
   losses: number;
   win_rate: number;
   score_rate: number;
-  avg_cpl: number;
+  /** Null when none of your moves in these games has a CPL (for instance
+   * games abandoned before your first move). */
+  avg_cpl: number | null;
   last_played_at: string | null;
   /** Mean opponent rating over the rated games; null without any. */
   avg_opponent_rating: number | null;
@@ -1465,6 +1473,10 @@ export interface MotifExample {
   san: string;
   classification: string | null;
   cp_loss: number | null;
+  /** Evals before and after the move from your point of view (cp; a mate
+   * is about ±10000), so a loss that allows a mate can show as one. */
+  user_eval_before?: number | null;
+  user_eval_after?: number | null;
   opening_name: string | null;
   user_result: string;
   played_at: string;
@@ -1581,6 +1593,10 @@ export interface MoveTimeExample {
   san: string;
   classification: string | null;
   cp_loss: number | null;
+  /** Evals before and after the move from your point of view (cp; a mate
+   * is about ±10000), so a loss that allows a mate can show as one. */
+  user_eval_before?: number | null;
+  user_eval_after?: number | null;
   phase: string | null;
   opening_name: string | null;
   user_result: string;
@@ -1740,6 +1756,9 @@ export interface AppSettings {
   workers_running: number;
   /** What "auto" (sf_workers = 0) means on this machine. */
   workers_auto: number;
+  /** Stockfish engines actually running now; 0 without an engine.
+   * (workers_running is the count in use for sizing, also without one.) */
+  engines_running: number;
   /** A saved worker count waiting for the running job to end. */
   workers_pending: number | null;
   workers_error: string | null;

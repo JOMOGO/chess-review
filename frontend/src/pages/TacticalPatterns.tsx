@@ -9,7 +9,7 @@ import {
 } from '../api/client'
 import ClassificationBadge from '../components/ClassificationBadge'
 import ResultBadge from '../components/ResultBadge'
-import { formatDate } from '../lib/format'
+import { formatDate, plural } from '../lib/format'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
@@ -205,7 +205,7 @@ export default function TacticalPatterns() {
           )}
 
           <p className="mt-6 text-xs" style={{ color: 'var(--text-muted)' }}>
-            {total} tactical opportunity{total === 1 ? '' : 'ies'} missed across the selected range.
+            {plural(total, 'tactical opportunity', 'tactical opportunities')} missed across the selected range.
           </p>
         </>
       )}

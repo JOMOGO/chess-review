@@ -659,16 +659,25 @@ export default function GameReview() {
           </button>
         )}
         <span style={{ color: 'var(--text-muted)' }}>&middot;</span>
-        <div className="flex items-center gap-2 flex-1 min-w-0" style={{ color: 'var(--text-secondary)' }}>
-          <span className="truncate">{game.opening_name || game.eco || 'Unknown opening'}</span>
-          <span style={{ color: 'var(--text-muted)' }}>&middot;</span>
+        {/* Opening, tempo and date, then the result. The group grows into
+            the free space but never below 16rem: with too little room the
+            row wraps (the buttons go to the next line) instead of squeezing
+            the group under its neighbours. Inside, a long opening name is
+            cut off and the tempo and date wrap as a whole. */}
+        <div
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 flex-[1_1_16rem]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          <span className="truncate max-w-full">{game.opening_name || game.eco || 'Unknown opening'}</span>
+          <span style={{ color: 'var(--text-muted)' }} aria-hidden>&middot;</span>
           <span className="whitespace-nowrap">{game.time_class} {game.time_control}</span>
-          <span style={{ color: 'var(--text-muted)' }}>&middot;</span>
+          <span style={{ color: 'var(--text-muted)' }} aria-hidden>&middot;</span>
           <span className="whitespace-nowrap">{formatDate(game.played_at)}</span>
+          <ResultBadge result={game.user_result} variant="pill" className="text-sm font-medium whitespace-nowrap">
+            {game.result} &middot; {resultPhrase(game.user_result)}
+          </ResultBadge>
         </div>
-        <ResultBadge result={game.user_result} variant="pill" className="text-sm font-medium whitespace-nowrap">
-          {game.result} &middot; {resultPhrase(game.user_result)}
-        </ResultBadge>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <button
           type="button"
           onClick={() => bookmarkMutation.mutate(!game.is_bookmarked)}
@@ -710,6 +719,7 @@ export default function GameReview() {
           {saveMutation.isPending ? 'Saving…' : 'Save annotated PGN'}
         </button>
         <SourceLink url={game.source_url} provider={game.provider} variant="button" />
+        </div>
       </div>
       {bookmarkMutation.isError && (
         <p className="text-xs mb-2" role="alert" style={{ color: 'var(--text-danger)' }}>
@@ -824,7 +834,7 @@ export default function GameReview() {
             className="rounded-lg mt-1 relative overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
             style={{
               height: 80,
-              background: '#475569',
+              background: 'var(--evalchart-bg)',
               width: boardSize > 0 ? boardSize + 26 : '100%',
             }}
           >
@@ -860,7 +870,7 @@ export default function GameReview() {
                     move and leaves blank space on the right of the chart. */}
                 <XAxis dataKey="ply" type="number" domain={[1, Math.max(1, game.moves.length)]} hide />
                 <YAxis domain={[-5, 5]} hide />
-                <ReferenceLine y={0} stroke="#e2e8f0" strokeWidth={1} strokeOpacity={0.5} />
+                <ReferenceLine y={0} stroke="var(--evalchart-zero)" strokeWidth={1} />
                 {/* Three Areas sharing the same data array (which now contains
                     synthetic (ply, 0) points at every zero crossing): two
                     solid fills clamped to their half of the y-axis, one
@@ -872,7 +882,7 @@ export default function GameReview() {
                   type="linear"
                   dataKey="evalWhite"
                   stroke="none"
-                  fill="#f8fafc"
+                  fill="var(--evalchart-white)"
                   fillOpacity={1}
                   isAnimationActive={false}
                   baseValue={0}
@@ -884,7 +894,7 @@ export default function GameReview() {
                   type="linear"
                   dataKey="evalBlack"
                   stroke="none"
-                  fill="#020617"
+                  fill="var(--evalchart-black)"
                   fillOpacity={1}
                   isAnimationActive={false}
                   baseValue={0}
@@ -895,7 +905,7 @@ export default function GameReview() {
                 <Area
                   type="linear"
                   dataKey="eval"
-                  stroke="#94a3b8"
+                  stroke="var(--evalchart-curve)"
                   strokeWidth={1.5}
                   fill="none"
                   isAnimationActive={false}
@@ -908,11 +918,11 @@ export default function GameReview() {
                     integer ply than the selected one, so we never stack two
                     lines on the same ply. */}
                 {hoverPly != null && hoverPly !== currentPly && hoverPly >= 1 && (
-                  <ReferenceLine x={hoverPly} stroke="#818cf8" strokeWidth={1} strokeOpacity={0.5} ifOverflow="hidden" />
+                  <ReferenceLine x={hoverPly} stroke="var(--evalchart-cursor)" strokeWidth={1} strokeOpacity={0.5} ifOverflow="hidden" />
                 )}
                 {/* Current-ply cursor (the branch point while exploring) */}
                 {currentPly >= 1 && (
-                  <ReferenceLine x={currentPly} stroke="#818cf8" strokeWidth={1.5} ifOverflow="hidden" />
+                  <ReferenceLine x={currentPly} stroke="var(--evalchart-cursor)" strokeWidth={1.5} ifOverflow="hidden" />
                 )}
                 {/* Blunder / mistake / miss / inaccuracy markers */}
                 {errorDots.map((d, i) => (
@@ -1336,7 +1346,8 @@ function EnginePanel({
 }) {
   const depth = lines[0]?.depth
   return (
-    <section aria-label="Live engine" className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
+    <section aria-label="Live engine" className="border rounded-lg p-3"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}>
       <div className="flex items-center justify-between mb-2">
         <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
           <span>Engine</span>
@@ -1480,14 +1491,14 @@ function EvalBar({ cp, mate, flipped }: { cp: number | null; mate: number | null
   return (
     <div
       className="rounded overflow-hidden relative flex-shrink-0 self-stretch"
-      style={{ width: 22, background: '#1f2937' }}
+      style={{ width: 22, background: 'var(--evalbar-black)' }}
     >
       {/* White block anchored to white's side of the board */}
       <div
         className="absolute left-0 right-0 transition-all duration-300"
         style={{
           height: `${whitePct}%`,
-          background: '#f1f5f9',
+          background: 'var(--evalbar-white)',
           ...(flipped ? { top: 0 } : { bottom: 0 }),
         }}
       />
@@ -1495,6 +1506,12 @@ function EvalBar({ cp, mate, flipped }: { cp: number | null; mate: number | null
       <div
         className="absolute left-0 right-0 pointer-events-none"
         style={{ top: '50%', height: 1, background: 'rgba(0,0,0,0.35)' }}
+      />
+      {/* Outline over the blocks (transparent in the dark theme): keeps
+          White's share visible against the light page. */}
+      <div
+        className="absolute inset-0 rounded pointer-events-none"
+        style={{ border: '1px solid var(--evalbar-outline)' }}
       />
       {evalText && (
         <span

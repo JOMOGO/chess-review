@@ -16,6 +16,7 @@ from chess_review.analytics.time_pressure import (
     _bucket_sql,
     bucket_index,
     get_time_pressure,
+    get_time_pressure_auto,
 )
 from chess_review.db import Base
 from chess_review.models import Game, GameMove, Player, Position
@@ -193,3 +194,40 @@ async def test_sql_buckets_match_bucket_index(mem_session: AsyncSession) -> None
         assert parsed is not None
         assert bucket == bucket_index(clock, parsed.base_seconds), (tc, clock)
 
+
+# --- the tempo chosen when none is asked for ---------------------------------------
+
+async def test_auto_tempo_is_the_one_with_most_clocked_games(mem_session: AsyncSession) -> None:
+    pid, pos = await _seed_player(mem_session)
+    for _ in range(3):
+        await _game(mem_session, pid, pos, time_control="900+10", time_class="rapid",
+                    clocks=[800_000])
+    await _game(mem_session, pid, pos, time_control="180", time_class="blitz",
+                clocks=[170_000, 100_000])
+    # Games without clock data don't count, however many there are.
+    for _ in range(5):
+        await _game(mem_session, pid, pos, time_control="60", time_class="bullet",
+                    clocks=[None])
+    tp = await get_time_pressure_auto(mem_session, pid)
+    assert tp["time_class"] == "rapid" and tp["games"] == 3
+    assert tp == await get_time_pressure(mem_session, pid, "rapid")
+
+
+async def test_auto_tempo_breaks_a_tie_on_moves_then_order(mem_session: AsyncSession) -> None:
+    pid, pos = await _seed_player(mem_session)
+    await _game(mem_session, pid, pos, time_control="900", time_class="rapid", clocks=[800_000])
+    await _game(mem_session, pid, pos, time_control="180", time_class="blitz",
+                clocks=[170_000, 100_000])
+    # One game each: blitz has more moves.
+    assert (await get_time_pressure_auto(mem_session, pid))["time_class"] == "blitz"
+    await _game(mem_session, pid, pos, time_control="60", time_class="bullet",
+                clocks=[50_000, 20_000])
+    # Same games and moves as blitz: the first in CLOCKED_TIME_CLASSES.
+    assert (await get_time_pressure_auto(mem_session, pid))["time_class"] == "bullet"
+
+
+async def test_auto_tempo_without_clocked_games_is_blitz(mem_session: AsyncSession) -> None:
+    pid, pos = await _seed_player(mem_session)
+    await _game(mem_session, pid, pos, time_control="900", time_class="rapid", clocks=[None])
+    tp = await get_time_pressure_auto(mem_session, pid)
+    assert tp["time_class"] == "blitz" and tp["games"] == 0 and tp["buckets"] == []

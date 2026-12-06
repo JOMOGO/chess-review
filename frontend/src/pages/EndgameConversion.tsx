@@ -1,7 +1,7 @@
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, LabelList,
 } from 'recharts'
 import {
   getEndgames, getEndgameExamples,
@@ -207,10 +207,18 @@ export default function EndgameConversion() {
                   cursor={{ fill: 'rgba(99, 102, 241, 0.1)' }}
                   formatter={(v) => [`${v}%`, 'Converted']}
                 />
-                <Bar dataKey="Conversion %" radius={[4, 4, 0, 0]}>
+                {/* A conversion of 0 keeps a sliver of a bar and a "0%"
+                    label, so it doesn't read as missing data. */}
+                <Bar dataKey="Conversion %" radius={[4, 4, 0, 0]} minPointSize={3}>
                   {chartData.map((d) => (
                     <Cell key={d.bucket} fill={d.fill} />
                   ))}
+                  <LabelList
+                    dataKey="Conversion %"
+                    position="top"
+                    formatter={(v) => (Number(v) === 0 ? '0%' : '')}
+                    style={{ fill: 'var(--text-secondary)', fontSize: 11 }}
+                  />
                 </Bar>
               </BarChart>
             </ResponsiveContainer>

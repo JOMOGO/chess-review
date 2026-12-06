@@ -6,7 +6,12 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import capped_cpl_sql, time_class_filter
+from chess_review.analytics.common import (
+    capped_cpl_sql,
+    error_severity_sql,
+    mover_eval,
+    time_class_filter,
+)
 from chess_review.models import Game, GameMove
 
 
@@ -113,10 +118,14 @@ async def get_phase_examples(
     since: datetime | None = None,
     time_class: str | None = None,
 ) -> list[dict]:
-    """Worst user moves in a phase, sorted by cp_loss desc — drill-down list.
+    """Worst user moves in a phase — drill-down list. Sorted by grade
+    (blunders and misses, then mistakes, then inaccuracies), then by
+    ``cp_loss`` (see ``error_severity_sql``).
 
     Only inaccuracies and worse are returned (the "good" / "best" tail is
-    huge and useless for a what-to-study-next view).
+    huge and useless for a what-to-study-next view). ``user_eval_before`` /
+    ``user_eval_after`` are the evals before and after the move from the
+    user's point of view, so a loss that allows a mate can be shown as one.
     """
     filters = [
         Game.player_id == player_id,
@@ -138,6 +147,8 @@ async def get_phase_examples(
             GameMove.san,
             GameMove.classification,
             GameMove.cp_loss,
+            GameMove.eval_before_cp,
+            GameMove.eval_after_cp,
             Game.opening_name,
             Game.user_result,
             Game.played_at,
@@ -146,7 +157,9 @@ async def get_phase_examples(
         .where(and_(*filters))
         # Newest first among equal losses, so the list doesn't depend on
         # the order SQLite happens to scan the games in.
-        .order_by(GameMove.cp_loss.desc(), Game.played_at.desc(), GameMove.ply)
+        .order_by(
+            error_severity_sql(), GameMove.cp_loss.desc(), Game.played_at.desc(), GameMove.ply,
+        )
         .limit(limit)
     )
 
@@ -159,6 +172,8 @@ async def get_phase_examples(
             "san": row.san,
             "classification": row.classification,
             "cp_loss": row.cp_loss,
+            "user_eval_before": mover_eval(row.eval_before_cp, row.ply),
+            "user_eval_after": mover_eval(row.eval_after_cp, row.ply),
             "opening_name": row.opening_name,
             "user_result": row.user_result,
             "played_at": row.played_at,

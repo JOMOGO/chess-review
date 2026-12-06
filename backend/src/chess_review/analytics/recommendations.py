@@ -952,7 +952,9 @@ async def _opening_family(
                 "score_rate": o["score_rate"],
                 "baseline_score_rate": round(base_score, 3),
                 "score_ci": _ci(points, n, z_crit),
-                "avg_cpl": o["avg_cpl"],
+                # A number in the evidence (pinned by its test): an opening
+                # without a scored move of the user's counts as 0 here.
+                "avg_cpl": o["avg_cpl"] if o["avg_cpl"] is not None else 0.0,
                 "baseline_cpl": base_cpl,
                 "cpl_z": cpl_z,
                 "flagged_on": [a for a, hit in (("score", score_hit), ("cpl", cpl_hit)) if hit],

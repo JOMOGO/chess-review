@@ -33,6 +33,7 @@ from typing import Any
 from sqlalchemy import Float, and_, case, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analytics.common import mover_eval
 from chess_review.models import Game, GameMove
 from chess_review.util.time_control import parse_time_control
 
@@ -280,8 +281,8 @@ async def _example_details(
     detail = (await session.execute(
         select(
             GameMove.game_id, GameMove.ply, GameMove.san, GameMove.classification,
-            GameMove.cp_loss, GameMove.phase, Game.opening_name, Game.user_result,
-            Game.played_at,
+            GameMove.cp_loss, GameMove.eval_before_cp, GameMove.eval_after_cp,
+            GameMove.phase, Game.opening_name, Game.user_result, Game.played_at,
         )
         .join(Game, Game.id == GameMove.game_id)
         .where(GameMove.game_id.in_(game_ids), GameMove.is_user_move.is_(True))
@@ -296,6 +297,8 @@ async def _example_details(
             "san": d.san,
             "classification": d.classification,
             "cp_loss": d.cp_loss,
+            "user_eval_before": mover_eval(d.eval_before_cp, d.ply),
+            "user_eval_after": mover_eval(d.eval_after_cp, d.ply),
             "phase": d.phase,
             "opening_name": d.opening_name,
             "user_result": d.user_result,

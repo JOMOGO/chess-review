@@ -338,6 +338,7 @@ async def test_settings_page_measures_by_itself_and_estimates_profiles(settings_
         if monkey_cores >= 2:
             body = (await http.put("/api/settings", json={"sf_workers": 2})).json()
             assert body["workers_running"] == 2 and body["workers_pending"] is None
+            assert body["engines_running"] == 2
             assert body["benchmark"]["stale"] is True or body["benchmark_status"] == "running"
             assert settings.sf_workers == 2
 

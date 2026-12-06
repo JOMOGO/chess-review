@@ -13,7 +13,7 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
-import { formatDate } from '../lib/format'
+import { formatAxisDate, formatDate, parseTimestamp, timeAxisTicks } from '../lib/format'
 
 export default function AccuracyTrend() {
   const { id } = useParams<{ id: string }>()
@@ -35,8 +35,11 @@ export default function AccuracyTrend() {
   const withRolling = data.map((d, i) => {
     const window = data.slice(Math.max(0, i - 19), i + 1)
     const avg = window.reduce((s, p) => s + p.accuracy, 0) / window.length
-    return { ...d, rollingAccuracy: Math.round(avg * 10) / 10, date: formatDate(d.played_at) }
+    // `t`: the moment of the game, so the distance along the axis is time.
+    return { ...d, rollingAccuracy: Math.round(avg * 10) / 10, t: parseTimestamp(d.played_at).getTime() }
   })
+  const times = withRolling.map((d) => d.t)
+  const axis = times.length > 0 ? timeAxisTicks(Math.min(...times), Math.max(...times)) : null
 
   const avgAccuracy = data.length > 0
     ? Math.round(data.reduce((s, d) => s + d.accuracy, 0) / data.length * 10) / 10
@@ -105,7 +108,15 @@ export default function AccuracyTrend() {
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={withRolling}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
-                <XAxis dataKey="date" tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} interval="preserveStartEnd" />
+                <XAxis
+                  dataKey="t"
+                  type="number"
+                  scale="time"
+                  domain={['dataMin', 'dataMax']}
+                  ticks={axis?.ticks}
+                  tickFormatter={(v: number) => formatAxisDate(v, axis?.unit ?? 'day')}
+                  tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+                />
                 <YAxis domain={[0, 100]} tick={{ fill: 'var(--chart-axis)' }} />
                 <ReferenceLine y={avgAccuracy} stroke="#6366f1" strokeDasharray="5 5" />
                 <Tooltip
@@ -114,13 +125,16 @@ export default function AccuracyTrend() {
                     border: '1px solid var(--tooltip-border)',
                     color: 'var(--text-primary)',
                   }}
+                  labelFormatter={(v) => formatDate(new Date(Number(v)))}
                   formatter={(v, name) => [
                     `${v}%`,
                     name === 'rollingAccuracy' ? 'Rolling Avg' : 'Game Accuracy',
                   ]}
                 />
-                <Line type="monotone" dataKey="accuracy" stroke="#4b556340" dot={false} strokeWidth={1} />
-                <Line type="monotone" dataKey="rollingAccuracy" stroke="#818cf8" dot={false} strokeWidth={2.5} />
+                {/* Straight segments: on a time axis a smoothed curve would
+                    bulge through the months without games. */}
+                <Line type="linear" dataKey="accuracy" stroke="#4b556340" dot={false} strokeWidth={1} />
+                <Line type="linear" dataKey="rollingAccuracy" stroke="#818cf8" dot={false} strokeWidth={2.5} />
               </LineChart>
             </ResponsiveContainer>
           </div>

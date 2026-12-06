@@ -18,7 +18,8 @@ export function classColor(classification: string): string {
 
 /**
  * Colour of a classification marker on the game review's eval chart. The
- * chart has the same slate background in both themes, so these are fixed.
+ * same in both themes: the marker's fill or its dark outline stands out
+ * against the chart's fills and slate in either theme (index.css).
  */
 export function classChartColor(classification: string): string {
   return `var(--cls-chart-${classification}, var(--cls-chart-blunder))`

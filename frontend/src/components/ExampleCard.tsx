@@ -2,13 +2,16 @@ import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import ClassificationBadge from './ClassificationBadge'
 import ResultBadge from './ResultBadge'
-import { formatDate } from '../lib/format'
+import { formatDate, formatMoveLoss } from '../lib/format'
 
 export interface ExampleMove {
   ply: number
   san: string
   classification: string | null
   cp_loss: number | null
+  /** Evals before and after the move, your point of view (see formatMoveLoss). */
+  user_eval_before?: number | null
+  user_eval_after?: number | null
   opening_name: string | null
   user_result: string
   played_at: string | null
@@ -21,8 +24,8 @@ function moveText(ply: number, san: string): string {
 
 /**
  * One example move (a mistake you made), linking to the game review at
- * that move: move + classification + centipawn loss, then the opening, the
- * result and the date.
+ * that move: move + classification + what it cost (pawns, or the mate it
+ * allowed or missed), then the opening, the result and the date.
  * - `card` (Tactical Patterns): roomy card, result on the first line;
  * - `compact` (Phase page columns): tight two-line card.
  * `extra` (card only) adds a line under the opening and date, e.g. the time
@@ -60,7 +63,7 @@ export default function ExampleCard({
           {ex.classification && <ClassificationBadge classification={ex.classification} size="xs" />}
           {ex.cp_loss != null && (
             <span className="text-[11px] font-mono ml-auto" style={{ color: 'var(--text-muted)' }}>
-              -{(ex.cp_loss / 100).toFixed(2)}
+              {formatMoveLoss(ex.cp_loss, ex.user_eval_before, ex.user_eval_after, 2)}
             </span>
           )}
         </div>
@@ -88,7 +91,7 @@ export default function ExampleCard({
           {ex.classification && <ClassificationBadge classification={ex.classification} />}
           {ex.cp_loss != null && (
             <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              -{(ex.cp_loss / 100).toFixed(1)}
+              {formatMoveLoss(ex.cp_loss, ex.user_eval_before, ex.user_eval_after, 1)}
             </span>
           )}
         </div>

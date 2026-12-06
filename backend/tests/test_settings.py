@@ -140,6 +140,8 @@ async def test_get_settings(http: httpx.AsyncClient) -> None:
     assert body["data_dir"] == str(get_app_data_dir())
     assert body["log_file"] == str(get_log_path())
     assert body["workers_running"] == 3
+    # No engine pool in this bare app: nothing runs, whatever the count.
+    assert body["engines_running"] == 0
     assert body["cpu_count"] >= 1 and body["workers_auto"] >= 1
     items = body["settings"]
     assert set(items) == set(app_settings.SPECS)

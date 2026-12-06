@@ -20,7 +20,7 @@ import { usePlayerProvider } from '../lib/usePlayerData'
 import { providerName } from '../lib/provider'
 import { gameHref, useFromHere, withScope } from '../lib/gameLinks'
 import {
-  colorIcon, formatDate, formatUserEval, resultColor, terminationLabel,
+  colorIcon, formatDate, formatUserEval, plural, resultColor, terminationLabel,
 } from '../lib/format'
 
 const OUTCOME_TITLE: Record<string, string> = { win: 'Wins', draw: 'Draws', loss: 'Losses' }
@@ -35,8 +35,6 @@ const CHOSEN_DRAW_PHRASE: Record<string, [string, string]> = {
 }
 
 const pct = (n: number, d: number) => (d > 0 ? `${Math.round((n / d) * 100)}%` : '–')
-const plural = (n: number, word: string, many = `${word}s`) =>
-  `${n.toLocaleString()} ${n === 1 ? word : many}`
 // "All 12 resignations", but "The 1 resignation".
 const allOf = (n: number) => (n === 1 ? 'The' : 'All')
 
@@ -389,7 +387,7 @@ function ResignedHoldable({ data, playerId, range, timeClass }: SectionProps) {
                     ({pct(r.count, r.analyzed)}) came in a position that was not clearly lost.
                   </>}
           {r.resignations > 0 && r.analyzed > 0 && r.analyzed < r.resignations &&
-            ` ${r.resignations - r.analyzed} of your ${r.resignations} resignations are not analysed yet.`}
+            ` ${r.resignations - r.analyzed} of your ${plural(r.resignations, 'resignation')} ${r.resignations - r.analyzed === 1 ? 'is' : 'are'} not analysed yet.`}
         </p>
         {r.resignations > 0 && (
           <div className="mt-3">
@@ -440,7 +438,9 @@ function DrawnFromWon({ data, playerId, range, timeClass }: SectionProps) {
                     by agreement, repetition or stalemate ({pct(d.count, d.analyzed)}) came from a won position.
                   </>}
           {d.draws > 0 && d.analyzed > 0 && d.analyzed < d.draws &&
-            ` ${d.draws - d.analyzed} of those ${d.draws} draws are not analysed yet.`}
+            ` ${d.draws - d.analyzed} of these ${plural(d.draws, 'draw')} ${d.draws - d.analyzed === 1 ? 'is' : 'are'} not analysed yet.`}
+          {d.draws > 0 &&
+            ' Draws for other reasons (insufficient material, the 50-move rule) are not counted here.'}
         </p>
         {links.length > 0 && (
           <div className="mt-3 flex gap-4 flex-wrap">

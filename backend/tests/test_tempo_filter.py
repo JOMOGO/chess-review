@@ -172,6 +172,10 @@ async def test_time_pressure_endpoint_takes_only_clocked_tempos(
     assert resp.status_code == 200
     body = resp.json()
     assert body["games"] == 2 and body["skipped"]["total"] == 0
+    # Without a tempo the page starts on the one with the most clocked
+    # games: 3 blitz against 2 rapid.
+    auto = (await http.get(base)).json()
+    assert auto["time_class"] == "blitz" and auto["games"] == 3
     assert (await http.get(base, params={"time_class": "daily"})).status_code == 422
     assert (await http.get(base, params={"time_class": "classical"})).status_code == 200
     assert (await http.get(base, params={"time_class": "correspondence"})).status_code == 422

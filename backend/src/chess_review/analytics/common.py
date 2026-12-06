@@ -52,6 +52,31 @@ def capped_cpl(cp_loss: int) -> int:
     return min(cp_loss, CPL_CAP)
 
 
+def mover_eval(cp: int | None, ply: int) -> int | None:
+    """A stored White-POV eval (``GameMove.eval_before_cp`` /
+    ``eval_after_cp``) from the point of view of the side that played ply
+    ``ply`` (odd plies are White's). For the user's own moves that is the
+    user's point of view, which is how the frontend shows evals
+    (``formatUserEval``: mate in n is ``±(10000 - 10n)``)."""
+    if cp is None:
+        return None
+    return cp if ply % 2 == 1 else -cp
+
+
+# Severity of an error grade for "worst moves" lists: a blunder or a miss
+# first, then mistakes, then inaccuracies; ties are broken by ``cp_loss``.
+# Sorting by ``cp_loss`` alone would rank a mistake made in an already lost
+# position (minus 3 to mated: about 9,700 cp on the mate scale) above a real
+# eight-pawn blunder.
+def error_severity_sql() -> Any:
+    """SQL expression: 0 for blunder/miss, 1 for mistake, 2 otherwise."""
+    return case(
+        (GameMove.classification.in_(("blunder", "miss")), 0),
+        (GameMove.classification == "mistake", 1),
+        else_=2,
+    )
+
+
 def capped_cpl_sql() -> Any:
     """SQL expression: ``GameMove.cp_loss`` capped at ``CPL_CAP`` (NULL
     stays NULL, so ``avg`` still skips it)."""

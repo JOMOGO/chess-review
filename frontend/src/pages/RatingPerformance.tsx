@@ -2,14 +2,16 @@ import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
-  LineChart, Line, CartesianGrid,
+  LineChart, Line, CartesianGrid, LabelList,
 } from 'recharts'
 import {
   getRatingHistory, getRatingPerformance, listGames,
   type RatingBucket, type RatingPoint, type TimeClassFilter, type TimeRange,
 } from '../api/client'
 import SegmentedControl from '../components/SegmentedControl'
-import { formatDate, timeClassLabel } from '../lib/format'
+import {
+  formatAxisDate, formatDate, parseTimestamp, timeAxisTicks, timeClassLabel,
+} from '../lib/format'
 import { providerName } from '../lib/provider'
 import { usePlayerProvider } from '../lib/usePlayerData'
 import BackButton from '../components/BackButton'
@@ -93,19 +95,49 @@ export default function RatingPerformance() {
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 350 }}
           >
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData}>
+              {/* Two measures with their own scale: the win rate (0-100%)
+                  on the left axis, the average CPL on the right. A win
+                  rate of 0 keeps a sliver of a bar and a "0%" label, so it
+                  doesn't read as missing data. */}
+              <BarChart data={chartData} margin={{ top: 16, right: 8, left: 8, bottom: 0 }}>
                 <XAxis dataKey="bucket" tick={{ fill: 'var(--chart-axis)' }} />
-                <YAxis tick={{ fill: 'var(--chart-axis)' }} />
+                <YAxis
+                  yAxisId="win"
+                  domain={[0, 100]}
+                  tickFormatter={(v: number) => `${v}%`}
+                  tick={{ fill: 'var(--chart-axis)' }}
+                  label={{ value: 'Win rate (%)', angle: -90, position: 'insideLeft', fill: 'var(--chart-axis)', fontSize: 12, style: { textAnchor: 'middle' } }}
+                />
+                <YAxis
+                  yAxisId="cpl"
+                  orientation="right"
+                  tick={{ fill: 'var(--chart-axis)' }}
+                  label={{ value: 'Average CPL (centipawns)', angle: 90, position: 'insideRight', fill: 'var(--chart-axis)', fontSize: 12, style: { textAnchor: 'middle' } }}
+                />
                 <Tooltip
                   contentStyle={{
                     background: 'var(--tooltip-bg)',
                     border: '1px solid var(--tooltip-border)',
                     color: 'var(--text-primary)',
                   }}
+                  formatter={(v, name) => [name === 'Win %' ? `${v}%` : String(v), name === 'Win %' ? 'Win rate' : 'Average CPL']}
                 />
-                <Legend />
-                <Bar dataKey="Win %" fill="#22c55e" />
-                <Bar dataKey="Avg CPL" fill="#818cf8" />
+                <Legend
+                  formatter={(value) => (
+                    <span style={{ color: 'var(--chart-legend-text)' }}>
+                      {value === 'Win %' ? 'Win rate (%, left axis)' : 'Average CPL (right axis)'}
+                    </span>
+                  )}
+                />
+                <Bar yAxisId="win" dataKey="Win %" fill="var(--chart-series-2)" minPointSize={3}>
+                  <LabelList
+                    dataKey="Win %"
+                    position="top"
+                    formatter={(v) => (Number(v) === 0 ? '0%' : '')}
+                    style={{ fill: 'var(--text-secondary)', fontSize: 11 }}
+                  />
+                </Bar>
+                <Bar yAxisId="cpl" dataKey="Avg CPL" fill="var(--chart-series-1)" />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -244,6 +276,11 @@ function RatingOverTime({
     ? timeClass
     : urlTempo && data.series[urlTempo] ? urlTempo : data.default
   const series = shown ? data.series[shown] : undefined
+  const points = (series?.points ?? []).flatMap((p) => (p.played_at
+    ? [{ t: parseTimestamp(p.played_at).getTime(), rating: p.rating }]
+    : []))
+  const times = points.map((p) => p.t)
+  const axis = times.length > 0 ? timeAxisTicks(Math.min(...times), Math.max(...times)) : null
 
   return (
     <section className="mt-10">
@@ -304,14 +341,19 @@ function RatingOverTime({
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 320 }}
           >
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart
-                data={series.points.map((p) => ({
-                  date: formatDate(p.played_at),
-                  rating: p.rating,
-                }))}
-              >
+              <LineChart data={points}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
-                <XAxis dataKey="date" tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} interval="preserveStartEnd" />
+                {/* A time axis: the distance between two games is the time
+                    between them. */}
+                <XAxis
+                  dataKey="t"
+                  type="number"
+                  scale="time"
+                  domain={['dataMin', 'dataMax']}
+                  ticks={axis?.ticks}
+                  tickFormatter={(v: number) => formatAxisDate(v, axis?.unit ?? 'day')}
+                  tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+                />
                 <YAxis
                   domain={['dataMin - 20', 'dataMax + 20']}
                   allowDecimals={false}
@@ -323,10 +365,13 @@ function RatingOverTime({
                     border: '1px solid var(--tooltip-border)',
                     color: 'var(--text-primary)',
                   }}
+                  labelFormatter={(v) => formatDate(new Date(Number(v)))}
                   formatter={(v) => [String(v), `${timeClassLabel(shown)} rating`]}
                 />
+                {/* A step: the rating after a game holds until the next
+                    one, also through months without games. */}
                 <Line
-                  type="monotone"
+                  type="stepAfter"
                   dataKey="rating"
                   stroke="#818cf8"
                   strokeWidth={2}

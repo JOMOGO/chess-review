@@ -156,6 +156,7 @@ async def _response(
         cpu_count=cores,
         workers_running=workers,
         workers_auto=app_settings.auto_worker_count(cores),
+        engines_running=int(pool.pool_size) if pool is not None else 0,
         workers_pending=control.pending_workers if control is not None else None,
         workers_error=control.resize_error if control is not None else None,
         ram_mb=total_ram_mb(),

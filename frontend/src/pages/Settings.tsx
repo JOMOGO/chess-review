@@ -10,6 +10,7 @@ import {
 import QueryError from '../components/QueryError'
 import InfoTip from '../components/InfoTip'
 import SegmentedControl from '../components/SegmentedControl'
+import DisclosureArrow from '../components/DisclosureArrow'
 import { setStoredImport } from '../lib/storage'
 import { useImportRunning, useStoredPlayer } from '../lib/usePlayerData'
 import { providerName } from '../lib/provider'
@@ -528,10 +529,11 @@ function AdvancedSection({ children }: { children: ReactNode }) {
       style={{ borderColor: 'var(--border)' }}
     >
       <summary
-        className="cursor-pointer select-none px-3 py-2 text-sm font-medium"
+        className="disclosure px-3 py-2 text-sm font-medium"
         style={{ color: 'var(--text-primary)' }}
       >
-        Advanced {open ? '▴' : '▾'}
+        <DisclosureArrow open={open} />
+        Advanced
       </summary>
       <div className="px-3 pb-3 pt-3 border-t" style={{ borderColor: 'var(--border)' }}>
         {children}
@@ -661,7 +663,9 @@ function Workers({ data }: { data: AppSettings }) {
         if (next.workers_error) setError(next.workers_error)
         else if (next.workers_pending !== null) {
           setMessage('Saved. An analysis is running; the engines change as soon as it has finished.')
-        } else setMessage(`✓ Saved. ${next.workers_running} ${next.workers_running === 1 ? 'engine runs' : 'engines run'} now.`)
+        } else if (next.engines_running > 0) {
+          setMessage(`✓ Saved. ${next.engines_running} ${next.engines_running === 1 ? 'engine runs' : 'engines run'} now.`)
+        } else setMessage('✓ Saved. Applies when Stockfish runs.')
       })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Could not save.'))
       .finally(() => setSaving(false))
@@ -675,7 +679,7 @@ function Workers({ data }: { data: AppSettings }) {
       envVar={item.env_var}
       line={<>
         Games analyzed at the same time. Applies at once, or when the running analysis has
-        finished. Running now: {data.workers_running}.
+        finished.{data.engines_running > 0 && ` Running now: ${data.engines_running}.`}
       </>}
       tip={<>
         How many games are analyzed at the same time, one engine (one core) each. Auto uses

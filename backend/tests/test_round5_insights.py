@@ -308,9 +308,12 @@ async def test_move_times_quick_errors_and_phases(mem_session: AsyncSession) -> 
     user = [(1, 10_000, 590_000, "good", "opening"), (3, 30_000, 560_000, "good", "middlegame"),
             (5, 2_000, 558_000, "blunder", "middlegame"), (7, 38_000, 520_000, "mistake", "endgame")]
     for ply, spent, clock, cls, phase in user:
+        # The blunder (ply 5) allows mate in three: White-POV evals as stored.
         s.add(GameMove(game_id=g.id, ply=ply, san="x", uci="a2a3", position_before_id=pos,
                        position_after_id=pos, is_user_move=True, clock_remaining_ms=clock,
-                       time_spent_ms=spent, classification=cls, phase=phase, cp_loss=0))
+                       time_spent_ms=spent, classification=cls, phase=phase, cp_loss=0,
+                       eval_before_cp=30 if ply == 5 else None,
+                       eval_after_cp=-9970 if ply == 5 else None))
         s.add(GameMove(game_id=g.id, ply=ply + 1, san="y", uci="a7a6", position_before_id=pos,
                        position_after_id=pos, is_user_move=False, clock_remaining_ms=clock,
                        time_spent_ms=1, classification="good", phase=phase, cp_loss=0))
@@ -327,6 +330,8 @@ async def test_move_times_quick_errors_and_phases(mem_session: AsyncSession) -> 
     assert (ex["ply"], ex["classification"], ex["time_spent_ms"], ex["clock_before_ms"]) == (
         5, "blunder", 2_000, 560_000,
     )
+    # The example card's evals are from the user's point of view.
+    assert (ex["user_eval_before"], ex["user_eval_after"]) == (30, -9970)
     phases = {p["phase"]: p for p in out["phases"]}
     assert phases["middlegame"]["avg_spent_ms"] == 16_000
     assert phases["middlegame"]["error_rate"] == 0.5

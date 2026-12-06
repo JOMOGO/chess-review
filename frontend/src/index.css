@@ -51,9 +51,24 @@
   --cls-blunder: #f87171;
   --cls-miss: #c084fc;
   --cls-brilliant: #22d3ee;
-  /* Markers on the eval chart: its slate background is the same in both
-     themes, so these are not redefined below. With their dark outline they
-     reach 3:1 against the slate, the white and the black fill. */
+  /* The game page's eval bar (left of the board) and eval chart (under it).
+     White's share is light and Black's dark in both themes; the light theme
+     uses a lighter frame and slate so they don't sit as a dark block on the
+     page, an outline so White's share shows on the white page, and a darker
+     curve and zero line. */
+  --evalbar-white: #f1f5f9;
+  --evalbar-black: #1f2937;
+  --evalbar-outline: transparent;
+  --evalchart-bg: #475569;
+  --evalchart-white: #f8fafc;
+  --evalchart-black: #020617;
+  --evalchart-curve: #94a3b8;
+  --evalchart-zero: rgba(226, 232, 240, 0.5);
+  --evalchart-cursor: #818cf8;
+  /* Markers on the eval chart, the same in both themes, so these are not
+     redefined below. Against the black fill and the dark theme's slate
+     their fill reaches 3:1; against the white fill and the light theme's
+     slate their dark outline does. */
   --cls-chart-inaccuracy: #facc15;
   --cls-chart-mistake: #fb923c;
   --cls-chart-blunder: #fca5a5;
@@ -75,6 +90,12 @@
      in both themes, ringed with --text-muted so it shows on either card. */
   --side-white: #ffffff;
   --side-black: #000000;
+
+  /* Two series in one chart (Performance by Rating), and the text of a
+     chart legend. */
+  --chart-series-1: #818cf8;
+  --chart-series-2: #22c55e;
+  --chart-legend-text: var(--text-secondary);
 
   /* Tactical motifs (Tactical Patterns). */
   --motif-back_rank_mate: #f87171;
@@ -123,6 +144,19 @@
 
   --focus-ring: #4f46e5;
   --text-danger: #b91c1c;
+
+  --evalbar-white: #ffffff;
+  --evalbar-black: #475569;
+  --evalbar-outline: #64748b;
+  --evalchart-bg: #cbd5e1;
+  --evalchart-white: #ffffff;
+  --evalchart-black: #334155;
+  --evalchart-curve: #475569;
+  --evalchart-zero: rgba(51, 65, 85, 0.6);
+  --evalchart-cursor: #4338ca;
+
+  --chart-series-1: #4f46e5;
+  --chart-series-2: #15803d;
   --success: #166534;
   --warning: #92400e;
   --source-cloud: #1d4ed8;
@@ -178,6 +212,17 @@ body {
   color: var(--text-primary);
 }
 
+/* A <summary> that draws its own turning arrow (components/DisclosureArrow):
+   the browser's marker is hidden, so there is only one. */
+summary.disclosure {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+summary.disclosure::-webkit-details-marker {
+  display: none;
+}
+
 /* Grey utility text follows the theme's muted colour in both themes, so it
    keeps 4.5:1 (Tailwind's gray-500/600 are too dark on the dark cards).
    In the utilities layer after Tailwind's own rules: it replaces their
@@ -206,8 +251,10 @@ body {
   border-color: var(--border) !important;
 }
 
-/* Text colors */
-[data-theme="light"] .text-white {
+/* Text colors. White text on a filled accent background (bg-indigo-*,
+   e.g. the primary buttons) stays white: on the indigo it keeps its
+   contrast, and the light theme's dark text would not. */
+[data-theme="light"] .text-white:not([class*="bg-indigo-"]) {
   color: var(--text-primary) !important;
 }
 [data-theme="light"] .text-gray-300,

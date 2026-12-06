@@ -194,10 +194,13 @@ class SettingsResponse(BaseModel):
     # migration go (db_backup.py); None for a database that is not a file.
     backup_dir: str | None
     cpu_count: int
-    # Stockfish engines running now, and what "auto" (sf_workers = 0) means
-    # on this machine.
+    # The worker count in use: the running pool's size, or without a running
+    # engine the count it would start with (what Hash and the estimates are
+    # sized for); and what "auto" (sf_workers = 0) means on this machine.
     workers_running: int
     workers_auto: int
+    # Stockfish engines actually running in the pool now; 0 without an engine.
+    engines_running: int = 0
     # A saved worker count that waits for the running job (or engine
     # update) to end; None when nothing waits.
     workers_pending: int | None = None

@@ -50,7 +50,8 @@ interface Aggregate {
   draws: number
   losses: number
   score_rate: number
-  avg_cpl: number
+  /** Over the merged rows that have a CPL; null when none has. */
+  avg_cpl: number | null
   /** Over the rated games of all merged rows; null without any. */
   avg_opponent_rating: number | null
 }
@@ -61,12 +62,26 @@ function aggregate(items: OpeningStat[]): Aggregate {
   const draws = items.reduce((s, o) => s + o.draws, 0)
   const losses = items.reduce((s, o) => s + o.losses, 0)
   const score_rate = games > 0 ? (wins + 0.5 * draws) / games : 0
-  const totalCpl = items.reduce((s, o) => s + o.avg_cpl * o.games, 0)
-  const avg_cpl = games > 0 ? totalCpl / games : 0
+  const withCpl = items.filter((o) => o.avg_cpl != null)
+  const cplGames = withCpl.reduce((s, o) => s + o.games, 0)
+  const totalCpl = withCpl.reduce((s, o) => s + (o.avg_cpl ?? 0) * o.games, 0)
+  const avg_cpl = cplGames > 0 ? totalCpl / cplGames : null
   const ratingTotal = items.reduce((s, o) => s + (o.opponent_rating_total ?? 0), 0)
   const rated = items.reduce((s, o) => s + (o.rated_games ?? 0), 0)
   const avg_opponent_rating = rated > 0 ? ratingTotal / rated : null
   return { games, wins, draws, losses, score_rate, avg_cpl, avg_opponent_rating }
+}
+
+/** The average CPL of a row; a dash when no move of yours in those games
+ * has one (e.g. games that ended before your first move). */
+function Cpl({ value }: { value: number | null }) {
+  return value == null ? (
+    <span style={{ color: 'var(--text-muted)' }} title="No analysed move of yours in these games">
+      – CPL
+    </span>
+  ) : (
+    <span style={{ color: 'var(--text-muted)' }}>{value.toFixed(1)} CPL</span>
+  )
 }
 
 function AvgOpp({ rating }: { rating: number | null }) {
@@ -303,12 +318,14 @@ export default function OpeningStats({
                 const o = item?.payload as OpeningStat | undefined
                 if (!o) return [`${Math.round(Number(_v) * 100)}%`, 'Score']
                 return [
-                  `${Math.round(o.score_rate * 100)}% · ${o.games}g (+${o.wins} =${o.draws} -${o.losses}) · ${o.avg_cpl} CPL`,
+                  `${Math.round(o.score_rate * 100)}% · ${o.games}g (+${o.wins} =${o.draws} -${o.losses}) · ${o.avg_cpl ?? '–'} CPL`,
                   o.opening_name,
                 ]
               }}
             />
-            <Bar dataKey="score_rate" radius={[0, 4, 4, 0]}>
+            {/* A score of 0 keeps a sliver of a bar, so its label shows
+                and it doesn't read as missing data. */}
+            <Bar dataKey="score_rate" radius={[0, 4, 4, 0]} minPointSize={3}>
               {chartData.map((entry, i) => (
                 <Cell
                   key={i}
@@ -422,10 +439,13 @@ function OpeningRow({
         className="w-full p-3 flex items-center justify-between text-left hover:opacity-90"
       >
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-lg">{colorIcon(opening.color)}</span>
+          <span className="text-lg" aria-hidden>{colorIcon(opening.color)}</span>
           <div className="min-w-0">
             <span className="text-sm truncate" style={{ color: 'var(--text-primary)' }}>
               {opening.opening_name}
+            </span>
+            <span className="text-xs ml-2" style={{ color: 'var(--text-secondary)' }}>
+              as {opening.color === 'white' ? 'White' : 'Black'}
             </span>
             {opening.eco && (
               <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }}>
@@ -436,7 +456,7 @@ function OpeningRow({
         </div>
         <div className="flex items-center gap-4 text-sm">
           <span style={{ color: 'var(--text-muted)' }}>{opening.games} games</span>
-          <span style={{ color: 'var(--text-muted)' }}>{opening.avg_cpl} CPL</span>
+          <Cpl value={opening.avg_cpl} />
           <AvgOpp rating={opening.avg_opponent_rating} />
           <WdlBar wins={opening.wins} draws={opening.draws} losses={opening.losses} />
           <span className={`font-bold w-12 text-right ${scoreColor(opening.score_rate)}`}>
@@ -520,7 +540,7 @@ function GroupBlock({
         </div>
         <div className="flex items-center gap-4 text-sm">
           <span style={{ color: 'var(--text-muted)' }}>{agg.games} games</span>
-          <span style={{ color: 'var(--text-muted)' }}>{agg.avg_cpl.toFixed(1)} CPL</span>
+          <Cpl value={agg.avg_cpl} />
           <AvgOpp rating={agg.avg_opponent_rating} />
           <WdlBar wins={agg.wins} draws={agg.draws} losses={agg.losses} />
           <span className={`font-bold w-12 text-right ${scoreColor(agg.score_rate)}`}>
