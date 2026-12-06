@@ -9,15 +9,23 @@ surfaces patterns across all your games — not just one-off blunders.
 - **Per-game review** with a Lichess-style eval bar, bottom eval chart with phase bands and blunder/mistake dots, move classification (best / good / inaccuracy / mistake / blunder / miss), the stored best move and main line, jumps to your next/previous error, and an **interactive analysis board**: play out any variation and get live multi-PV Stockfish lines with ranked arrows for the position on the board.
 - **Unified Openings page** with two views of the same data: a *Win Rates* list grouped by ECO family or name prefix (collapsible) and a *Move Tree* showing your moves stacked by shared lines. Win rate uses the chess-standard score = (W + 0.5·D) / N.
 - **Move Tree** with per-position W-D-L bars, score%, and a colour filter so you can view your repertoire one colour at a time.
-- **Phase performance** — opening vs. middlegame vs. endgame CPL.
-- **Time-pressure curve** — accuracy as a function of clock remaining.
-- **Accuracy trend** over time, **rating performance** by opponent rating bucket, **tactical motif** classifier for missed forks/pins/skewers, and **endgame conversion** stats.
+- **What should you train?** — recommendations that are only shown when the pattern passes a significance test and is large enough to matter, each with its evidence in plain language and a link to the games it is about. Patterns that are large but rest on too few games are listed apart as *Possible patterns*.
+- **Practice** — your own mistakes, blunders and misses as puzzles: find the move you missed, with three tries and a hint. **Today's 10** is a fixed daily set (what is due for repetition first, then your weakest area, then a spread over phases and motifs) with a streak of days; **Free practice** lets you filter by phase, motif or opening. After a puzzle the board shows the best move in green and the move you played in red.
+- **Phase performance** — opening vs. middlegame vs. endgame, with your worst moves per phase.
+- **Time pressure** — errors by the share of your clock that was left, the time you spend per phase, and whether your mistakes are quick moves or long thinks.
+- **Tactics** — which motifs you miss (each explained on hover) and how often you punish your opponent's mistakes.
+- **Endgames** — how often you convert a won endgame, per type. **Game endings** — how your games end: lost on time in a position that was fine, resigned in a tenable position, drawn from a won one.
+- **Accuracy trend** and **rating history** per tempo, and **rating performance** against what your rating predicts.
+- **Notes and bookmarks** per game, and export of an **annotated PGN** (evaluations, clock times, error marks and the engine's line as a variation).
+- A **tempo filter** (bullet, blitz, rapid, classical, daily) next to the time range on every analysis, so bullet and rapid are never averaged together.
 
 ## How it works
 
 - Imports chess.com monthly archives or the Lichess game export newest-first, parses PGNs with `python-chess`, and **deduplicates positions** across games via a normalized FEN key (halfmove/fullmove stripped).
 - **Only standard chess from the normal starting position** is imported: other variants (Chess960, crazyhouse, bughouse, three-check, King of the Hill, ...), games from a set-up position, aborted or never-started games and games whose PGN can't be read are skipped and counted; the progress panel says how many and why.
-- **Two-pass Stockfish analysis**: an inventory pass at depth 14 over every position, then a deep pass at depth 25 on the positions on either side of any move whose eval swings by more than 100 cp, plus a few likely missed tactics per game. Both depths can be changed on the Settings page.
+- **Two-pass Stockfish analysis**: an inventory pass at depth 14 over every position, then a deep pass on the positions on either side of any move where the winning chances swing, plus a few likely missed tactics per game. A deep search stops at its depth or at a limit on the work per position, whichever comes first, so one hard position cannot take minutes. Three profiles on the Settings page (Fast, Balanced, Thorough) set these values together and show what they cost on your PC.
+- **Results are graded on winning chances, not raw centipawns**, where a position is already decided: a move that costs next to nothing is always "best", and a "miss" needs a won position you actually held.
+- **A database backup before every change of format**: when an update has to convert stored data, the app first writes a copy next to the database and keeps the last three.
 - **Engine pinned per game** so the transposition table stays hot across overlapping positions in the same game. The live analysis board uses one extra, separate engine (all cores when idle, the cores the pool leaves free during an import), so it never takes a pool engine.
 - **Cache layered before the engine**: in-DB `PositionEval` rows → Lichess tablebase (≤7 pieces) → Lichess cloud eval (opening only; switched off for the rest of a job after repeated timeouts or rate limits, so a throttled cloud never stalls the engines) → local Stockfish.
 - **Stockfish is downloaded on first launch** (not bundled): the official Stockfish 19 "universal" Windows build, which picks the fastest code for your processor by itself. The download is checked against its SHA-256 and test-run before it is used. The window opens right away and shows the download; if it fails, the progress panel has a retry button.
@@ -40,7 +48,13 @@ Only one copy of the app runs at a time: starting it again brings the open windo
 - The app shows one player at a time. **Switch player** (navigation bar) lists the players already in the database, with their source, number of games and last import, so you can switch between a chess.com and a Lichess account without typing the name again or starting an import. A game between two players you follow is stored for both.
 - The panel's **Cancel** stops an import or analysis. Finished games stay analyzed; the rest is analyzed the next time the app starts.
 - **Game review**: step through the game with the arrow keys, Home/End, and **N**/**P** for your next/previous error (inaccuracy or worse). Drag a piece (or click it, then its target square) to explore a variation; **Return to game** or any move in the move list goes back. The live engine panel shows Stockfish's top three lines for whatever is on the board (it runs on fewer threads while an import is busy) and can be switched off; the game analysis card shows the stored best move, its main line and what was played. **Copy PGN** copies the game.
-- **Settings** (navigation bar): analysis depths, number of Stockfish workers, Lichess cloud on/off, "Check for new games now", the version and the data paths. The page says when each change takes effect: depths for games analyzed from then on, the cloud switch from the next analysis run, the worker count after a restart. A deeper setting does not re-analyze games that are already analyzed.
+- **Practice** (card on the dashboard): start **Today's 10** or open **Free practice**. Drag a piece, or click it and then its target square. **H** shows the hint, **S** the solution, **N** goes to the next position and **P** back to the previous one. Opening the game from a finished puzzle and going back returns you to that puzzle.
+- **Settings** (navigation bar):
+  - *Analysis quality*: Fast, Balanced or Thorough, each with the estimated time per game and per hundred games on your PC and a recommendation; the single values are under Advanced.
+  - *This PC*: how fast Stockfish runs here (measured once, and again on request), cores, memory, and the number of Stockfish workers, which changes without a restart when nothing is running.
+  - *Games*: **Check for new games now** fetches the months since the last import; **Force import** reads the whole history again and is only needed when games are missing; **Re-analyze** redoes games analyzed with a lower setting, or all of them with the current engine. A game keeps its analysis until the new one is complete.
+  - *Engine* and *About*: the Stockfish version, the Lichess cloud switch, the app version, and the data folder, log file and database backups.
+- **Dates** are shown as day-month-year (05-06-2026), in your local time.
 
 ## Build from source
 
@@ -102,13 +116,14 @@ The common settings are on the Settings page. Underneath, anything in `backend/s
 | Variable | Default | Effect |
 |---|---|---|
 | `CHESS_REVIEW_INVENTORY_DEPTH` | 14 | Shallow-pass depth |
-| `CHESS_REVIEW_DEEP_DEPTH` | 25 | Deep-pass depth around eval swings |
+| `CHESS_REVIEW_DEEP_DEPTH` | 22 | Deep-pass depth around swings in winning chances |
+| `CHESS_REVIEW_DEEP_NODES` | 1000000 | Most work per deep search, in nodes (0 = depth only) |
 | `CHESS_REVIEW_SF_WORKERS` | `cores - 2` (min 1) | Stockfish pool size; leaves 2 cores free for the user |
 | `CHESS_REVIEW_SF_THREADS` | 1 | Threads per engine; raise for fewer-but-faster games |
-| `CHESS_REVIEW_SF_HASH_MB` | auto (≈ 1/4 RAM ÷ pool) | Per-engine hash, clamped to [256, 1024] |
+| `CHESS_REVIEW_SF_HASH_MB` | auto (≈ 1/4 RAM ÷ engines) | Per-engine hash, clamped to [16, 1024] |
 | `CHESS_REVIEW_SYZYGY_PATH` | unset | Directory of `.rtbw/.rtbz` tablebase files |
 | `CHESS_REVIEW_LICHESS_CLOUD_ENABLED` | `true` | Use Lichess cloud eval cache for opening positions |
-| `CHESS_REVIEW_STOCKFISH_PATH` | unset | Skip auto-download / CPU detect, use this binary |
+| `CHESS_REVIEW_STOCKFISH_PATH` | unset | Use this binary; skips the download and the automatic engine update |
 | `CHESS_REVIEW_DATA_DIR` | unset | Keep all app data in this folder instead of `%LOCALAPPDATA%\ChessReview\` (environment only) |
 
 ## Tech stack
