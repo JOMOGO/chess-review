@@ -43,6 +43,7 @@ from chess_review.models import (
     PositionEval,
 )
 from chess_review.taskqueue.manager import JobState
+from chess_review.util.paths import data_location_hint
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +133,7 @@ def _incomplete_message(n: int, rejected: int = 0) -> str:
         parts.append(
             f"{rejected} game(s) contain a position Stockfish refused as invalid and "
             "were left unanalyzed; the position and the reason are in chess_review.log "
-            "in %LOCALAPPDATA%\\ChessReview."
+            f"in {data_location_hint()}."
         )
     return " ".join(parts)
 
@@ -627,7 +628,9 @@ async def _finish_job(jid: uuid_mod.UUID, status: str, error: str | None) -> Non
 
 REANALYSIS_KEPT_MESSAGE = (
     "{n} game(s) could not be re-analyzed (engine error) and keep their previous "
-    "analysis; the details are in chess_review.log in %LOCALAPPDATA%\\ChessReview."
+    "analysis; the details are in chess_review.log in "
+    # A template for str.format: braces in a folder name must stay literal.
+    + data_location_hint().replace("{", "{{").replace("}", "}}") + "."
 )
 
 

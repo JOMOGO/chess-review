@@ -14,7 +14,7 @@ A single-user **Windows desktop application** that imports a chess.com or Liches
 - Backend: FastAPI + SQLite (`aiosqlite`, SQLAlchemy 2) + an in-process task queue + a pool of Stockfish processes. Python 3.12+.
 - Frontend: React 19 + Vite + Tailwind 4 + TanStack Query, served by the backend and shown in a `pywebview` (WebView2) window.
 - Distribution: a PyInstaller one-dir build wrapped in an Inno Setup installer, with an in-app self-update from GitHub releases.
-- App data lives in `%LOCALAPPDATA%\ChessReview\` (database, log, the downloaded Stockfish, the WebView2 profile). Dev mode and the installed app share it on purpose.
+- App data lives in `%LOCALAPPDATA%\ChessReview\` (database, log, the downloaded Stockfish, the WebView2 profile). Dev mode and the installed app share it on purpose. `CHESS_REVIEW_DATA_DIR` moves all of it elsewhere, for trial runs.
 
 There is one user: the owner. Breaking changes are allowed, but an update through the built-in updater must keep working and must keep the database, notes, bookmarks and practice history intact.
 
@@ -69,8 +69,9 @@ python build.py --smoke                 # also starts the packaged app against a
 
 - **Fetch and compare with `origin/main` before starting larger work.** The local `main` has lagged behind before.
 - **Never touch the real app data** in `%LOCALAPPDATA%\ChessReview\` from a test, a script or a trial run. Work on a copy of the database.
-- **In a shell, never set `LOCALAPPDATA`** for a test run: the Python launcher then looks for its installs there and downloads a new Python. Redirect the app-data dir inside the Python process, as `backend/tests/conftest.py` does.
-- A script that imports app code must redirect the database URL **and** the app-data dir first, or it writes into the owner's real log file.
+- **In a shell, never set `LOCALAPPDATA`**: the Python launcher then looks for its installs there and downloads a new Python. To move the app data, set `CHESS_REVIEW_DATA_DIR` for the one process that needs it (database, log, engine, WebView2 profile, backups and update downloads all follow it); `backend/tests/conftest.py` and `build.py --smoke` do that.
+- A script that imports app code must set `CHESS_REVIEW_DATA_DIR` (and, if it should not use the database in that folder, `CHESS_REVIEW_DATABASE_URL`) before the import, or it writes into the owner's real log file.
+- **To see the pages**, run `python scripts/screenshots.py <copy of a database> --out <folder>` after `npm run build`: every page in both themes at 1280 and 900 px, on a copy, without Stockfish and without outside requests (details in its docstring). Look at the images before a release that changes the interface; they show the owner's games, so keep them out of the repository.
 - The interface is in English.
 
 ### Several agents at once

@@ -14,7 +14,10 @@ from pathlib import Path
 
 _TMP_ROOT = Path(tempfile.mkdtemp(prefix="chess_review_tests_"))
 atexit.register(shutil.rmtree, _TMP_ROOT, ignore_errors=True)
-os.environ["LOCALAPPDATA"] = str(_TMP_ROOT / "localappdata")
+# Every path under the app data (log, engine, WebView2 profile, update
+# downloads) follows this one variable (util/paths.py). LOCALAPPDATA itself
+# is left alone: tests that need it set it per test with monkeypatch.
+os.environ["CHESS_REVIEW_DATA_DIR"] = str(_TMP_ROOT / "appdata")
 os.environ["CHESS_REVIEW_DATABASE_URL"] = (
     "sqlite+aiosqlite:///" + (_TMP_ROOT / "app.db").as_posix()
 )
@@ -34,6 +37,11 @@ from chess_review.analytics.cache import insights_cache  # noqa: E402
 from chess_review.db import Base, async_session, engine  # noqa: E402
 from chess_review.models import Game, GameMove, Player, Position  # noqa: E402
 from chess_review.util.fen import fen_key  # noqa: E402
+from chess_review.util.paths import get_app_data_dir  # noqa: E402
+
+# A guard against a change that stops honouring the variable: the tests
+# would then write into the owner's real data folder.
+assert get_app_data_dir().is_relative_to(_TMP_ROOT.resolve()), get_app_data_dir()
 
 
 @pytest.fixture(autouse=True)

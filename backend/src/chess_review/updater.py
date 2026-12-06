@@ -26,7 +26,7 @@ from pathlib import Path
 
 import httpx
 
-from chess_review.util.paths import get_app_data_dir
+from chess_review.util.paths import get_update_dir
 from chess_review.util.version import get_version
 
 logger = logging.getLogger(__name__)
@@ -147,7 +147,7 @@ async def download_and_launch_installer(info: UpdateInfo) -> Path:
     if not info.download_url or not info.asset_name:
         raise RuntimeError("Latest release has no installer asset to download")
 
-    dest_dir = get_app_data_dir() / "update"
+    dest_dir = get_update_dir()
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / info.asset_name
     part = dest.with_name(dest.name + ".part")

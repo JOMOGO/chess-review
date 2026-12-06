@@ -6,6 +6,11 @@ from pathlib import Path
 
 _APP_NAME = "ChessReview"
 
+# Points every piece of app data (database, log, engine, WebView2 profile,
+# backups, update downloads) at another folder. For trial runs and
+# screenshots that must not touch the real data; ordinary users never set it.
+DATA_DIR_ENV = "CHESS_REVIEW_DATA_DIR"
+
 
 def get_base_dir() -> Path:
     """Return the base directory of the application.
@@ -18,19 +23,52 @@ def get_base_dir() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
+def data_dir_override() -> Path | None:
+    """The folder named by ``CHESS_REVIEW_DATA_DIR`` (made absolute), or
+    ``None`` when it is unset or empty."""
+    raw = os.environ.get(DATA_DIR_ENV, "").strip()
+    return Path(raw).expanduser().resolve() if raw else None
+
+
 def get_app_data_dir() -> Path:
     """Return the persistent app data directory.
 
-    Always ``%LOCALAPPDATA%/ChessReview`` (or ``~/AppData/Local/ChessReview``
-    if ``LOCALAPPDATA`` is unset). Dev mode (``uvicorn`` un-frozen) and the
+    ``%LOCALAPPDATA%/ChessReview`` (or ``~/AppData/Local/ChessReview`` if
+    ``LOCALAPPDATA`` is unset). Dev mode (``uvicorn`` un-frozen) and the
     packaged ``.exe`` share the same directory by design — switching between
     them should not change which database, log, or downloaded engine you're
     looking at.
+
+    ``CHESS_REVIEW_DATA_DIR`` replaces the whole folder: everything the app
+    keeps lives there instead. Every path under the app data must be built
+    from this function, so that one variable moves all of it.
     """
-    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    d = base / _APP_NAME
+    override = data_dir_override()
+    if override is not None:
+        d = override
+    else:
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        d = base / _APP_NAME
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def get_webview_dir() -> Path:
+    """The WebView2 profile (localStorage, cache) of the app window."""
+    return get_app_data_dir() / "webview"
+
+
+def get_update_dir() -> Path:
+    """Where the self-update downloads the installer."""
+    return get_app_data_dir() / "update"
+
+
+def data_location_hint() -> str:
+    """Where the log file is, for messages shown in the app. The fixed text
+    ``%LOCALAPPDATA%\\ChessReview`` unless ``CHESS_REVIEW_DATA_DIR`` moved
+    the data elsewhere; then that folder."""
+    override = data_dir_override()
+    return str(override) if override is not None else "%LOCALAPPDATA%\\ChessReview"
 
 
 def get_stockfish_dir() -> Path:
@@ -52,7 +90,7 @@ def _find_stockfish_in(dir_: Path) -> Path | None:
 def get_stockfish_path() -> Path:
     """Locate the Stockfish binary.
 
-    Only looks at ``%LOCALAPPDATA%/ChessReview/engine/``, where the auto
+    Only looks at ``<app data>/engine/``, where the auto
     downloader keeps the Stockfish it downloaded (the app itself picks the
     engine there by the release it reports, see ``engine/sf_download.py``).
     If nothing is there yet, returns the path a binary would get.

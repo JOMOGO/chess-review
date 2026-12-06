@@ -101,7 +101,8 @@ def test_smoke_environment_points_everything_at_the_temp_folder(
     env = build.smoke_environment(tmp_path, 50001, 50002)
     assert dict(os.environ) == before  # only the child gets these
     assert "CHESS_REVIEW_DEEP_DEPTH" not in env
-    assert env["LOCALAPPDATA"] == str(tmp_path / "localappdata")
+    assert env["CHESS_REVIEW_DATA_DIR"] == str(tmp_path / "data")
+    assert env.get("LOCALAPPDATA") == os.environ.get("LOCALAPPDATA")  # left alone
     assert env["CHESS_REVIEW_DATABASE_URL"].endswith((tmp_path / "smoke.db").as_posix())
     assert not Path(env["CHESS_REVIEW_STOCKFISH_PATH"]).exists()
     assert env["CHESS_REVIEW_PORT"] == "50001"

@@ -56,6 +56,7 @@ from chess_review.taskqueue.tasks import (
     fail_interrupted_jobs,
     reanalyze_player,
 )
+from chess_review.util.paths import data_location_hint
 from chess_review.util.threads import run_in_daemon_thread
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ ENGINE_STARTING = "starting"
 ENGINE_READY = "ready"
 ENGINE_ERROR = "error"
 
-LOG_HINT = "Details are in chess_review.log in %LOCALAPPDATA%\\ChessReview."
+LOG_HINT = f"Details are in chess_review.log in {data_location_hint()}."
 
 
 @dataclass

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `CHESS_REVIEW_DATA_DIR`: an environment variable that moves everything the app keeps in `%LOCALAPPDATA%\ChessReview\` (database, log, downloaded Stockfish, WebView2 profile, backups, update downloads) to another folder, for a trial start that must not touch the real data. Without it nothing changes. Messages that point to the log name that folder.
+
 ## [2.2.3] - 2026-12-05
 
 ### Added

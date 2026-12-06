@@ -131,9 +131,9 @@ def smoke_environment(tmp: Path, port: int, dead_port: int) -> dict[str, str]:
     """The environment of the smoke start: the user's, minus every
     ``CHESS_REVIEW_*`` setting, plus
 
-    * ``LOCALAPPDATA`` -> a temporary folder (for this one process only):
-      the app's data folder ``%LOCALAPPDATA%\\ChessReview`` with its log,
-      the WebView2 profile and any engine download move there;
+    * ``CHESS_REVIEW_DATA_DIR`` -> a temporary folder: everything the app
+      keeps in ``%LOCALAPPDATA%\\ChessReview`` (its log, the WebView2
+      profile, any engine download) goes there instead;
     * ``CHESS_REVIEW_DATABASE_URL`` -> an empty database in that folder;
     * ``CHESS_REVIEW_STOCKFISH_PATH`` -> a file that does not exist: no
       engine is started or downloaded (the app becomes ready without one);
@@ -143,11 +143,11 @@ def smoke_environment(tmp: Path, port: int, dead_port: int) -> dict[str, str]:
       the page's update check (GitHub) fails at once instead of going out.
     """
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CHESS_REVIEW_")}
-    data = tmp / "localappdata"
+    data = tmp / "data"
     data.mkdir(parents=True, exist_ok=True)
     proxy = f"http://127.0.0.1:{dead_port}"
     env.update({
-        "LOCALAPPDATA": str(data),
+        "CHESS_REVIEW_DATA_DIR": str(data),
         "CHESS_REVIEW_DATABASE_URL": "sqlite+aiosqlite:///" + (tmp / "smoke.db").as_posix(),
         "CHESS_REVIEW_STOCKFISH_PATH": str(tmp / "no-engine" / "stockfish.exe"),
         "CHESS_REVIEW_PORT": str(port),
@@ -308,7 +308,7 @@ def smoke_test(version: str, exe: Path = SMOKE_EXE) -> bool:
     finally:
         for note in _stop(proc, tmp):
             print(f"  note: {note}")
-        log = tmp / "localappdata" / "ChessReview" / "chess_review.log"
+        log = tmp / "data" / "chess_review.log"
         if failure is not None and log.is_file():
             print("--- last lines of the smoke start's log ---")
             print("\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]))

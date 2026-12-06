@@ -10,6 +10,9 @@
 /frontend/dist/
 /frontend/dist-ssr/
 
+# Output of scripts/screenshots.py (shows the owner's games; never commit)
+/screenshots/
+
 # Build logs
 build.log
 /frontend/build.log

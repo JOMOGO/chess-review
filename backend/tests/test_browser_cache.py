@@ -24,10 +24,10 @@ profile is removed.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -35,6 +35,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -45,27 +46,27 @@ from fastapi.staticfiles import StaticFiles
 
 from chess_review import main as main_mod
 
+
+def _load_edge_helpers() -> ModuleType:
+    """``scripts/edge_headless.py``, shared with the screenshot script."""
+    path = Path(__file__).resolve().parents[2] / "scripts" / "edge_headless.py"
+    spec = importlib.util.spec_from_file_location("edge_headless", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("edge_headless", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+edge_headless = _load_edge_helpers()
+
 REQUIRE_ENV = "CHESS_REVIEW_REQUIRE_EDGE"
 EDGE_TIMEOUT_S = 60.0
 # The "old" build's files were last modified this long ago, so a cached
 # copy without a cache instruction counts as fresh for about two weeks.
 OLD_FILE_AGE_DAYS = 150
 
-_CREATE_NO_WINDOW = 0x08000000
-
-
-def find_edge() -> Path | None:
-    """msedge.exe in either Program Files folder, or on PATH."""
-    if sys.platform != "win32":
-        return None
-    for var in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
-        root = os.environ.get(var)
-        if root:
-            candidate = Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-            if candidate.is_file():
-                return candidate
-    found = shutil.which("msedge")
-    return Path(found) if found else None
+find_edge = edge_headless.find_edge
 
 
 @pytest.fixture(scope="module")
@@ -210,73 +211,23 @@ def server() -> Iterator[SwitchServer]:
 # --- Edge -------------------------------------------------------------------------------
 
 def _edge_args(edge: Path, profile: Path, url: str) -> list[str]:
-    return [
-        str(edge),
-        "--headless",
-        f"--user-data-dir={profile}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-background-networking",
-        "--disable-component-update",
-        "--disable-sync",
-        "--disable-extensions",
-        "--disable-default-apps",
-        "--disable-gpu",
-        # Only the local server: every host name fails to resolve.
-        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-        "--dump-dom",
-        url,
-    ]
+    return [*edge_headless.base_args(edge, profile), "--dump-dom", url]
 
 
-def _kill_tree(pid: int) -> None:
-    subprocess.run(
-        ["taskkill", "/T", "/F", "/PID", str(pid)],
-        capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
-    )
-
-
-def leftover_edge_processes(profile: Path, *, kill: bool) -> list[int]:
-    """Edge processes whose command line names ``profile`` (never the
-    user's own Edge); stopped when ``kill``."""
-    script = (
-        "$p = $env:CACHE_TEST_PROFILE; "
-        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
-        "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | "
-        "ForEach-Object { "
-        + ("Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; " if kill else "")
-        + "$_.ProcessId }"
-    )
-    env = dict(os.environ, CACHE_TEST_PROFILE=str(profile))
-    try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=60, env=env,
-            creationflags=_CREATE_NO_WINDOW,
-        ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    return [int(x) for x in out.split() if x.isdigit()]
+leftover_edge_processes = edge_headless.leftover_edge_processes
 
 
 def load(edge: Path, profile: Path, url: str) -> str:
     """Open ``url`` in headless Edge with ``profile`` and return the page
     as it is after loading (scripts run). One Edge at a time, with a time
     limit; on a timeout the whole process tree is stopped."""
-    proc = subprocess.Popen(
-        _edge_args(edge, profile, url),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_CREATE_NO_WINDOW,
-    )
     try:
-        out, err = proc.communicate(timeout=EDGE_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc.pid)
-        proc.communicate(timeout=30)
+        result = edge_headless.run_edge(_edge_args(edge, profile, url), EDGE_TIMEOUT_S)
+    except edge_headless.EdgeTimeout:
         pytest.fail(f"Edge did not finish loading {url} within {EDGE_TIMEOUT_S:.0f}s")
-    dom = out.decode("utf-8", "replace")
+    dom = result.stdout
     assert "<html" in dom.lower(), (
-        f"Edge returned no page for {url} (exit {proc.returncode}): "
-        f"{err.decode('utf-8', 'replace')[-2000:]}"
+        f"Edge returned no page for {url} (exit {result.returncode}): {result.stderr[-2000:]}"
     )
     return dom
 

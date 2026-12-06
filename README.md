@@ -82,6 +82,19 @@ Then open <http://localhost:5173>.
 
 `--loop asyncio:ProactorEventLoop` matters on Windows: with `--reload`, uvicorn otherwise picks an event loop that can't start subprocesses, so Stockfish never starts ("Engine unavailable") although importing works. Dev mode and the packaged app share the data folder in `%LOCALAPPDATA%\ChessReview\`.
 
+### Trial runs and screenshots
+
+`CHESS_REVIEW_DATA_DIR` moves everything the app keeps in `%LOCALAPPDATA%\ChessReview\` (database, log, downloaded Stockfish, WebView2 profile, backups, update downloads) to another folder, for the source run (`python -m chess_review.entry`, `uvicorn ...`) and the installed app alike. Use it for a trial start that must not touch your real data; `CHESS_REVIEW_DATABASE_URL`, when also set, still decides the database. It is read from the environment only, not from `.env`. The desktop app still runs only once at a time: while the installed app is open, a second start with this variable just brings the open window to the front.
+
+`scripts/screenshots.py` photographs every page in the dark and the light theme, at 1280 and 900 px wide, with headless Microsoft Edge:
+
+```powershell
+cd frontend; npm run build; cd ..
+python scripts/screenshots.py path\to\a\copy.db --out C:\temp\shots
+```
+
+It always works on a copy of the database you name (the migrations run on that copy), in a temporary data folder, without Stockfish, and with every outside connection refused and listed. The output folder gets the images, an `index.html` that shows them side by side and a `report.txt` with what was photographed, what was rejected (a page still loading, the wrong theme) and which connections were attempted. Without `--out` it writes to `screenshots/` in the repository, which git ignores. `--only dashboard,settings` limits the pages; `--player NAME` picks the player.
+
 ## Configuration
 
 The common settings are on the Settings page. Underneath, anything in `backend/src/chess_review/config.py::Settings` accepts a `CHESS_REVIEW_` env prefix or an entry in `.env`. Order: defaults < values saved on the Settings page < environment variables / `.env` (a setting fixed by the environment is shown as such on the page and can't be changed there). Useful knobs:
@@ -96,6 +109,7 @@ The common settings are on the Settings page. Underneath, anything in `backend/s
 | `CHESS_REVIEW_SYZYGY_PATH` | unset | Directory of `.rtbw/.rtbz` tablebase files |
 | `CHESS_REVIEW_LICHESS_CLOUD_ENABLED` | `true` | Use Lichess cloud eval cache for opening positions |
 | `CHESS_REVIEW_STOCKFISH_PATH` | unset | Skip auto-download / CPU detect, use this binary |
+| `CHESS_REVIEW_DATA_DIR` | unset | Keep all app data in this folder instead of `%LOCALAPPDATA%\ChessReview\` (environment only) |
 
 ## Tech stack
 

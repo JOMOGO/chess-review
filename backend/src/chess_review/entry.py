@@ -11,7 +11,7 @@ import time
 import httpx
 import uvicorn
 
-from chess_review.util.paths import get_app_data_dir, get_log_path
+from chess_review.util.paths import get_log_path, get_webview_dir
 from chess_review.util.single_instance import (
     AFTER_UPDATE_ARG,
     AFTER_UPDATE_WAIT_S,
@@ -28,7 +28,7 @@ _LOG_FILE = get_log_path()
 
 
 def _pin_webview2_user_data_dir() -> None:
-    """Make WebView2 store its profile under %LOCALAPPDATA%/ChessReview/webview/.
+    """Make WebView2 store its profile under <app data>/webview/.
 
     Without this, Edge WebView2 keeps its user-data folder next to the .exe
     (``<dist>/EBWebView``). Every clean rebuild wipes ``dist/``, which wipes
@@ -39,7 +39,7 @@ def _pin_webview2_user_data_dir() -> None:
     when the WebView2 control initialises.
     """
     if "WEBVIEW2_USER_DATA_FOLDER" not in os.environ:
-        webview_dir = get_app_data_dir() / "webview"
+        webview_dir = get_webview_dir()
         webview_dir.mkdir(parents=True, exist_ok=True)
         os.environ["WEBVIEW2_USER_DATA_FOLDER"] = str(webview_dir)
 
