@@ -15,6 +15,7 @@ import { setStoredImport } from '../lib/storage'
 import { useImportRunning, useStoredPlayer } from '../lib/usePlayerData'
 import { providerName } from '../lib/provider'
 import { formatDateTime } from '../lib/format'
+import { usePageWidth } from '../lib/pageWidth'
 
 const DEPTH_MIN = 8
 const DEPTH_MAX = 30
@@ -75,9 +76,11 @@ export default function Settings() {
       return d?.benchmark_status === 'busy' ? 10_000 : false
     },
   })
+  // A text page: the reading measure (App wraps it; lib/pageWidth.ts).
+  usePageWidth('read')
 
   return (
-    <div className="max-w-3xl">
+    <div>
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Settings
       </h1>

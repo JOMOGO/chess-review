@@ -1,13 +1,42 @@
 """Screenshots of every page of the app, against a copy of a database.
 
     python scripts/screenshots.py <database.db> [--out DIR] [--player NAME]
+        [--widths 400,768,1280,1920,2560] [--themes dark] [--only SLUGS]
+        [--engine working|missing] [--mock-job] [--mock-update]
 
 Starts the backend with the built frontend (``frontend/dist``; run ``npm run
-build`` first) on a free port, photographs every page in the dark and the
-light theme at 1280 and 900 px wide with headless Microsoft Edge, and writes
-the images, an ``index.html`` that shows them side by side and a
-``report.txt`` (what was photographed, what was rejected or skipped and why,
-and every outside connection anything tried) to the output folder.
+build`` first) on a free port, photographs every page with headless
+Microsoft Edge (by default in the dark and the light theme at 1280 and 900
+px wide), and writes the images, an ``index.html`` that shows them side by
+side and a ``report.txt`` (what was photographed, horizontal overflow per
+shot, what was rejected or skipped and why, and every outside connection
+anything tried) to the output folder.
+
+Widths and heights:
+
+* ``--widths`` takes ``W`` or ``WxH``. Without a height a window height that
+  fits the width is used (``HEIGHTS``: 400x850, 768x1024, 900x860,
+  1280x860 (the app's own window), 1920x1080, 2560x1440).
+* Most pages are photographed over their full length. Pages whose layout
+  leans on the window height (``Page.window_from``) are photographed at the
+  window height from that width on; the practice pages get an extra shot at
+  the window height (``...-fold.png``: what is visible without scrolling).
+* The page is laid out at exactly the width asked for. Headless Edge does
+  not do that by itself: it loads a page in a viewport smaller than
+  ``--window-size`` (26 px narrower and 140 px lower, and never narrower
+  than about 492 px) and only resizes it at the capture, so a picture at
+  "400" used to show the left 400 px of a 492 px layout. Each shot therefore
+  opens a frame page of this script that holds the app in an ``<iframe>`` of
+  exactly W x H CSS px (same origin, so ``localStorage`` is shared). For a
+  full-length shot the frame page grows the iframe to the bottom of the
+  app's ``<main>``, and the image is cut at the iframe's height.
+* The frame page copies the app's DOM, the size of its document and the
+  elements that stick out on the left or right into a ``<textarea>`` that
+  ``--dump-dom`` writes out (``--dump-dom`` does not include iframes). That
+  is what the per-shot check reads, and what the horizontal overflow report
+  is made of: the document's ``scrollWidth`` against the frame width, and
+  every element whose box reaches past the frame and is not inside a box
+  that clips or scrolls horizontally.
 
 Nothing real is touched:
 
@@ -18,38 +47,53 @@ Nothing real is touched:
   there too. The migrations run on the copy.
 * No engine: ``CHESS_REVIEW_STOCKFISH_PATH`` names a file that does not
   exist, so no Stockfish starts, nothing is downloaded and no recovery
-  analysis is planned. The pages show the app's "engine missing" state.
+  analysis is planned.
+* ``--engine working`` (the default) shows the pages as a user with a
+  working engine sees them: the server wrapper of this script rewrites the
+  engine fields of ``/api/health`` and ``/api/settings`` (``SIMULATED_ENGINE``,
+  state ``ready``), so the "Engine unavailable" card does not cover the
+  pages, and when the copy holds no speed measurement of this PC it stores
+  a simulated one (``pc_benchmark`` in ``app_settings`` of the copy), so
+  the Settings page shows its time estimates. The report says so.
+  ``--engine missing`` leaves the app's "engine missing" state as it is.
+* ``--mock-job`` shows a running import in the progress card (the launch
+  page stores the job, the wrapper answers its status); ``--mock-update``
+  makes the update check report a newer version, so the update notice
+  shows. Both are for checking where those cards sit.
 * No outside requests. The server's ``HTTP(S)_PROXY`` and Edge's
   ``--proxy-server`` point at small local listeners of this script that
   record every connection attempt and refuse it (the update check at
   GitHub, imports, the Lichess cloud, anything else); Edge also resolves no
   host name but 127.0.0.1. Requests that would start a job (import,
-  re-analysis, adding a player, installing an update, retrying the engine)
-  are refused by the server wrapper of this script before they reach the
-  app, and reported.
+  re-analysis, adding a player, installing an update, retrying the engine,
+  measuring this PC) are refused by the server wrapper of this script
+  before they reach the app, and reported.
 * The stored player and the theme live in the page's ``localStorage``
-  (``frontend/src/lib/storage.ts``, ``lib/theme.tsx``). Each shot first
-  opens a small launch page that this script's server serves on the same
-  origin: it stores the theme and the player, marks the automatic import
-  on opening as done for this browser session (``sessionStorage``, as the
-  app itself does after it ran) and then replaces itself with the page to
-  photograph. The app code is unchanged.
+  (``frontend/src/lib/storage.ts``, ``lib/theme.tsx``). The iframe first
+  opens a small launch page on the same origin: it stores the theme and the
+  player, marks the automatic import on opening as done for this browser
+  session (``sessionStorage``, as the app itself does after it ran) and
+  then replaces itself with the page to photograph. The app code is
+  unchanged.
 * Edge runs with ``--force-prefers-reduced-motion``: chart animations
   would otherwise never get past their first, empty frame under the
   virtual time budget, and Recharts skips them for reduced motion.
-* Edge is waited for with ``--virtual-time-budget`` and writes the page's
-  DOM (``--dump-dom``) in the same run as the screenshot. Each shot is
-  checked on that DOM: the right theme, the player in the navigation bar,
-  the page's own marker text, and no loading text, start-up screen or
-  error message. A shot that fails is retried once with a longer budget
-  and otherwise kept apart in ``rejected/`` and listed in the report.
-  The check reads text only: it cannot tell whether a chart was drawn, so
-  look at the images.
+* Edge is waited for with ``--virtual-time-budget`` and writes the DOM in
+  the same run as the screenshot. Each shot is checked on the app's DOM:
+  the right theme, the player in the navigation bar, the page's own marker
+  text, and no loading text, start-up screen or error message. A shot that
+  fails is retried once with a longer budget and otherwise kept apart in
+  ``rejected/`` and listed in the report. The check reads text only: it
+  cannot tell whether a chart was drawn, so look at the images.
+* The ``menu`` shot opens the navigation bar's menu (when the bar shows a
+  menu button at that width) and tests it on the way: the button reports
+  ``aria-expanded``, Escape closes it and gives the focus back, a click
+  outside closes it. The outcome is in the report; the picture shows the
+  menu open.
 
 Not photographed: ``/`` (redirects to the dashboard of the stored player)
 and ``/players/:id/opening-stats`` (an old address that redirects to the
-openings list). Without Stockfish every page shows the app's "Engine
-unavailable" card at the top right, over part of the page.
+openings list).
 
 One Edge runs at a time; every Edge process with the temporary folder on its
 command line is stopped at the end, the server is always stopped, and the
@@ -76,7 +120,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -87,17 +131,27 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = ROOT / "screenshots"
 SERVE_FLAG = "--serve-internal"
 LAUNCH_PATH = "/__screenshots/launch"
+FRAME_PATH = "/__screenshots/frame"
 
-WIDTHS = (1280, 900)
+DEFAULT_WIDTHS = "1280,900"
 THEMES = ("dark", "light")
-# The app window is 1280 x 860 (minimum width 900).
-WINDOW_HEIGHT = 860
-# Full-page shots use a window this tall and cut off the plain background
-# below the content. A page longer than this is reported as cut off.
+# Window height (CSS px of the page) per width; the app window is 1280 x 860.
+HEIGHTS = {400: 850, 768: 1024, 900: 860, 1280: 860, 1920: 1080, 2560: 1440}
+# Edge's window for a full-length shot. The iframe inside grows to the
+# page's length; a page longer than this is reported as cut off.
 TALL_HEIGHT = 8000
 BUDGET_MS = 20_000
 EDGE_TIMEOUT_S = 180.0
 READY_TIMEOUT_S = 900.0
+# What the server wrapper reports as the engine with --engine working.
+SIMULATED_ENGINE = "Stockfish 19"
+MOCK_JOB_ID = "screenshot-run-job"
+
+
+def window_height(width: int) -> int:
+    if width in HEIGHTS:
+        return HEIGHTS[width]
+    return 860 if width <= 1440 else round(width * 9 / 16)
 
 
 @dataclass(frozen=True)
@@ -111,6 +165,10 @@ class Page:
     # (100vh): photographed at the window height instead of full length.
     window_from: int | None = None
     needs_game: bool = False
+    # Also photographed at the window height (what shows before scrolling).
+    fold: bool = False
+    # A scripted check run by the frame page (see FRAME_SCRIPT).
+    probe: str = ""
 
 
 # Every route of frontend/src/App.tsx. A new page is one line here.
@@ -129,11 +187,12 @@ PAGES: tuple[Page, ...] = (
     Page("tactics", "/players/{player}/tactics", "Tactical Patterns"),
     Page("endgames", "/players/{player}/endgames", "Endgame Conversion"),
     Page("game-endings", "/players/{player}/endings", "Game Endings"),
-    Page("practice-today", "/players/{player}/practice?mode=today", "Practice"),
-    Page("practice-free", "/players/{player}/practice?mode=free", "Practice"),
+    Page("practice-today", "/players/{player}/practice?mode=today", "Practice", fold=True),
+    Page("practice-free", "/players/{player}/practice?mode=free", "Practice", fold=True),
     Page("settings", "/settings", "Settings"),
     Page("import", "/import", "Analyze your chess.com or Lichess games", window_from=0),
     Page("not-found", "/this-page-does-not-exist", "Page not found", window_from=0),
+    Page("menu", "/players/{player}", "{username}", window_from=0, probe="menu"),
 )
 
 # Shown while a page or the app is not ready yet (pages, StartupScreen).
@@ -151,24 +210,29 @@ ERRORS = re.compile(
 # The launch page already prevents the automatic import; this is the net.
 BLOCKED = re.compile(
     r"^/api/players(?:/[^/]+/(?:import|reanalyze))?$|^/api/update/install$|^/api/engine/retry$"
+    r"|^/api/settings/benchmark$"
 )
+IMPORT_STATUS = re.compile(r"^/api/players/([^/]+)/import/status$")
 
 
 # --- the server (runs in its own process) ---------------------------------------------------
 
+def _query(query: str) -> dict[str, str]:
+    return {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+
+
 def _launch_page(query: str) -> tuple[int, bytes]:
-    q = urllib.parse.parse_qs(query)
-
-    def one(name: str) -> str:
-        return q.get(name, [""])[0]
-
-    target = one("target")
-    if not target.startswith("/") or target.startswith("//") or one("theme") not in THEMES:
+    q = _query(query)
+    target = q.get("target", "")
+    if not target.startswith("/") or target.startswith("//") or q.get("theme") not in THEMES:
         return 400, b"bad launch request"
     config = {
-        "theme": one("theme"),
+        "theme": q["theme"],
         "target": target,
-        "player": {"id": one("id"), "username": one("username"), "provider": one("provider")},
+        "player": {"id": q.get("id", ""), "username": q.get("username", ""),
+                   "provider": q.get("provider", "")},
+        "job": ({"playerId": q.get("id", ""), "jobId": MOCK_JOB_ID}
+                if q.get("job") == "1" else None),
     }
     data = json.dumps(config).replace("<", "\\u003c")
     # The keys are the app's own (lib/storage.ts, lib/theme.tsx). If they
@@ -179,7 +243,13 @@ def _launch_page(query: str) -> tuple[int, bytes]:
         f"var c = {data};\n"
         "localStorage.setItem('chess_review_theme', c.theme);\n"
         "localStorage.setItem('chess_review_player', JSON.stringify(c.player));\n"
-        "localStorage.removeItem('chess_review_import');\n"
+        "localStorage.removeItem('chess_review_dismissed_update');\n"
+        "if (c.job) {\n"
+        "  localStorage.setItem('chess_review_import', JSON.stringify(c.job));\n"
+        "  localStorage.setItem('chess_review_toast_visible', 'true');\n"
+        "} else {\n"
+        "  localStorage.removeItem('chess_review_import');\n"
+        "}\n"
         "sessionStorage.setItem('chess_review_auto_import_done', '1');\n"
         # After the load event, so the launch page itself has finished
         # loading before it is replaced.
@@ -191,9 +261,194 @@ def _launch_page(query: str) -> tuple[int, bytes]:
     return 200, page.encode("utf-8")
 
 
-def serve(port: int, blocked_log: Path) -> None:
-    """Run the app behind a thin wrapper: the launch page, and a refusal
-    for requests that would start a job. Everything else goes to the app."""
+# The frame page's script. W, H: the frame in CSS px; FULL: grow the frame
+# to the bottom of the app's <main>; PROBE: a scripted check. Every 250 ms
+# (virtual time) it writes what the Python side needs into #snap.
+FRAME_SCRIPT = r"""
+var f = document.getElementById('f');
+var out = document.getElementById('snap');
+var probe = null;
+
+function clipsX(el, w) {
+  var o = w.getComputedStyle(el).overflowX;
+  return o === 'auto' || o === 'scroll' || o === 'hidden' || o === 'clip';
+}
+function sticksOut(rc, vw) { return rc.right > vw + 0.5 || rc.left < -0.5; }
+function describe(el) {
+  var cls = (typeof el.className === 'string' ? el.className : (el.getAttribute('class') || ''));
+  var rc = el.getBoundingClientRect();
+  return { tag: el.tagName.toLowerCase(), cls: cls.slice(0, 120),
+           text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50),
+           left: Math.round(rc.left), right: Math.round(rc.right), width: Math.round(rc.width) };
+}
+function offenders(d, w) {
+  var vw = d.documentElement.clientWidth;
+  var all = d.body ? d.body.getElementsByTagName('*') : [];
+  var bad = [];
+  for (var i = 0; i < all.length; i++) {
+    var el = all[i];
+    var rc = el.getBoundingClientRect();
+    // 1 px boxes are visually hidden text (sr-only, margin -1px).
+    if (rc.width <= 1 || rc.height <= 1 || !sticksOut(rc, vw)) continue;
+    // Inside a box that clips or scrolls horizontally and itself fits: fine.
+    var clipped = false;
+    for (var a = el.parentElement; a && a !== d.body; a = a.parentElement) {
+      if (clipsX(a, w) && !sticksOut(a.getBoundingClientRect(), vw)) { clipped = true; break; }
+    }
+    if (!clipped) bad.push(el);
+  }
+  var set = new Set(bad), roots = [];
+  for (var j = 0; j < bad.length; j++) {
+    var p = bad[j].parentElement;
+    if (p && set.has(p)) continue;
+    // Follow the widest offending child down to the deepest one.
+    var deep = bad[j];
+    for (;;) {
+      var next = null, best = -1;
+      for (var k = 0; k < deep.children.length; k++) {
+        var ch = deep.children[k];
+        if (set.has(ch) && ch.getBoundingClientRect().width > best) {
+          best = ch.getBoundingClientRect().width; next = ch;
+        }
+      }
+      if (!next) break;
+      deep = next;
+    }
+    roots.push({ root: describe(bad[j]), deepest: deep === bad[j] ? null : describe(deep) });
+    if (roots.length >= 12) break;
+  }
+  return { count: bad.length, roots: roots };
+}
+
+function runMenuProbe(d, w) {
+  probe = { state: 'running', steps: [] };
+  var btn = d.querySelector('nav button[aria-controls][aria-expanded]');
+  function step(name, ok, extra) { probe.steps.push({ step: name, ok: ok, info: extra || '' }); }
+  function visible(el) { return !!el && el.getClientRects().length > 0; }
+  if (!btn || !visible(btn)) { probe.state = 'no menu button at this width'; return; }
+  var menuId = btn.getAttribute('aria-controls');
+  function menu() { return menuId ? d.getElementById(menuId) : null; }
+  step('closed at first', btn.getAttribute('aria-expanded') === 'false' && !visible(menu()));
+  btn.focus();
+  btn.click();
+  setTimeout(function () {
+    step('opens on click', btn.getAttribute('aria-expanded') === 'true' && visible(menu()));
+    d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    setTimeout(function () {
+      step('Escape closes', btn.getAttribute('aria-expanded') === 'false' && !visible(menu()));
+      step('focus back on the button', d.activeElement === btn,
+           d.activeElement ? d.activeElement.tagName : 'none');
+      btn.click();
+      setTimeout(function () {
+        var m = d.querySelector('main') || d.body;
+        m.dispatchEvent(new w.PointerEvent('pointerdown', { bubbles: true }));
+        m.dispatchEvent(new w.MouseEvent('mousedown', { bubbles: true }));
+        setTimeout(function () {
+          step('click outside closes', btn.getAttribute('aria-expanded') === 'false' && !visible(menu()));
+          btn.click();
+          setTimeout(function () {
+            step('open again for the picture', btn.getAttribute('aria-expanded') === 'true');
+            probe.state = 'done';
+          }, 150);
+        }, 150);
+      }, 150);
+    }, 150);
+  }, 150);
+}
+
+function snap() {
+  var r = { frame: [W, H], height: f.offsetHeight };
+  var d = null, w = null;
+  try { d = f.contentDocument; w = f.contentWindow; } catch (e) { r.error = String(e); }
+  if (d && d.documentElement && w) {
+    r.href = w.location.pathname + w.location.search;
+    r.innerWidth = w.innerWidth;
+    r.innerHeight = w.innerHeight;
+    r.scrollWidth = d.documentElement.scrollWidth;
+    r.clientWidth = d.documentElement.clientWidth;
+    var main = d.querySelector('main');
+    if (FULL && main) {
+      var bottom = Math.ceil(main.getBoundingClientRect().bottom + w.scrollY);
+      var h = Math.max(H, bottom);
+      if (h !== f.offsetHeight) f.style.height = h + 'px';
+      r.height = h;
+    }
+    r.overflow = offenders(d, w);
+    if (PROBE === 'menu' && !probe && r.href.indexOf('/__screenshots/') !== 0
+        && d.querySelector('nav') && main && main.textContent.length > 200) {
+      setTimeout(function () { runMenuProbe(d, w); }, 1500);
+      probe = { state: 'waiting' };
+    }
+    r.probe = probe;
+    r.html = d.documentElement.outerHTML;
+  }
+  // textContent, not value: --dump-dom writes the DOM, not the field's value.
+  out.textContent = JSON.stringify(r);
+}
+setInterval(snap, 250);
+"""
+
+
+def _frame_page(query: str) -> tuple[int, bytes]:
+    q = _query(query)
+    try:
+        width, height = int(q.get("w", "")), int(q.get("h", ""))
+    except ValueError:
+        return 400, b"bad frame request"
+    launch = q.get("launch", "")
+    if not launch.startswith(LAUNCH_PATH + "?"):
+        return 400, b"bad frame request"
+    config = (f"var W = {width}, H = {height}, FULL = {'true' if q.get('full') == '1' else 'false'}, "
+              f"PROBE = {json.dumps(q.get('probe', ''))};")
+    page = (
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>frame</title>"
+        "<style>html,body{margin:0;padding:0;background:#000}"
+        f"#f{{display:block;border:0;width:{width}px;height:{height}px}}"
+        "#snap{display:none}</style></head><body>"
+        f"<iframe id=\"f\" src=\"{html.escape(launch)}\"></iframe>"
+        "<textarea id=\"snap\"></textarea>"
+        f"<script>{config}\n{FRAME_SCRIPT}</script></body></html>"
+    )
+    return 200, page.encode("utf-8")
+
+
+def _mock_job_status() -> dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    return {
+        "id": MOCK_JOB_ID, "status": "running", "total_games": 1840, "imported_games": 1840,
+        "analyzed_positions": 41250, "total_positions": 152400, "analyzed_games": 512,
+        "cache_hits": 18200, "cloud_hits": 6400, "tablebase_hits": 950, "engine_hits": 15700,
+        "deep_analyzed_positions": 1210, "deep_total_positions": 3380, "error": None,
+        "started_at": now, "completed_at": None, "kind": "import",
+    }
+
+
+def _fix_health(data: dict[str, Any]) -> dict[str, Any]:
+    if data.get("startup") == "ready":
+        if not data.get("engine") or data.get("engine") == "unavailable":
+            data["engine"] = SIMULATED_ENGINE
+        data["engine_state"] = "ready"
+        data["engine_error"] = None
+    return data
+
+
+def _fix_settings(data: dict[str, Any]) -> dict[str, Any]:
+    if not data.get("engine_name"):
+        data["engine_name"] = SIMULATED_ENGINE
+    data["engine_state"] = "ready"
+    data["engine_error"] = None
+    if not data.get("engines_running"):
+        data["engines_running"] = data.get("workers_running") or 1
+    if data.get("benchmark_status") == "no_engine":
+        data["benchmark_status"] = "idle"
+        data["benchmark_message"] = None
+    return data
+
+
+def serve(port: int, blocked_log: Path, options: dict[str, Any]) -> None:
+    """Run the app behind a thin wrapper: the launch and frame pages, a
+    refusal for requests that would start a job, and the simulated engine,
+    job and update when asked. Everything else goes to the app."""
     sys.path.insert(0, str(ROOT / "backend" / "src"))
     import uvicorn
 
@@ -206,11 +461,45 @@ def serve(port: int, blocked_log: Path) -> None:
                                 (b"cache-control", b"no-store")]})
         await send({"type": "http.response.body", "body": body})
 
+    async def rewritten(scope: Any, receive: Any, send: Any, fix: Any) -> None:
+        """Pass the request to the app and change its JSON answer."""
+        start: dict[str, Any] = {}
+        chunks: list[bytes] = []
+
+        async def capture(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                start.update(message)
+                return
+            if message["type"] != "http.response.body":
+                await send(message)
+                return
+            chunks.append(message.get("body", b""))
+            if message.get("more_body"):
+                return
+            body = b"".join(chunks)
+            if start.get("status") == 200:
+                try:
+                    body = json.dumps(fix(json.loads(body))).encode()
+                except ValueError:
+                    pass
+            headers = [(k, v) for k, v in start.get("headers", [])
+                       if k.lower() != b"content-length"]
+            headers.append((b"content-length", str(len(body)).encode()))
+            await send({**start, "headers": headers})
+            await send({"type": "http.response.body", "body": body})
+
+        await app(scope, receive, capture)
+
     async def wrapper(scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             path, method = scope["path"], scope["method"]
+            query = scope.get("query_string", b"").decode()
             if path == LAUNCH_PATH:
-                status, body = _launch_page(scope.get("query_string", b"").decode())
+                status, body = _launch_page(query)
+                await respond(send, status, body, "text/html; charset=utf-8")
+                return
+            if path == FRAME_PATH:
+                status, body = _frame_page(query)
                 await respond(send, status, body, "text/html; charset=utf-8")
                 return
             if method != "GET" and BLOCKED.match(path):
@@ -219,6 +508,24 @@ def serve(port: int, blocked_log: Path) -> None:
                 await respond(send, 403, b'{"detail": "Disabled in the screenshot run."}',
                               "application/json")
                 return
+            if method == "GET":
+                if options.get("mock_job") and IMPORT_STATUS.match(path):
+                    await respond(send, 200, json.dumps(_mock_job_status()).encode(),
+                                  "application/json")
+                    return
+                if options.get("mock_update") and path == "/api/update-check":
+                    body = json.dumps({
+                        "current": "0.0.0", "latest": "9.9.9", "update_available": True,
+                        "release_url": None, "download_url": None, "can_self_install": True,
+                    }).encode()
+                    await respond(send, 200, body, "application/json")
+                    return
+                if options.get("engine") == "working" and path == "/api/health":
+                    await rewritten(scope, receive, send, _fix_health)
+                    return
+                if options.get("engine") == "working" and path == "/api/settings":
+                    await rewritten(scope, receive, send, _fix_settings)
+                    return
         await app(scope, receive, send)
 
     uvicorn.run(wrapper, host="127.0.0.1", port=port, log_level="warning")
@@ -313,6 +620,30 @@ def copy_database(source: Path, target: Path) -> None:
         src.close()
 
 
+def simulate_benchmark(db: Path, workers: int, hash_mb: int) -> str:
+    """Store a simulated speed measurement in the copy when it has none, so
+    the Settings page shows its time estimates. Returns what was done."""
+    con = sqlite3.connect(db, timeout=30)
+    try:
+        row = con.execute("SELECT value FROM app_settings WHERE key = 'pc_benchmark'").fetchone()
+        if row is not None:
+            return "the copy holds a speed measurement of this PC; the estimates use it"
+        value = json.dumps({
+            "engine": SIMULATED_ENGINE, "workers": max(1, workers), "hash_mb": hash_mb,
+            "nps_all": 900_000, "nps_one": 1_200_000,
+            "measured_at": datetime.now(timezone.utc).isoformat(), "seconds": 6.0,
+        })
+        con.execute("INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    ("pc_benchmark", value, datetime.now(timezone.utc).isoformat()))
+        con.commit()
+        return ("SIMULATED speed measurement stored in the copy (900,000 nodes/s per engine): "
+                "the time estimates on the Settings page are not this PC's")
+    except sqlite3.Error as e:
+        return f"no simulated speed measurement ({e})"
+    finally:
+        con.close()
+
+
 def server_environment(data_dir: Path, tmp: Path, proxy_port: int) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CHESS_REVIEW_")}
     proxy = f"http://127.0.0.1:{proxy_port}"
@@ -331,6 +662,18 @@ def server_environment(data_dir: Path, tmp: Path, proxy_port: int) -> dict[str, 
 def visible_text(dom: str) -> str:
     dom = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", dom)
     return html.unescape(re.sub(r"<[^>]+>", " ", dom))
+
+
+def read_snapshot(dump: str) -> dict[str, Any] | None:
+    """What the frame page wrote into its <textarea>."""
+    m = re.search(r"<textarea id=\"snap\"[^>]*>(.*?)</textarea>", dump, re.S)
+    if not m or not m.group(1).strip():
+        return None
+    try:
+        data = json.loads(html.unescape(m.group(1)))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def check_dom(dom: str, theme: str, marker: str, username: str) -> list[str]:
@@ -372,43 +715,30 @@ def _png_chunk(kind: bytes, body: bytes) -> bytes:
             + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
 
 
-def crop_bottom(data: bytes, margin: int = 24) -> tuple[bytes, str | None]:
-    """Cut the plain background below the content of a full-page shot.
+def png_size(data: bytes) -> tuple[int, int]:
+    w, h = struct.unpack(">II", _png_chunks(data)[0][1][:8])
+    return int(w), int(h)
 
-    Works on the filtered rows without decoding pixels: a row is equal to
-    the one above when it is filtered "Up" or "Paeth" and all zero, or
-    filtered "None"/"Sub" exactly like the row above. The kept rows stay
-    valid as they are. Returns the image and a note when it could not be
-    cropped (cut off, blank, or an unexpected format)."""
+
+def crop_height(data: bytes, height: int) -> tuple[bytes, str | None]:
+    """Keep the top ``height`` rows. Works on the filtered rows without
+    decoding pixels: PNG filters only refer to the row above, so the kept
+    rows stay valid as they are."""
     chunks = _png_chunks(data)
     w, h, depth, color, comp, filt, interlace = struct.unpack(">IIBBBBB", chunks[0][1])
     if interlace or depth != 8 or color not in (2, 6):
         return data, "not cropped (unexpected PNG format)"
+    if height >= h:
+        return data, (f"the page is {height} px long, the window {h} px: cut off"
+                      if height > h else None)
     stride = 1 + w * (3 if color == 2 else 4)
     raw = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
-    zero = bytes(stride - 1)
-
-    def same_as_previous(i: int) -> bool:
-        row = raw[i * stride:(i + 1) * stride]
-        if row[0] in (2, 4):
-            return row[1:] == zero
-        prev = raw[(i - 1) * stride:i * stride]
-        return row[0] in (0, 1) and prev[0] == row[0] and prev[1:] == row[1:]
-
-    i = h - 1
-    while i > 0 and same_as_previous(i):
-        i -= 1
-    if i < 200:
-        return data, "the image is (almost) blank"
-    if h - i < margin:
-        return data, f"content reaches the bottom of the {h} px window: the page may be cut off"
-    new_h = i + margin
-    out = data[:8] + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, new_h, depth, color,
+    out = data[:8] + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, height, depth, color,
                                                      comp, filt, 0))
     for kind, body in chunks[1:]:
         if kind not in (b"IDAT", b"IEND"):
             out += _png_chunk(kind, body)
-    out += _png_chunk(b"IDAT", zlib.compress(raw[:new_h * stride], 6)) + _png_chunk(b"IEND", b"")
+    out += _png_chunk(b"IDAT", zlib.compress(raw[:height * stride], 6)) + _png_chunk(b"IEND", b"")
     return out, None
 
 
@@ -420,16 +750,22 @@ class Shot:
     page: Page
     theme: str
     width: int
+    height: int
+    full: bool
     url: str
     ok: bool = False
     problems: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    overflow: str = ""
+    probe: str = ""
 
 
 @dataclass
 class Run:
     out: Path
     tmp: Path
+    widths: list[tuple[int, int]]
+    themes: list[str]
     shots: list[Shot] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     info: list[str] = field(default_factory=list)
@@ -455,8 +791,46 @@ def wait_ready(base: str, proc: subprocess.Popen[bytes]) -> dict[str, Any]:
         time.sleep(0.5)
 
 
-def take(edge: Path, profile: Path, shot: Shot, url: str, height: int, raw_png: Path,
-         marker: str, username: str, edge_proxy: int) -> None:
+def describe_overflow(snap: dict[str, Any]) -> str:
+    """One line (plus details) on horizontal overflow of the app's page."""
+    width = int(snap.get("frame", [0])[0] or 0)
+    scroll = int(snap.get("scrollWidth") or 0)
+    over = snap.get("overflow") or {}
+    roots = over.get("roots") or []
+    if scroll <= width and not roots:
+        return "none"
+    parts = []
+    if scroll > width:
+        parts.append(f"the page scrolls sideways: document {scroll} px in a {width} px window")
+    else:
+        parts.append("the document fits, but elements stick out (cut off)")
+    for r in roots:
+        root = r["root"]
+        line = (f"<{root['tag']} class=\"{root['cls'][:70]}\"> {root['left']}..{root['right']} px"
+                f" \"{root['text'][:30]}\"")
+        if r.get("deepest"):
+            d = r["deepest"]
+            line += (f" -> deepest <{d['tag']} class=\"{d['cls'][:60]}\"> {d['left']}..{d['right']}"
+                     f" px \"{d['text'][:30]}\"")
+        parts.append(line)
+    return "\n      ".join(parts)
+
+
+def describe_probe(probe: Any) -> str:
+    if not isinstance(probe, dict):
+        return "the menu check did not run"
+    steps = probe.get("steps") or []
+    text = f"menu check: {probe.get('state')}"
+    for s in steps:
+        text += f"; {s['step']}: {'ok' if s['ok'] else 'FAILED'}"
+        if s.get("info") and not s["ok"]:
+            text += f" ({s['info']})"
+    return text
+
+
+def take(edge: Path, profile: Path, shot: Shot, url: str, raw_png: Path,
+         marker: str, username: str, edge_proxy: int) -> dict[str, Any] | None:
+    snap: dict[str, Any] | None = None
     for budget in (BUDGET_MS, BUDGET_MS * 3):
         raw_png.unlink(missing_ok=True)
         args = [
@@ -469,7 +843,7 @@ def take(edge: Path, profile: Path, shot: Shot, url: str, height: int, raw_png: 
             # stay at their first frame (invisible). With reduced motion
             # Recharts draws the final chart at once.
             "--force-prefers-reduced-motion",
-            f"--window-size={shot.width},{height}",
+            f"--window-size={shot.width},{TALL_HEIGHT if shot.full else shot.height}",
             f"--virtual-time-budget={budget}",
             f"--screenshot={raw_png}",
             "--dump-dom",
@@ -480,14 +854,27 @@ def take(edge: Path, profile: Path, shot: Shot, url: str, height: int, raw_png: 
         except edge_headless.EdgeTimeout as e:
             shot.problems = [str(e)]
             continue
-        shot.problems = check_dom(result.stdout, shot.theme, marker, username)
-        if "<html" not in result.stdout.lower():
-            shot.problems.append(f"Edge said: {result.stderr.strip()[-400:]!r}")
+        snap = read_snapshot(result.stdout)
+        if snap is None or "html" not in snap:
+            shot.problems = ["the frame page wrote no snapshot of the app"]
+            if "<html" not in result.stdout.lower():
+                shot.problems.append(f"Edge said: {result.stderr.strip()[-400:]!r}")
+        else:
+            shot.problems = check_dom(snap["html"], shot.theme, marker, username)
+            if str(snap.get("href", "")).startswith("/__screenshots/"):
+                shot.problems.append("the launch page did not hand over to the app")
+            if snap.get("innerWidth") != shot.width:
+                shot.problems.append(f"the app was laid out {snap.get('innerWidth')} px wide, "
+                                     f"not {shot.width}")
+            if shot.page.probe and (snap.get("probe") or {}).get("state") in (None, "waiting",
+                                                                               "running"):
+                shot.problems.append("the menu check did not finish")
         if not raw_png.is_file():
             shot.problems.append(f"Edge wrote no screenshot (exit {result.returncode})")
         if not shot.problems:
             shot.ok = True
-            return
+            return snap
+    return snap
 
 
 def write_index(run: Run, title: str) -> None:
@@ -497,23 +884,24 @@ def write_index(run: Run, title: str) -> None:
         if not shots:
             continue
         cells = []
-        for width in WIDTHS:
-            for theme in THEMES:
-                s = next((x for x in shots if x.width == width and x.theme == theme), None)
-                if s is None:
-                    continue
-                if not s.file:
-                    cells.append(f"<figure><figcaption>{theme}, {width} px<p class=bad>NO IMAGE: "
-                                 f"{html.escape('; '.join(s.problems))}</p></figcaption></figure>")
-                    continue
-                status = "" if s.ok else (
-                    f"<p class=bad>REJECTED: {html.escape('; '.join(s.problems))}</p>")
-                note = "".join(f"<p class=note>{html.escape(n)}</p>" for n in s.notes)
-                cells.append(
-                    f"<figure><a href=\"{html.escape(s.file)}\"><img loading=lazy "
-                    f"src=\"{html.escape(s.file)}\" alt=\"{html.escape(s.file)}\"></a>"
-                    f"<figcaption>{theme}, {width} px{status}{note}</figcaption></figure>"
-                )
+        for s in shots:
+            label = f"{s.theme}, {s.width} px" + ("" if s.full else f" x {s.height} (window)")
+            if not s.file:
+                cells.append(f"<figure><figcaption>{label}<p class=bad>NO IMAGE: "
+                             f"{html.escape('; '.join(s.problems))}</p></figcaption></figure>")
+                continue
+            status = "" if s.ok else (
+                f"<p class=bad>REJECTED: {html.escape('; '.join(s.problems))}</p>")
+            note = "".join(f"<p class=note>{html.escape(n)}</p>" for n in s.notes)
+            if s.overflow and s.overflow != "none":
+                note += f"<p class=bad>Overflow: {html.escape(s.overflow.splitlines()[0])}</p>"
+            if s.probe:
+                note += f"<p class=note>{html.escape(s.probe)}</p>"
+            cells.append(
+                f"<figure><a href=\"{html.escape(s.file)}\"><img loading=lazy "
+                f"src=\"{html.escape(s.file)}\" alt=\"{html.escape(s.file)}\"></a>"
+                f"<figcaption>{label}{status}{note}</figcaption></figure>"
+            )
         rows.append(
             f"<section><h2>{html.escape(page.slug)}</h2><p class=path>"
             f"{html.escape(page.path)}</p><div class=grid>{''.join(cells)}</div></section>"
@@ -523,8 +911,8 @@ def write_index(run: Run, title: str) -> None:
 <title>{html.escape(title)}</title>
 <style>
 :root {{ color-scheme: light dark; font-family: system-ui, sans-serif; }}
-body {{ margin: 0 auto; padding: 16px; max-width: 2200px; }}
-.grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+body {{ margin: 0 auto; padding: 16px; max-width: 2400px; }}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
          gap: 16px; align-items: start; }}
 figure {{ margin: 0; }}
 img {{ width: 100%; border: 1px solid #8884; display: block; }}
@@ -534,7 +922,7 @@ figcaption {{ font-size: 13px; padding: 4px 0; }}
 section {{ border-top: 1px solid #8884; padding-top: 8px; margin-top: 16px; }}
 </style></head><body>
 <h1>{html.escape(title)}</h1>
-<p>Details, rejected shots and skipped pages: <a href="report.txt">report.txt</a>.</p>
+<p>Details, overflow, rejected shots and skipped pages: <a href="report.txt">report.txt</a>.</p>
 {''.join(rows)}
 </body></html>
 """
@@ -564,8 +952,8 @@ def write_report(run: Run, backend_seen: list[str], edge_seen: list[str],
     lines = [f"Chess Review screenshots, {datetime.now():%d-%m-%Y %H:%M}", ""]
     lines += run.info + [""]
     lines.append("The per-shot check reads the page text (theme, player, marker, no loading "
-                 "or error text); it does not see whether charts were drawn. Without "
-                 "Stockfish every page shows the 'Engine unavailable' card at the top right.")
+                 "or error text) and the width the app was laid out at; it does not see "
+                 "whether charts were drawn.")
     lines.append("")
     lines.append(f"Photographed: {len(ok)} of {len(run.shots)} shots")
     for s in ok:
@@ -574,6 +962,19 @@ def write_report(run: Run, backend_seen: list[str], edge_seen: list[str],
     lines.append(f"Rejected (in rejected/, not a good picture of the page): {len(bad)}")
     for s in bad:
         lines.append(f"  REJECTED  {s.file or '(no image)'}  {s.url}: {'; '.join(s.problems)}")
+    lines.append("")
+    lines.append("Horizontal overflow (the app's document against the frame width; elements "
+                 "that reach past the frame and are not inside a box that clips or scrolls):")
+    for s in run.shots:
+        kind = "" if s.full or s.page.window_from is not None else " (fold)"
+        lines.append(f"  {s.page.slug + kind:23} {s.theme:5} {s.width:5}  "
+                     f"{s.overflow or '(not measured)'}")
+    probes = [s for s in run.shots if s.probe]
+    if probes:
+        lines.append("")
+        lines.append("Navigation menu:")
+        for s in probes:
+            lines.append(f"  {s.theme:5} {s.width:5}  {s.probe}")
     lines.append("")
     lines.append(f"Skipped pages: {len(run.skipped)}")
     lines += [f"  {x}" for x in run.skipped]
@@ -599,7 +1000,7 @@ def write_report(run: Run, backend_seen: list[str], edge_seen: list[str],
 def prepare_out(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     # Only files this script writes; anything else in the folder stays.
-    own = re.compile(r"\d{2}-[a-z0-9-]+-(?:dark|light)-\d+\.png")
+    own = re.compile(r"\d{2}-[a-z0-9-]+-(?:dark|light)-\d+(?:-fold)?\.png")
     for f in out.glob("*.png"):
         if own.fullmatch(f.name):
             f.unlink()
@@ -609,6 +1010,25 @@ def prepare_out(out: Path) -> None:
         (out / name).unlink(missing_ok=True)
 
 
+def parse_widths(text: str) -> list[tuple[int, int]]:
+    result = []
+    for item in text.split(","):
+        item = item.strip().lower()
+        if not item:
+            continue
+        m = re.fullmatch(r"(\d+)(?:x(\d+))?", item)
+        if not m:
+            raise ValueError(f"not a width: {item!r} (use W or WxH)")
+        width = int(m.group(1))
+        height = int(m.group(2)) if m.group(2) else window_height(width)
+        if not 200 <= width <= 4000 or not 300 <= height <= TALL_HEIGHT:
+            raise ValueError(f"out of range: {item!r}")
+        result.append((width, height))
+    if not result:
+        raise ValueError("no widths")
+    return result
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("database", type=Path, help="SQLite database to copy and photograph")
@@ -616,10 +1036,27 @@ def main(argv: list[str]) -> int:
                         help=f"output folder (default: {DEFAULT_OUT})")
     parser.add_argument("--player", help="username to show (default: the most recent player)")
     parser.add_argument("--only", help="comma-separated page slugs (default: all)")
+    parser.add_argument("--widths", default=DEFAULT_WIDTHS,
+                        help=f"comma-separated W or WxH (default: {DEFAULT_WIDTHS})")
+    parser.add_argument("--themes", default=",".join(THEMES),
+                        help="comma-separated: dark, light (default: both)")
+    parser.add_argument("--engine", choices=("working", "missing"), default="working",
+                        help="show a working engine (simulated, default) or the missing one")
+    parser.add_argument("--mock-job", action="store_true",
+                        help="show a running import in the progress card")
+    parser.add_argument("--mock-update", action="store_true",
+                        help="make the update check report a newer version")
     parser.add_argument("--keep-temp", action="store_true",
                         help="keep the temporary folder (database copy, logs) afterwards")
     args = parser.parse_args(argv)
 
+    try:
+        widths = parse_widths(args.widths)
+    except ValueError as e:
+        parser.error(str(e))
+    themes = [t.strip() for t in args.themes.split(",") if t.strip()]
+    if not themes or any(t not in THEMES for t in themes):
+        parser.error(f"--themes takes {', '.join(THEMES)}")
     source = args.database.resolve()
     if not source.is_file():
         parser.error(f"{source} does not exist")
@@ -647,21 +1084,25 @@ def main(argv: list[str]) -> int:
     tmp = Path(tempfile.mkdtemp(prefix="chess_review_shots_")).resolve()
     data_dir = tmp / "data"
     data_dir.mkdir()
-    run = Run(out=out, tmp=tmp)
+    run = Run(out=out, tmp=tmp, widths=widths, themes=themes)
     backend_proxy, edge_proxy = Refuser(), Refuser()
     blocked_log = tmp / "blocked.txt"
     proc: subprocess.Popen[bytes] | None = None
     server_log = None
     failed: str | None = None
+    options = {"engine": args.engine, "mock_job": args.mock_job, "mock_update": args.mock_update}
     try:
-        copy_database(source, data_dir / "chess_review.db")
+        db = data_dir / "chess_review.db"
+        copy_database(source, db)
         run.info.append(f"Database: copy of {source.name} ({source.stat().st_size // 1024} KB)")
+        run.info.append("Widths: " + ", ".join(f"{w}x{h}" for w, h in widths)
+                        + f"; themes: {', '.join(themes)}")
         port = free_port()
         base = f"http://127.0.0.1:{port}"
         server_log = (tmp / "server.log").open("wb")
         proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), SERVE_FLAG, str(port),
-             str(blocked_log)],
+             str(blocked_log), json.dumps(options)],
             cwd=tmp, env=server_environment(data_dir, tmp, backend_proxy.port),
             stdout=server_log, stderr=subprocess.STDOUT,
             creationflags=edge_headless.CREATE_NO_WINDOW,
@@ -670,13 +1111,22 @@ def main(argv: list[str]) -> int:
         started = time.monotonic()
         health = wait_ready(base, proc)
         run.info.append(f"App {health.get('version')} ready after "
-                        f"{time.monotonic() - started:.0f} s; engine: {health.get('engine_state')}")
+                        f"{time.monotonic() - started:.0f} s; engine: {health.get('engine_state')}"
+                        + (f" (shown as {SIMULATED_ENGINE}, ready: simulated by the server "
+                           "wrapper)" if args.engine == "working" else " (shown as missing)"))
+        if args.mock_job:
+            run.info.append("SIMULATED: a running import in the progress card")
+        if args.mock_update:
+            run.info.append("SIMULATED: the update check reports version 9.9.9")
 
         settings = get_json(base, "/api/settings")
         for key in ("data_dir", "log_file"):
             if not Path(settings[key]).resolve().is_relative_to(tmp):
                 raise RuntimeError(f"{key} is {settings[key]}, not in the temporary folder")
         run.info.append(f"Data folder and log of the run: {settings['data_dir']}")
+        if args.engine == "working":
+            run.info.append(simulate_benchmark(db, int(settings.get("workers_running") or 1),
+                                               int(settings.get("hash_mb") or 0)))
 
         players = get_json(base, "/api/players")
         if not players:
@@ -711,35 +1161,53 @@ def main(argv: list[str]) -> int:
                 continue
             target = page.path.format(player=pid, game=game["id"] if game else "")
             marker = page.marker.format(username=username)
-            for width in WIDTHS:
+            for width, height in widths:
                 full = page.window_from is None or width < page.window_from
-                height = TALL_HEIGHT if full else WINDOW_HEIGHT
-                for theme in THEMES:
-                    url = base + LAUNCH_PATH + "?" + urllib.parse.urlencode({
-                        "theme": theme, "target": target, "id": pid,
-                        "username": username, "provider": provider,
-                    })
-                    name = f"{index:02d}-{page.slug}-{theme}-{width}.png"
-                    shot = Shot(file=name, page=page, theme=theme, width=width, url=target)
-                    print(f"  {name} ...", end="", flush=True)
-                    take(edge, profile, shot, url, height, raw_png, marker, username,
-                         edge_proxy.port)
-                    if raw_png.is_file():
-                        data = raw_png.read_bytes()
-                        if full:
-                            data, note = crop_bottom(data)
-                            if note:
-                                shot.notes.append(note)
+                variants = [(full, "")]
+                if full and page.fold:
+                    variants.append((False, "-fold"))
+                for is_full, suffix in variants:
+                    for theme in themes:
+                        launch = LAUNCH_PATH + "?" + urllib.parse.urlencode({
+                            "theme": theme, "target": target, "id": pid,
+                            "username": username, "provider": provider,
+                            "job": "1" if args.mock_job else "0",
+                        })
+                        url = base + FRAME_PATH + "?" + urllib.parse.urlencode({
+                            "w": width, "h": height, "full": "1" if is_full else "0",
+                            "probe": page.probe, "launch": launch,
+                        })
+                        name = f"{index:02d}-{page.slug}-{theme}-{width}{suffix}.png"
+                        shot = Shot(file=name, page=page, theme=theme, width=width,
+                                    height=height, full=is_full, url=target)
+                        print(f"  {name} ...", end="", flush=True)
+                        snap = take(edge, profile, shot, url, raw_png, marker, username,
+                                    edge_proxy.port)
+                        if snap is not None:
+                            shot.overflow = describe_overflow(snap)
+                            if page.probe:
+                                shot.probe = describe_probe(snap.get("probe"))
+                        if raw_png.is_file():
+                            data = raw_png.read_bytes()
+                            pw, _ = png_size(data)
+                            if pw != width:
+                                shot.notes.append(f"image is {pw} px wide, not {width}")
+                            keep = int((snap or {}).get("height") or 0) if is_full else height
+                            if keep:
+                                data, note = crop_height(data, keep)
+                                if note:
+                                    shot.notes.append(note)
+                            if not is_full:
+                                shot.notes.append(f"window height {height} px")
+                            if not shot.ok:
+                                shot.file = f"rejected/{name}"
+                            (out / shot.file).write_bytes(data)
                         else:
-                            shot.notes.append(f"window height {WINDOW_HEIGHT} px (layout uses "
-                                              "the window height)")
-                        if not shot.ok:
-                            shot.file = f"rejected/{name}"
-                        (out / shot.file).write_bytes(data)
-                    else:
-                        shot.file = ""
-                    run.shots.append(shot)
-                    print(" ok" if shot.ok else f" REJECTED: {'; '.join(shot.problems)}")
+                            shot.file = ""
+                        run.shots.append(shot)
+                        flag = "" if shot.overflow in ("", "none") else "  [overflow]"
+                        print((" ok" if shot.ok else f" REJECTED: {'; '.join(shot.problems)}")
+                              + flag)
     except Exception as e:  # noqa: BLE001 - reported, then cleaned up
         failed = f"{type(e).__name__}: {e}"
         print(f"FAILED: {failed}")
@@ -787,7 +1255,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == SERVE_FLAG:
-        serve(int(sys.argv[2]), Path(sys.argv[3]))
+    if len(sys.argv) >= 5 and sys.argv[1] == SERVE_FLAG:
+        serve(int(sys.argv[2]), Path(sys.argv[3]), json.loads(sys.argv[4]))
     else:
         sys.exit(main(sys.argv[1:]))

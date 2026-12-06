@@ -14,11 +14,14 @@ import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { formatAxisDate, formatDate, parseTimestamp, timeAxisTicks } from '../lib/format'
+import { usePageWidth } from '../lib/pageWidth'
 
 export default function AccuracyTrend() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
+  // Four figures and one time chart: both simply grow on a wide screen.
+  usePageWidth('wide')
 
   const query = useQuery({
     queryKey: ['accuracyTrend', id, range, timeClass],

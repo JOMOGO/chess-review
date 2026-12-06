@@ -58,6 +58,11 @@ def get_webview_dir() -> Path:
     return get_app_data_dir() / "webview"
 
 
+def get_window_state_path() -> Path:
+    """Size, place and maximized state of the app window (``window_state.py``)."""
+    return get_app_data_dir() / "window.json"
+
+
 def get_update_dir() -> Path:
     """Where the self-update downloads the installer."""
     return get_app_data_dir() / "update"

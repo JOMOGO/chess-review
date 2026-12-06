@@ -41,6 +41,7 @@ def _all_data_paths() -> dict[str, Path]:
         "engine download dir": sf_download._sf_dir(),
         "webview": paths.get_webview_dir(),
         "update": paths.get_update_dir(),
+        "window": paths.get_window_state_path(),
     }
 
 

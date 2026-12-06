@@ -63,7 +63,10 @@ export default function UpdateBanner() {
   return (
     <section
       aria-label="Update available"
-      className="fixed bottom-4 right-4 w-80 rounded-lg border shadow-xl p-3 z-50 space-y-2"
+      // Narrow window: a full-width card in App's bottom column, under the
+      // progress card. From sm on: bottom right.
+      className="w-full sm:fixed sm:bottom-4 sm:right-[var(--page-gutter)] sm:w-80 sm:z-50
+                 rounded-lg border shadow-xl p-3 space-y-2 [overflow-wrap:anywhere]"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       <div className="flex items-start justify-between gap-2">

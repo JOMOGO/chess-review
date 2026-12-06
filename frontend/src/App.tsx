@@ -1,5 +1,5 @@
 import { Routes, Route, Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import PlayerImport from './pages/PlayerImport'
 import PlayerDashboard from './pages/PlayerDashboard'
 import GameList from './pages/GameList'
@@ -30,6 +30,8 @@ import {
 import { useStoredPlayer } from './lib/usePlayerData'
 import { useTheme } from './lib/useTheme'
 import { providerName } from './lib/provider'
+import { PageWidthContext, pageFrameClass } from './lib/pageWidth'
+import type { PageWidth } from './lib/pageWidth'
 
 // Module-level so React StrictMode's double mount can't send two requests.
 let autoImportInFlight = false
@@ -166,32 +168,147 @@ function App() {
   const { theme } = useTheme()
   const { ready, health, unreachable } = useBackendReady()
   useAutoImportOnOpen(ready)
+  // How wide the current page may be (lib/pageWidth.ts); a page sets it
+  // with usePageWidth. The navigation bar takes the same frame.
+  const [pageWidth, setPageWidth] = useState<PageWidth>('normal')
+  const widthState = useMemo(() => ({ width: pageWidth, setWidth: setPageWidth }), [pageWidth])
+  const frame = pageFrameClass(pageWidth)
   const bg = theme === 'dark' ? 'bg-[#1a1a2e]' : 'bg-gray-100'
   const navBg = theme === 'dark' ? 'bg-[#16162a] border-gray-700' : 'bg-white border-gray-200'
 
   return (
+    <PageWidthContext.Provider value={widthState}>
     <div className={`min-h-screen ${bg}`}>
-      <nav className={`${navBg} border-b px-6 py-3 flex items-center justify-between`}>
-        <Link to="/" className="text-xl font-bold hover:text-indigo-400"
-          style={{ color: 'var(--text-primary)' }}>
-          Chess Review
-        </Link>
-        <div className="flex items-center gap-3">
-          <VersionBadge version={health?.version} />
-          <PlayerNav />
-          {ready && <SettingsLink />}
-          {ready && <ToastToggle />}
-          <ThemeToggle />
+      <nav className={`${navBg} border-b relative`} aria-label="Main">
+        <div className={`${frame} py-3 flex items-center justify-between gap-3`}>
+          <Link to="/" className="text-xl font-bold hover:text-indigo-400 shrink-0 whitespace-nowrap"
+            style={{ color: 'var(--text-primary)' }}>
+            Chess Review
+          </Link>
+          <div className="flex items-center gap-3 min-w-0">
+            {/* From md (768 px) on everything fits in the bar; below that the
+                version, the player and Settings move into the menu. */}
+            <div className="hidden md:flex items-center gap-3 min-w-0">
+              <VersionBadge version={health?.version} />
+              <PlayerNav />
+              {ready && <SettingsLink />}
+            </div>
+            {ready && <ToastToggle />}
+            <ThemeToggle />
+            <NavMenu version={health?.version} ready={ready} />
+          </div>
         </div>
       </nav>
-      <main className="max-w-7xl mx-auto px-4 py-6">
-        {ready ? <AppRoutes /> : <StartupScreen health={health} unreachable={unreachable} />}
+      <main className={`${frame} py-6`}>
+        {/* Always this div, only its class changes: swapping the element
+            would remount the page. */}
+        <div className={pageWidth === 'read' ? 'page-read' : undefined}>
+          {ready ? <AppRoutes /> : <StartupScreen health={health} unreachable={unreachable} />}
+        </div>
       </main>
-      {ready && <ImportToast />}
-      {/* The update check answers during startup too (it needs neither the
-          database nor the engine), so a build that can't finish starting
-          can still be replaced by a newer one. */}
-      <UpdateBanner />
+      {/* The progress card and the update notice: on a narrow window both sit
+          at the bottom, stacked in this column so they never cover each
+          other; from sm (640 px) on the column dissolves (display: contents)
+          and each card takes its own place (top right, bottom right). */}
+      <div className="fixed inset-x-0 bottom-0 z-50 px-[var(--page-gutter)] pb-3 flex flex-col gap-2
+                      max-h-[75dvh] overflow-y-auto pointer-events-none *:pointer-events-auto sm:contents">
+        {ready && <ImportToast />}
+        {/* The update check answers during startup too (it needs neither the
+            database nor the engine), so a build that can't finish starting
+            can still be replaced by a newer one. */}
+        <UpdateBanner />
+      </div>
+    </div>
+    </PageWidthContext.Provider>
+  )
+}
+
+// Below md: the version, the player, Switch player and Settings in a menu
+// under a button. A disclosure (button + list of links), not an ARIA menu:
+// Tab moves through the links, Escape closes it and returns to the button,
+// a click outside or on a link closes it.
+function NavMenu({ version, ready }: { version: string | undefined; ready: boolean }) {
+  const [open, setOpen] = useState(false)
+  const saved = useStoredPlayer()
+  const { pathname } = useLocation()
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const panelId = useId()
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false)
+        buttonRef.current?.focus()
+      }
+    }
+    const onPointer = (e: Event) => {
+      const t = e.target as Node | null
+      if (t && (panelRef.current?.contains(t) || buttonRef.current?.contains(t))) return
+      setOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('pointerdown', onPointer)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('pointerdown', onPointer)
+    }
+  }, [open])
+
+  const item = 'block px-3 py-2 rounded-md text-sm hover:bg-gray-700/50'
+  return (
+    <div className="md:hidden">
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-controls={panelId}
+        className="h-8 px-2.5 rounded-lg flex items-center gap-1.5 border text-sm transition-colors"
+        style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }}
+      >
+        Menu <span aria-hidden className="text-xs">{open ? '▴' : '▾'}</span>
+      </button>
+      <div
+        ref={panelRef}
+        id={panelId}
+        hidden={!open}
+        // A click on a link navigates; the menu closes with it.
+        onClick={(e) => { if ((e.target as HTMLElement).closest('a')) setOpen(false) }}
+        className="absolute top-full right-[var(--page-gutter)] mt-1 z-[60] w-64
+                   max-w-[calc(100vw-2*var(--page-gutter))] rounded-lg border shadow-xl p-1.5
+                   [overflow-wrap:anywhere]"
+        style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+      >
+        {saved && (
+          <Link to={`/players/${saved.id}`} className={item} style={{ color: 'var(--text-primary)' }}>
+            {saved.username}{' '}
+            <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              <span className="sr-only">on </span>{providerName(saved.provider)}
+            </span>
+          </Link>
+        )}
+        {saved && pathname !== '/import' && (
+          <Link to="/import" className={item} style={{ color: 'var(--text-secondary)' }}
+            title="Import or open another player">
+            Switch player
+          </Link>
+        )}
+        {ready && (
+          <Link to="/settings" className={item}
+            aria-current={pathname === '/settings' ? 'page' : undefined}
+            style={{ color: pathname === '/settings' ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
+            Settings
+          </Link>
+        )}
+        {version && (
+          <p className="px-3 pt-2 pb-1 mt-1 border-t text-xs font-mono"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}>
+            Version {version}
+          </p>
+        )}
+      </div>
     </div>
   )
 }

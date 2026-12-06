@@ -7,11 +7,13 @@ import socket
 import sys
 import threading
 import time
+from typing import Any
 
 import httpx
 import uvicorn
 
-from chess_review.util.paths import get_log_path, get_webview_dir
+from chess_review import window_state
+from chess_review.util.paths import get_log_path, get_webview_dir, get_window_state_path
 from chess_review.util.single_instance import (
     AFTER_UPDATE_ARG,
     AFTER_UPDATE_WAIT_S,
@@ -164,6 +166,43 @@ def window_url(base_url: str) -> str:
     return f"{base_url}/?v={get_version()}"
 
 
+def _screens() -> list[window_state.Rect]:
+    """The screens as pywebview reports them; empty when it cannot tell."""
+    try:
+        return [window_state.Rect(int(s.x), int(s.y), int(s.width), int(s.height))
+                for s in webview.screens]
+    except Exception:
+        logger.warning("Could not read the screens; the window opens centred", exc_info=True)
+        return []
+
+
+def _opening_window_state() -> window_state.WindowState:
+    saved = window_state.load(get_window_state_path())
+    return window_state.restore(saved, _screens())
+
+
+def _remember_window_state(window: Any, opened: window_state.WindowState) -> None:
+    """Follow the window's events and save its state when it closes."""
+    tracker = window_state.WindowTracker(opened)
+    window.events.moved += tracker.on_moved
+    window.events.resized += tracker.on_resized
+    window.events.maximized += tracker.on_maximized
+    window.events.minimized += tracker.on_minimized
+    window.events.restored += tracker.on_restored
+
+    def on_closing() -> None:
+        # Runs on the window's thread before it closes: the bounds read
+        # here are the window's own.
+        try:
+            current: tuple[int, int, int, int] | None = (
+                int(window.x), int(window.y), int(window.width), int(window.height))
+        except Exception:
+            current = None
+        window_state.save(get_window_state_path(), tracker.state_at_close(current))
+
+    window.events.closing += on_closing
+
+
 def main() -> None:
     global _instance_lock
     # Before anything touches the database or picks a port: a second start
@@ -220,14 +259,20 @@ def main() -> None:
         thread.join(timeout=5)
         return
 
-    # Open native window
-    webview.create_window(
+    # Open native window where it was last closed (window_state.py).
+    opened = _opening_window_state()
+    window = webview.create_window(
         "Chess Review",
         window_url(url),
-        width=1280,
-        height=860,
-        min_size=(900, 600),
+        width=opened.width,
+        height=opened.height,
+        x=opened.x,
+        y=opened.y,
+        maximized=opened.maximized,
+        min_size=window_state.MIN_SIZE,
     )
+    if window is not None:
+        _remember_window_state(window, opened)
     webview.start(private_mode=False)
 
     # Window closed — shut down server

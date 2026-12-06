@@ -1,6 +1,15 @@
 @import "tailwindcss";
 
 /*
+ * Breakpoints (frontend/CLAUDE.md, "Width and breakpoints"): Tailwind's
+ * sm 640, md 768, lg 1024, xl 1280, 2xl 1536, plus 3xl 1920 for very wide
+ * windows.
+ */
+@theme {
+  --breakpoint-3xl: 120rem;
+}
+
+/*
  * Theme colours. Text colours are chosen for at least 4.5:1 contrast on the
  * cards (--bg-card), the page background and the hover background of their
  * theme (WCAG formula; the worked-out ratios are in the round-3 notes).
@@ -210,6 +219,61 @@ body {
   margin: 0;
   background: var(--bg-primary);
   color: var(--text-primary);
+}
+
+/* --- Page frame and widths (lib/pageWidth.ts, frontend/CLAUDE.md) --- */
+/* The side gutter grows with the window: tight on a phone-like window,
+   16 px up to 1535 px (as before 2.4), roomier on wide screens. */
+:root {
+  --page-gutter: 0.75rem;
+}
+@media (width >= 40rem) {
+  :root { --page-gutter: 1rem; }
+}
+@media (width >= 96rem) {
+  :root { --page-gutter: 1.5rem; }
+}
+@media (width >= 120rem) {
+  :root { --page-gutter: 2rem; }
+}
+
+@layer components {
+  /* The navigation bar's row and <main>: centred, a maximum content width,
+     the gutter as padding (content-box, so the content width stays the same
+     whatever the gutter). */
+  .page-frame {
+    box-sizing: content-box;
+    max-width: var(--page-max);
+    margin-inline: auto;
+    padding-inline: var(--page-gutter);
+  }
+  .page-frame-normal { --page-max: 78rem; }
+  .page-frame-wide { --page-max: 112.5rem; }
+  /* Reading measure of a `read` page, left-aligned inside the normal frame. */
+  .page-read { max-width: 48rem; }
+  /* A table or another wide block scrolls sideways on its own instead of
+     making the page wider. */
+  .scroll-x {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+/* --- Rules against breaking out of the window --- */
+@layer base {
+  /* A word, path or name longer than its line breaks instead of widening
+     the page. break-word, not anywhere: it does not change how wide boxes
+     want to be, so layouts that fit stay exactly as they were. Inside a
+     flex row a long name also needs min-w-0 on its item, or
+     [overflow-wrap:anywhere] on the text itself. */
+  html {
+    overflow-wrap: break-word;
+  }
+  /* Media never grows past its column (Tailwind already does this for img
+     and video). */
+  canvas, iframe {
+    max-width: 100%;
+  }
 }
 
 /* A <summary> that draws its own turning arrow (components/DisclosureArrow):
