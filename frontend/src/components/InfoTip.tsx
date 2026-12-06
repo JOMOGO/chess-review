@@ -10,9 +10,10 @@ import { useTip } from '../lib/useTip'
  *
  * Without `term` the trigger is a small "i" button. With `term` the trigger
  * is that piece of text itself (a motif name, say): focusable with Tab,
- * dotted underline, and the popover is a `TipBubble` (fixed position, kept
- * inside the window, not clipped by a card or a `truncate` label). The text
- * stays inline, so it wraps and truncates like the text around it.
+ * dotted underline. The text stays inline, so it wraps and truncates like
+ * the text around it. Either way the popover is a `TipBubble` (fixed
+ * position, kept inside the window, not clipped by a card or a `truncate`
+ * label).
  *
  * Don't put it inside another button or link (invalid HTML, and a click
  * would also trigger the outer element): lay the outer button over the
@@ -71,7 +72,7 @@ export default function InfoTip({
         type="button"
         aria-label={label}
         aria-expanded={open}
-        aria-describedby={open ? id : undefined}
+        aria-describedby={id}
         onClick={toggle}
         onMouseEnter={show}
         onMouseLeave={hide}
@@ -86,23 +87,16 @@ export default function InfoTip({
       >
         i
       </button>
+      {/* What a screen reader reads; the visible copy is a TipBubble, kept
+          inside the window (an icon near the edge of a 400 px window would
+          otherwise push a popover out of it). */}
+      <span id={id} hidden>
+        {children}
+      </span>
       {open && (
-        <span
-          id={id}
-          role="tooltip"
-          className={`absolute z-50 ${wide ? 'w-80' : 'w-64'} p-2.5 text-xs rounded-md border shadow-lg ${
-            align === 'right' ? 'right-0' : align === 'left' ? 'left-0' : 'left-1/2 -translate-x-1/2'
-          } ${
-            side === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          }`}
-          style={{
-            color: 'var(--text-primary)',
-            background: 'var(--bg-card)',
-            borderColor: 'var(--border)',
-          }}
-        >
+        <TipBubble anchorRef={rootRef} side={side} align={align} wide={wide}>
           {children}
-        </span>
+        </TipBubble>
       )}
     </span>
   )

@@ -23,6 +23,7 @@ import ClassificationBadge from '../components/ClassificationBadge'
 import { CLASS_DESCRIPTIONS, CLASS_ICONS, CLASS_ORDER } from '../lib/classification'
 import { boardColor, classChartColor, classColor, type BoardColor } from '../lib/palette'
 import { resultPhrase, formatDate } from '../lib/format'
+import { usePageWidth } from '../lib/pageWidth'
 
 const PHASE_COLORS: Record<string, string> = {
   opening: '#3b82f6',
@@ -40,6 +41,25 @@ const ENGINE_ARROWS: BoardColor[] = ['arrow-best', 'arrow-alt', 'arrow-alt2']
 const engineArrowColor = (rank: number) => boardColor(ENGINE_ARROWS[Math.min(rank, ENGINE_ARROWS.length - 1)])
 
 const ENGINE_PREF_KEY = 'chess_review_engine_on'
+
+// Fixed sizes around the board (px), used to compute the board's size.
+// Eval bar (22) + gap-1 (4) to the left of the board.
+const EVAL_COL = 26
+// gap-4 between the board column and the right column.
+const GRID_GAP = 16
+// Under the board: nav buttons (28 + mt-1 4) + eval graph (80 + mt-1 4).
+const BELOW_BOARD = 116
+// The right column beside the board from lg on: wider on large screens.
+// The media queries match Tailwind's lg (64rem), 2xl (96rem) and the custom
+// 3xl (120rem) breakpoints.
+function rightColumnWidth(): number {
+  if (window.matchMedia('(min-width: 120rem)').matches) return 420
+  if (window.matchMedia('(min-width: 96rem)').matches) return 380
+  return 340
+}
+// Below lg the columns are stacked and the board takes the column's width,
+// but at most this share of the window height.
+const STACKED_MAX_HEIGHT = 0.7
 
 /** A board FEN from a stored fen_key (which has no move counters). */
 function boardFen(key: string): string {
@@ -75,6 +95,7 @@ interface Variation {
 }
 
 export default function GameReview() {
+  usePageWidth('wide')
   const { id } = useParams<{ id: string }>()
   const location = useLocation()
   const navigate = useNavigate()
@@ -500,29 +521,44 @@ export default function GameReview() {
   // resizes can't push the board larger because slot_w ≡ boardSize.
   //
   // The grid container's width comes from its block-level parent (page
-  // wrapper, w-full) and its height from `flex-1` of the definite-height
-  // wrapper. Both are independent of boardSize, so the math doesn't get
-  // stuck. We then subtract the known fixed chrome (right col + gaps + eval
-  // bar; nav buttons + chart + gaps) to get the max square.
+  // wrapper, w-full) and, from lg on, its height from `flex-1` of the
+  // definite-height wrapper. Both are independent of boardSize, so the math
+  // doesn't get stuck. From lg on we subtract the known fixed chrome (right
+  // col + gaps + eval bar; nav buttons + chart + gaps) to get the max square:
+  // the board grows with the window's height and the width that is left,
+  // with no fixed cap. Below lg the columns are stacked and the grid's height
+  // is its content, so the board takes the column's width (minus the eval
+  // bar), at most a share of the window height.
+  //
+  // The window is watched as well as the grid: the right column changes
+  // width at 2xl/3xl, where the (capped) page width may not change, and
+  // below lg the window height alone can change the board.
   //
   // Callback ref via useState so the effect re-runs when the grid actually
   // mounts (after the loading guard returns).
   const [gridEl, setGridEl] = useState<HTMLDivElement | null>(null)
-  const [boardSize, setBoardSize] = useState(0)
+  const [layout, setLayout] = useState({ board: 0, right: 340 })
+  const boardSize = layout.board
+  const rightCol = layout.right
   useEffect(() => {
     if (!gridEl) return
     const recompute = () => {
-      // right col (340) + gap-4 (16) + eval bar (22) + gap-1 (4) = 382
-      const maxW = gridEl.clientWidth - 382
-      // nav buttons (28 + mt-1 4) + chart (80 + mt-1 4) = 116
-      const maxH = gridEl.clientHeight - 116
-      const dim = Math.min(maxW, maxH, 920)
-      setBoardSize(Math.max(64, Math.floor(dim / 8) * 8))
+      const right = rightColumnWidth()
+      const sideBySide = window.matchMedia('(min-width: 64rem)').matches
+      const dim = sideBySide
+        ? Math.min(gridEl.clientWidth - right - GRID_GAP - EVAL_COL, gridEl.clientHeight - BELOW_BOARD)
+        : Math.min(gridEl.clientWidth - EVAL_COL, window.innerHeight * STACKED_MAX_HEIGHT)
+      const board = Math.max(64, Math.floor(dim / 8) * 8)
+      setLayout((prev) => (prev.board === board && prev.right === right ? prev : { board, right }))
     }
     recompute()
     const ro = new ResizeObserver(recompute)
     ro.observe(gridEl)
-    return () => ro.disconnect()
+    window.addEventListener('resize', recompute)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', recompute)
+    }
   }, [gridEl])
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
@@ -626,20 +662,26 @@ export default function GameReview() {
 
   const shownPly = variation ? variation.fromPly + variation.cursor : currentPly
 
+  // The width of board column + gap + right column. From lg on the top bar
+  // and the status line are capped to it, so their right edge lands on the
+  // move list's right edge; from 2xl on everything is centred in the page
+  // (the grid's tracks via justify-center, the bars via mx-auto + w-full).
+  const topBarW = boardSize > 0 ? `${boardSize + EVAL_COL + GRID_GAP + rightCol}px` : 'none'
+  const capped = 'lg:max-w-[var(--top-bar-w)] 2xl:w-full 2xl:mx-auto'
+
   return (
     // Page wrapper sized to exactly (viewport - nav 52 - main py-6 = 100px).
     // The grid below flex-fills the remaining space, so we don't depend on a
     // magic deduction that has to stay in sync with the header chrome — when
     // the meta bar's height drifts by a few px, no scrollbar appears.
-    <div className="lg:h-[calc(100vh-100px)] flex flex-col">
+    <div
+      className="lg:h-[calc(100vh-100px)] flex flex-col"
+      style={{ '--top-bar-w': topBarW } as React.CSSProperties}
+    >
       {/* Game meta header — back button is inline so we don't burn a whole
-          row on a single 36px link. Width capped on lg+ to (boardSize + 26 left
-          col + 16 gap + 340 right col) so its right edge lands on the move-
-          list's right edge instead of stretching to the full max-w-7xl page
-          width. */}
+          row on a single 36px link. Width capped on lg+ (see topBarW). */}
       <div
-        className="bg-[#16162a] border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm lg:max-w-[var(--top-bar-w)]"
-        style={{ '--top-bar-w': boardSize > 0 ? `${boardSize + 382}px` : 'none' } as React.CSSProperties}
+        className={`bg-[#16162a] border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm ${capped}`}
       >
         {backTo ? (
           <Link
@@ -722,12 +764,11 @@ export default function GameReview() {
         </div>
       </div>
       {bookmarkMutation.isError && (
-        <p className="text-xs mb-2" role="alert" style={{ color: 'var(--text-danger)' }}>
+        <p className={`text-xs mb-2 ${capped}`} role="alert" style={{ color: 'var(--text-danger)' }}>
           Could not change the bookmark: {bookmarkMutation.error.message}
         </p>
       )}
-      <div role="status" aria-live="polite" className="lg:max-w-[var(--top-bar-w)]"
-        style={{ '--top-bar-w': boardSize > 0 ? `${boardSize + 382}px` : 'none' } as React.CSSProperties}>
+      <div role="status" aria-live="polite" className={capped}>
         {saved && (
           <p className="text-xs mb-2 flex items-center gap-2 break-all"
             style={{ color: saved.ok ? 'var(--success)' : 'var(--text-danger)' }}>
@@ -742,9 +783,10 @@ export default function GameReview() {
 
       {/* Left grid column is pinned to (boardSize + 26) on lg+ via the
           --board-col CSS variable: that's exactly eval-bar (22) + gap-1 (4) +
-          board, so the right column hugs the board with just the gap-4 (16px)
-          between them. Falls back to 1fr until boardSize is measured, and the
-          mobile single-column layout is unaffected (grid-cols-1 still wins).
+          board, so the right column (--right-col, 340/380/420 px by window
+          width) hugs the board with just the gap-4 (16px) between them.
+          Falls back to 1fr until boardSize is measured, and the stacked
+          layout below lg is unaffected (grid-cols-1 still wins).
           flex-1 min-h-0 lets the grid claim the remaining viewport height.
           grid-rows-1 (= minmax(0, 1fr)) makes the single row fill that height
           rather than auto-sizing to right-column content — which is what
@@ -752,41 +794,44 @@ export default function GameReview() {
           a bounded right column. */}
       <div
         ref={setGridEl}
-        className="grid grid-cols-1 lg:grid-cols-[var(--board-col)_340px] gap-4 lg:flex-1 lg:min-h-0 lg:grid-rows-1"
-        style={{ '--board-col': boardSize > 0 ? `${boardSize + 26}px` : '1fr' } as React.CSSProperties}
+        className="grid grid-cols-1 lg:grid-cols-[var(--board-col)_var(--right-col)] gap-4 lg:flex-1 lg:min-h-0 lg:grid-rows-1 2xl:justify-center"
+        style={{
+          '--board-col': boardSize > 0 ? `${boardSize + EVAL_COL}px` : '1fr',
+          '--right-col': `${rightCol}px`,
+        } as React.CSSProperties}
       >
         {/* Left: board + nav + eval graph. Player strips moved to the right
             column so the board can claim the full vertical space here. */}
         <div className="flex flex-col min-h-0">
-          <div className="flex gap-1 flex-1 min-h-0 justify-start">
+          {/* The row is exactly as tall as the board, so the eval bar
+              (self-stretch) is too, and the nav buttons and the graph sit
+              right under the board. Below lg the board may be narrower than
+              the column (height limit): then bar + board are centred. */}
+          <div
+            className="flex gap-1 justify-center lg:justify-start"
+            style={boardSize > 0 ? { height: boardSize } : undefined}
+          >
             <EvalBar cp={evalBarCp} mate={evalBarMate} flipped={boardOrientation === 'black'} />
 
-            {/* Board slot: inner div is sized to the nearest multiple of 8
-                pixels so the chessboard's 1fr×8 grid never falls on a
-                sub-pixel boundary (which produces white hairline gaps between
-                squares). `justify-start` sits the board flush against the
-                eval bar; sizing is computed from the parent grid container
-                (see boardSize effect above) so the slot itself doesn't have
-                to be measured. Pieces can be dragged (or clicked, then the
+            {/* The board is sized to a multiple of 8 pixels so the
+                chessboard's 1fr×8 grid never falls on a sub-pixel boundary
+                (which produces white hairline gaps between squares). Sizing
+                is computed from the parent grid container (see the boardSize
+                effect above). Pieces can be dragged (or clicked, then the
                 target clicked) to explore a variation. */}
-            <div
-              className="flex-1 max-w-[920px] flex items-center justify-start"
-              style={{ height: '100%', minHeight: 0 }}
-            >
-              {boardSize > 0 && (
-                <div style={{ width: boardSize, height: boardSize }}>
-                  <Chessboard options={{
-                    position: displayFen ?? START_FEN,
-                    boardOrientation: boardOrientation,
-                    allowDragging: true,
-                    onPieceDrop: onPieceDrop,
-                    onSquareClick: onSquareClick,
-                    squareStyles: squareStyles,
-                    arrows: boardArrows,
-                  }} />
-                </div>
-              )}
-            </div>
+            {boardSize > 0 && (
+              <div className="shrink-0" style={{ width: boardSize, height: boardSize }}>
+                <Chessboard options={{
+                  position: displayFen ?? START_FEN,
+                  boardOrientation: boardOrientation,
+                  allowDragging: true,
+                  onPieceDrop: onPieceDrop,
+                  onSquareClick: onSquareClick,
+                  squareStyles: squareStyles,
+                  arrows: boardArrows,
+                }} />
+              </div>
+            )}
           </div>
 
           {/* Navigation buttons */}
@@ -814,7 +859,8 @@ export default function GameReview() {
 
           {/* Eval graph — width pinned to (eval-bar 22 + gap-1 4 + boardSize)
               so its left edge lines up with the eval bar above and its right
-              edge stops at the board's right edge. No internal padding so the
+              edge stops at the board's right edge (mx-auto: centred like the
+              board below lg). No internal padding so the
               plot area fills the row edge-to-edge (plus the chart's own 4px
               margin, which keeps the leftmost/rightmost dots from clipping). */}
           <div
@@ -831,11 +877,11 @@ export default function GameReview() {
             aria-valuetext={currentPly === 0
               ? 'Start position'
               : `Move ${Math.ceil(currentPly / 2)}${currentPly % 2 === 1 ? '' : '...'} ${game.moves[currentPly - 1]?.san ?? ''}`}
-            className="rounded-lg mt-1 relative overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
+            className="rounded-lg mt-1 mx-auto max-w-full relative overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
             style={{
               height: 80,
               background: 'var(--evalchart-bg)',
-              width: boardSize > 0 ? boardSize + 26 : '100%',
+              width: boardSize > 0 ? boardSize + EVAL_COL : '100%',
             }}
           >
             <ResponsiveContainer width="100%" height="100%">
@@ -1118,9 +1164,12 @@ export default function GameReview() {
 
           {/* Move list — `flex-1 min-h-0` fills the remaining height of the
               right column. Since the parent grid row is height-capped above,
-              this naturally ends exactly where the eval chart ends on the
-              left. Clicking a move returns to the mainline at that ply. */}
-          <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3 overflow-y-auto flex-1 min-h-0">
+              it ends where the grid ends (level with the eval chart when the
+              board is limited by height). Below lg the columns are stacked and the list gets a
+              maximum height with its own scrollbar, so a long game doesn't
+              make the page endless. Clicking a move returns to the mainline
+              at that ply. */}
+          <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3 overflow-y-auto flex-1 min-h-0 max-h-[60vh] lg:max-h-none">
             <div className="grid grid-cols-[32px_1fr_1fr] gap-y-0.5 text-sm">
               {game.moves.reduce<Array<{ num: number; white?: typeof game.moves[0]; black?: typeof game.moves[0] }>>(
                 (acc, move) => {
@@ -1280,7 +1329,7 @@ function VariationBar({ variation, onJump, onReturn }: {
       className="border rounded-lg p-2.5"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--focus-ring)' }}
     >
-      <div className="flex items-center justify-between mb-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 mb-1.5">
         <span className="text-[11px] uppercase tracking-wide font-semibold" style={{ color: 'var(--text-secondary)' }}>
           <span aria-hidden>⎇</span> Exploring from move {fromNum}
         </span>

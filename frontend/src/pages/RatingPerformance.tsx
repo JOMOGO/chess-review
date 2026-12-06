@@ -25,6 +25,9 @@ import { CPL_EXPLANATION } from '../lib/explanations'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { gameHref, useFromHere } from '../lib/gameLinks'
+import FilterGroup from '../components/FilterGroup'
+import { usePageWidth } from '../lib/pageWidth'
+import { useMinWidth } from '../lib/useMinWidth'
 
 export default function RatingPerformance() {
   const { id } = useParams<{ id: string }>()
@@ -40,6 +43,12 @@ export default function RatingPerformance() {
     else next.delete('bucket')
     setParams(next, { replace: true })
   }
+  // More bucket cards per row, and the rating line beside its figures, on a
+  // wide screen.
+  usePageWidth('wide')
+  // Below sm the bar chart gets slanted bucket names (all of them) and
+  // leaves out the axis titles; the legend names the axes.
+  const narrow = !useMinWidth(640)
 
   const query = useQuery({
     queryKey: ['ratingPerformance', id, range, timeClass],
@@ -59,6 +68,9 @@ export default function RatingPerformance() {
     'Avg CPL': d.avg_cpl,
     Games: d.games,
   }))
+  const axisTick = narrow
+    ? { fill: 'var(--chart-axis)', fontSize: 11 }
+    : { fill: 'var(--chart-axis)' }
 
   return (
     <div>
@@ -66,11 +78,11 @@ export default function RatingPerformance() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         ♜ Performance by Rating
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         How you perform against opponents of different strengths. Click a bucket to drill into those games.
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -91,28 +103,40 @@ export default function RatingPerformance() {
       ) : (
         <>
           <div
-            className="rounded-lg p-4 mb-6 border"
-            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 350 }}
+            className="rounded-lg p-4 mb-6 border h-[350px] 2xl:h-[400px]"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
           >
             <ResponsiveContainer width="100%" height="100%">
               {/* Two measures with their own scale: the win rate (0-100%)
                   on the left axis, the average CPL on the right. A win
                   rate of 0 keeps a sliver of a bar and a "0%" label, so it
                   doesn't read as missing data. */}
-              <BarChart data={chartData} margin={{ top: 16, right: 8, left: 8, bottom: 0 }}>
-                <XAxis dataKey="bucket" tick={{ fill: 'var(--chart-axis)' }} />
+              <BarChart
+                data={chartData}
+                margin={narrow ? { top: 16, right: 0, left: 0, bottom: 0 } : { top: 16, right: 8, left: 8, bottom: 0 }}
+              >
+                <XAxis
+                  dataKey="bucket"
+                  interval={narrow ? 0 : 'preserveEnd'}
+                  angle={narrow ? -45 : 0}
+                  textAnchor={narrow ? 'end' : 'middle'}
+                  height={narrow ? 56 : 30}
+                  tick={axisTick}
+                />
                 <YAxis
                   yAxisId="win"
                   domain={[0, 100]}
+                  width={narrow ? 44 : 60}
                   tickFormatter={(v: number) => `${v}%`}
-                  tick={{ fill: 'var(--chart-axis)' }}
-                  label={{ value: 'Win rate (%)', angle: -90, position: 'insideLeft', fill: 'var(--chart-axis)', fontSize: 12, style: { textAnchor: 'middle' } }}
+                  tick={axisTick}
+                  label={narrow ? undefined : { value: 'Win rate (%)', angle: -90, position: 'insideLeft', fill: 'var(--chart-axis)', fontSize: 12, style: { textAnchor: 'middle' } }}
                 />
                 <YAxis
                   yAxisId="cpl"
                   orientation="right"
-                  tick={{ fill: 'var(--chart-axis)' }}
-                  label={{ value: 'Average CPL (centipawns)', angle: 90, position: 'insideRight', fill: 'var(--chart-axis)', fontSize: 12, style: { textAnchor: 'middle' } }}
+                  width={narrow ? 36 : 60}
+                  tick={axisTick}
+                  label={narrow ? undefined : { value: 'Average CPL (centipawns)', angle: 90, position: 'insideRight', fill: 'var(--chart-axis)', fontSize: 12, style: { textAnchor: 'middle' } }}
                 />
                 <Tooltip
                   contentStyle={{
@@ -142,13 +166,19 @@ export default function RatingPerformance() {
             </ResponsiveContainer>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {/* Auto-fill columns: two at 400 px, five at 1280 (so five
+              buckets share one row), up to seven at 1800. `items-start`:
+              an opened bucket grows on its own instead of stretching its
+              neighbours. */}
+          <div className="card-grid card-grid-fit gap-3 items-start [--card-min:10rem] md:[--card-min:14rem]">
             {data.map((d) => {
               const isOpen = openBucket === d.bucket
               return (
                 <div
                   key={d.bucket}
-                  className="rounded-lg border overflow-hidden"
+                  // Narrow (two small columns): an opened bucket takes the
+                  // whole row, so its games have room for the names.
+                  className={`rounded-lg border overflow-hidden ${isOpen ? 'col-span-full md:col-span-1' : ''}`}
                   style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
                 >
                   {/* The whole summary toggles the bucket's games. The button
@@ -210,6 +240,12 @@ export default function RatingPerformance() {
     </div>
   )
 }
+
+// A figure of the rating line (highest, lowest, change). Below sm one slim
+// row (label, value and detail side by side, wrapping as needed); from sm a
+// small card with the three stacked.
+const STAT_CARD_CLASS =
+  'rounded-lg border p-3 sm:p-4 flex flex-wrap items-baseline gap-x-3 sm:block'
 
 // Your rating after each game, one tempo at a time: chess.com and Lichess
 // keep a separate rating per tempo, so the lines are never mixed or averaged.
@@ -286,19 +322,18 @@ function RatingOverTime({
     <section className="mt-10">
       {heading}
       {timeClass === 'all' && data.time_classes.length > 1 && (
-        <div className="flex items-center gap-3 mb-3 mt-1 flex-wrap">
-          <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-            Show
-          </span>
-          <SegmentedControl
-            label="Tempo of the rating line"
-            value={shown ?? ''}
-            onChange={setRatingTempo}
-            options={data.time_classes.map((t) => ({
-              value: t.time_class,
-              label: `${timeClassLabel(t.time_class)} (${t.games})`,
-            }))}
-          />
+        <div className="filter-row mb-3 mt-1">
+          <FilterGroup label="Show">
+            <SegmentedControl
+              label="Tempo of the rating line"
+              value={shown ?? ''}
+              onChange={setRatingTempo}
+              options={data.time_classes.map((t) => ({
+                value: t.time_class,
+                label: `${timeClassLabel(t.time_class)} (${t.games})`,
+              }))}
+            />
+          </FilterGroup>
         </div>
       )}
       {!series || !shown ? (
@@ -312,73 +347,77 @@ function RatingOverTime({
             {timeClassLabel(shown)}: {series.points.length.toLocaleString()} rated game
             {series.points.length === 1 ? '' : 's'} in this range.
           </p>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
-            <RatingStat label="Highest" point={series.highest} from={from} />
-            <RatingStat label="Lowest" point={series.lowest} from={from} />
+          {/* The three figures above the line; from 2xl in a column beside
+              it. Below sm each figure is one slim row. */}
+          <div className="grid grid-cols-1 gap-y-4 gap-x-3 2xl:grid-cols-[18rem_minmax(0,1fr)] 2xl:items-start">
+            <div className="grid grid-cols-1 sm:grid-cols-3 2xl:grid-cols-1 gap-2 sm:gap-3">
+              <RatingStat label="Highest" point={series.highest} from={from} />
+              <RatingStat label="Lowest" point={series.lowest} from={from} />
+              <div
+                className={STAT_CARD_CLASS}
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+              >
+                <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Change over the range</p>
+                <p
+                  className="text-2xl font-bold"
+                  style={{
+                    color: series.change > 0
+                      ? 'var(--result-win)'
+                      : series.change < 0 ? 'var(--result-loss)' : 'var(--text-primary)',
+                  }}
+                >
+                  {series.change > 0 ? '+' : series.change < 0 ? '−' : '±'}{Math.abs(series.change)}
+                </p>
+                <p className="text-xs sm:mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                  {series.first.rating} ({formatDate(series.first.played_at)}) → {series.last.rating}{' '}
+                  ({formatDate(series.last.played_at)})
+                </p>
+              </div>
+            </div>
             <div
-              className="rounded-lg p-4 border"
+              className="rounded-lg p-4 border min-w-0 h-[320px] 2xl:h-[340px]"
               style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
             >
-              <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Change over the range</p>
-              <p
-                className="text-2xl font-bold"
-                style={{
-                  color: series.change > 0
-                    ? 'var(--result-win)'
-                    : series.change < 0 ? 'var(--result-loss)' : 'var(--text-primary)',
-                }}
-              >
-                {series.change > 0 ? '+' : series.change < 0 ? '−' : '±'}{Math.abs(series.change)}
-              </p>
-              <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                {series.first.rating} ({formatDate(series.first.played_at)}) → {series.last.rating}{' '}
-                ({formatDate(series.last.played_at)})
-              </p>
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={points}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
+                  {/* A time axis: the distance between two games is the time
+                      between them. */}
+                  <XAxis
+                    dataKey="t"
+                    type="number"
+                    scale="time"
+                    domain={['dataMin', 'dataMax']}
+                    ticks={axis?.ticks}
+                    tickFormatter={(v: number) => formatAxisDate(v, axis?.unit ?? 'day')}
+                    tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+                  />
+                  <YAxis
+                    domain={['dataMin - 20', 'dataMax + 20']}
+                    allowDecimals={false}
+                    tick={{ fill: 'var(--chart-axis)' }}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      background: 'var(--tooltip-bg)',
+                      border: '1px solid var(--tooltip-border)',
+                      color: 'var(--text-primary)',
+                    }}
+                    labelFormatter={(v) => formatDate(new Date(Number(v)))}
+                    formatter={(v) => [String(v), `${timeClassLabel(shown)} rating`]}
+                  />
+                  {/* A step: the rating after a game holds until the next
+                      one, also through months without games. */}
+                  <Line
+                    type="stepAfter"
+                    dataKey="rating"
+                    stroke="#818cf8"
+                    strokeWidth={2}
+                    dot={series.points.length <= 40 ? { r: 2 } : false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
             </div>
-          </div>
-          <div
-            className="rounded-lg p-4 border"
-            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 320 }}
-          >
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={points}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
-                {/* A time axis: the distance between two games is the time
-                    between them. */}
-                <XAxis
-                  dataKey="t"
-                  type="number"
-                  scale="time"
-                  domain={['dataMin', 'dataMax']}
-                  ticks={axis?.ticks}
-                  tickFormatter={(v: number) => formatAxisDate(v, axis?.unit ?? 'day')}
-                  tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
-                />
-                <YAxis
-                  domain={['dataMin - 20', 'dataMax + 20']}
-                  allowDecimals={false}
-                  tick={{ fill: 'var(--chart-axis)' }}
-                />
-                <Tooltip
-                  contentStyle={{
-                    background: 'var(--tooltip-bg)',
-                    border: '1px solid var(--tooltip-border)',
-                    color: 'var(--text-primary)',
-                  }}
-                  labelFormatter={(v) => formatDate(new Date(Number(v)))}
-                  formatter={(v) => [String(v), `${timeClassLabel(shown)} rating`]}
-                />
-                {/* A step: the rating after a game holds until the next
-                    one, also through months without games. */}
-                <Line
-                  type="stepAfter"
-                  dataKey="rating"
-                  stroke="#818cf8"
-                  strokeWidth={2}
-                  dot={series.points.length <= 40 ? { r: 2 } : false}
-                />
-              </LineChart>
-            </ResponsiveContainer>
           </div>
         </>
       )}
@@ -389,12 +428,12 @@ function RatingOverTime({
 function RatingStat({ label, point, from }: { label: string; point: RatingPoint; from: string }) {
   return (
     <div
-      className="rounded-lg p-4 border"
+      className={STAT_CARD_CLASS}
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>{label}</p>
       <p className="text-2xl font-bold text-indigo-400">{point.rating}</p>
-      <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+      <p className="text-xs sm:mt-0.5" style={{ color: 'var(--text-muted)' }}>
         after the game of{' '}
         <Link
           to={gameHref(point.game_id)}

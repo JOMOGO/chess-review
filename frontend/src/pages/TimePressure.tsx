@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -19,6 +19,8 @@ import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
 import { formatClock, formatSpent, plural, timeClassLabel } from '../lib/format'
+import FilterGroup from '../components/FilterGroup'
+import { usePageWidth } from '../lib/pageWidth'
 
 export default function TimePressure() {
   const { id } = useParams<{ id: string }>()
@@ -40,6 +42,10 @@ export default function TimePressure() {
       ? (globalTimeClass as ClockedTimeClass)
       : null
   })
+
+  // On a wide screen the clock chart and the thinking-time table sit side
+  // by side, and the quick errors take two columns.
+  usePageWidth('wide')
 
   const query = useQuery({
     queryKey: ['timePressure', id, chosen, range],
@@ -70,38 +76,38 @@ export default function TimePressure() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Time Pressure
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         How your play degrades as the clock runs down, bucketed by the share of
         your starting time you had left when you moved (so 10% is 6 seconds in
         a 1-minute game and 90 seconds in a 15-minute game).
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters range={range} onRangeChange={setRange} />
-        <span className="text-xs uppercase tracking-wide ml-2" style={{ color: 'var(--text-muted)' }}>
-          Tempo
-        </span>
-        <select
-          value={timeClass}
-          onChange={(e) => setTimeClass(e.target.value as ClockedTimeClass)}
-          className="px-2 py-1 text-xs rounded-md border"
-          style={{
-            background: 'var(--bg-card)',
-            borderColor: 'var(--border)',
-            color: 'var(--text-primary)',
-          }}
-        >
-          {CLOCKED_TIME_CLASSES.map((tc) => (
-            <option key={tc} value={tc}>{timeClassLabel(tc)}</option>
-          ))}
-        </select>
+        <FilterGroup label="Tempo" htmlFor="tp-tempo">
+          <select
+            id="tp-tempo"
+            value={timeClass}
+            onChange={(e) => setTimeClass(e.target.value as ClockedTimeClass)}
+            className="px-2 py-1 text-xs rounded-md border"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            {CLOCKED_TIME_CLASSES.map((tc) => (
+              <option key={tc} value={tc}>{timeClassLabel(tc)}</option>
+            ))}
+          </select>
+        </FilterGroup>
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           What is CPL?
           <InfoTip>{CPL_EXPLANATION}</InfoTip>
         </span>
       </div>
 
-      <p className="text-xs mb-4" style={{ color: 'var(--text-muted)' }}>
+      <p className="text-xs mb-4 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
         {plural(query.data?.games ?? 0, 'game')}
         {controls.length > 0 &&
           ` (${controls.map((c) => `${c.time_control}: ${c.games}`).join(', ')})`}
@@ -125,29 +131,37 @@ export default function TimePressure() {
           wider range or another tempo.
         </AnalysisEmpty>
       ) : (
-        <>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-8">
-            {data.map((d) => (
-              <div
-                key={d.bucket}
-                className="rounded-lg p-3 text-center border"
-                style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
-                title={d.label}
-              >
-                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                  {d.bucket} left
-                </p>
-                <p className="text-xl font-bold text-indigo-400">{d.avg_cpl.toFixed(0)}</p>
-                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {plural(d.sample_size, 'move')} · {plural(d.games, 'game')}
-                </p>
-              </div>
-            ))}
-          </div>
+        // The clock buckets (only the non-empty ones come back): two per
+        // row below md, an odd last one taking the whole row; from md all
+        // in one row.
+        <div className="flex flex-wrap gap-3 mb-8">
+          {data.map((d) => (
+            <div
+              key={d.bucket}
+              className="grow basis-[calc(50%_-_0.375rem)] md:basis-0 min-w-0 rounded-lg p-3 text-center border"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+              title={d.label}
+            >
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                {d.bucket} left
+              </p>
+              <p className="text-xl font-bold text-indigo-400">{d.avg_cpl.toFixed(0)}</p>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                {plural(d.sample_size, 'move')} · {plural(d.games, 'game')}
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
 
+      <MoveTimeSections
+        playerId={id!}
+        timeClass={timeClass}
+        range={range}
+        chart={data.length === 0 ? null : (
           <div
-            className="rounded-lg p-4 border"
-            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 350 }}
+            className="rounded-lg p-4 border min-w-0 h-[350px]"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
           >
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={chartData}>
@@ -187,10 +201,8 @@ export default function TimePressure() {
               </LineChart>
             </ResponsiveContainer>
           </div>
-        </>
-      )}
-
-      <MoveTimeSections playerId={id!} timeClass={timeClass} range={range} />
+        )}
+      />
     </div>
   )
 }
@@ -207,57 +219,75 @@ const share = (x: number | null | undefined) => (x == null ? '–' : `${Math.rou
 // Thinking time per move: how your errors split by the time you took, and
 // how you spend the clock over the game. Its own query, so it shows even
 // when the clock buckets above are empty.
+//
+// It also lays out the clock chart of the page (`chart`, null without clock
+// buckets): above the thinking-time table, and from 2xl beside it when both
+// are there. The quick errors and the time over the game follow below.
 function MoveTimeSections({
   playerId,
   timeClass,
   range,
+  chart,
 }: {
   playerId: string
   timeClass: ClockedTimeClass
   range: TimeRange
+  chart: ReactNode
 }) {
   const query = useQuery({
     queryKey: ['moveTimes', playerId, timeClass, range],
     queryFn: () => getMoveTimes(playerId, timeClass, range),
   })
 
+  // Data to show: not while loading, after an error or without moves.
+  const data = !query.isLoading && !query.isError && query.data && query.data.moves > 0
+    ? query.data
+    : null
+  let thinking: ReactNode
   if (query.isLoading) {
-    return <p className="mt-8" style={{ color: 'var(--text-secondary)' }}>Loading thinking times...</p>
-  }
-  if (query.isError) {
-    return (
-      <div className="mt-8">
-        <QueryError
-          message="Couldn't load your thinking times."
-          error={query.error}
-          onRetry={() => query.refetch()}
-        />
-      </div>
+    thinking = <p style={{ color: 'var(--text-secondary)' }}>Loading thinking times...</p>
+  } else if (query.isError) {
+    thinking = (
+      <QueryError
+        message="Couldn't load your thinking times."
+        error={query.error}
+        onRetry={() => query.refetch()}
+      />
     )
-  }
-  const data = query.data!
-  if (data.moves === 0) {
-    return (
-      <p className="mt-8 text-sm" style={{ color: 'var(--text-muted)' }}>
+  } else if (!data) {
+    thinking = (
+      <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
         No move times for analysed {timeClass} games in this range, so there is
         nothing to say about your thinking time yet.
       </p>
     )
+  } else {
+    thinking = <ThinkingTime data={data} />
   }
+  const sideBySide = chart != null && data != null
+
   return (
     <>
-      <ThinkingTime data={data} />
-      <TimeOverTheGame data={data} />
+      <div
+        className={`grid grid-cols-1 gap-x-6 gap-y-10 items-start ${chart == null ? 'mt-10' : ''} ${
+          sideBySide ? '2xl:grid-cols-2' : ''}`}
+      >
+        {chart}
+        <div className="min-w-0">{thinking}</div>
+      </div>
+      {data && (
+        <>
+          <QuickErrors data={data} />
+          <TimeOverTheGame data={data} />
+        </>
+      )}
     </>
   )
 }
 
 function ThinkingTime({ data }: { data: MoveTimes }) {
-  const from = useFromHere()
-  const quarter = Math.round(data.impulsive_max_ratio * 100)
-  const plenty = Math.round(data.plenty_fraction * 100)
   return (
-    <section className="mt-10">
+    <section>
       <h2
         className="text-lg font-semibold mb-1 inline-flex items-center gap-1.5"
         style={{ color: 'var(--text-primary)' }}
@@ -285,8 +315,11 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
         {plural(data.games, `analysed ${data.time_class} game`)}.
       </p>
 
+      {/* Below sm each bucket's description goes under its range, so the
+          table fits a narrow window; if it still doesn't, it scrolls on its
+          own. */}
       <div
-        className="rounded-lg border overflow-x-auto mb-3"
+        className="scroll-x rounded-lg border mb-3"
         style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
       >
         <table className="w-full text-sm">
@@ -303,8 +336,8 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
             {data.buckets.map((b) => (
               <tr key={b.bucket} className="border-t" style={{ borderColor: 'var(--border)' }}>
                 <td className="px-3 py-2" style={{ color: 'var(--text-primary)' }}>
-                  <span className="font-mono">{b.bucket}</span>
-                  <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }}>{b.label}</span>
+                  <span className="font-mono whitespace-nowrap">{b.bucket}</span>
+                  <span className="text-xs block sm:inline sm:ml-2" style={{ color: 'var(--text-muted)' }}>{b.label}</span>
                 </td>
                 <td className="px-3 py-2 text-right" style={{ color: 'var(--text-secondary)' }}>
                   {b.moves.toLocaleString()}
@@ -331,11 +364,23 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
           .
         </p>
       )}
+    </section>
+  )
+}
 
+// The errors made quickly with plenty of clock left (a part of "Thinking
+// time and errors", under the table, or under the chart and the table side
+// by side from 2xl). Two columns of examples from 2xl.
+function QuickErrors({ data }: { data: MoveTimes }) {
+  const from = useFromHere()
+  const quarter = Math.round(data.impulsive_max_ratio * 100)
+  const plenty = Math.round(data.plenty_fraction * 100)
+  return (
+    <div className="2xl:mt-6">
       <h3 className="text-base font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>
         Quick errors with time to spare
       </h3>
-      <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="text-sm mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         {data.errors === 0
           ? 'No errors with a recorded time in this range.'
           : <>
@@ -346,7 +391,7 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
             </>}
       </p>
       {data.examples.length > 0 && (
-        <div className="space-y-1.5">
+        <div className="grid grid-cols-1 gap-1.5 2xl:grid-cols-2">
           {data.examples.map((ex) => (
             <ExampleCard
               key={`${ex.game_id}-${ex.ply}`}
@@ -364,7 +409,7 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
           ))}
         </div>
       )}
-    </section>
+    </div>
   )
 }
 

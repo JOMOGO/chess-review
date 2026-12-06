@@ -4,6 +4,7 @@ import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import SegmentedControl from '../components/SegmentedControl'
 import { CPL_EXPLANATION } from '../lib/explanations'
+import { usePageWidth } from '../lib/pageWidth'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import OpeningStats from './OpeningStats'
@@ -30,6 +31,8 @@ export default function Openings() {
   }
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
+  // One width for both views, so the page does not jump when the view changes.
+  usePageWidth('wide')
 
   if (!id) return null
 
@@ -39,13 +42,13 @@ export default function Openings() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         ♝ Openings
       </h1>
-      <p className="mb-4" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-4 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         {view === 'list'
           ? 'Performance by named opening. Click a row to see those games.'
           : "Every move you've reached in the opening, stacked by shared lines. Click a node to expand."}
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <ViewTabs value={view} onChange={setView} />
 
         <RangeTempoFilters
@@ -55,7 +58,7 @@ export default function Openings() {
           onTimeClassChange={setTimeClass}
         />
 
-        <span className="ml-auto text-xs inline-flex items-center gap-3" style={{ color: 'var(--text-secondary)' }}>
+        <span className="ml-auto text-xs inline-flex items-center gap-x-3 gap-y-1 flex-wrap" style={{ color: 'var(--text-secondary)' }}>
           <span className="inline-flex items-center gap-1">
             What is CPL?
             <InfoTip>{CPL_EXPLANATION}</InfoTip>

@@ -171,8 +171,12 @@ export default function StreakBlock({
             {current === 1 ? 'day in a row' : 'days in a row'}
           </span>
           <span style={{ color: 'var(--text-muted)' }}>{best}</span>
-          <Week daily={daily} small />
-          <StreakRules />
+          {/* The week and its rules wrap together, so the "i" never ends up
+              alone on a line of its own. */}
+          <span className="inline-flex items-center gap-x-3">
+            <Week daily={daily} small />
+            <StreakRules />
+          </span>
         </div>
         <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>{sentence}</p>
       </div>

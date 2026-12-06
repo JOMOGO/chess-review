@@ -27,8 +27,8 @@ export default function SegmentedControl<T extends string | number>({
   disabled?: boolean
 }) {
   const group = size === 'md'
-    ? 'inline-flex rounded-lg border overflow-hidden'
-    : 'inline-flex rounded border overflow-hidden text-xs'
+    ? 'inline-flex flex-wrap max-w-full rounded-lg border overflow-hidden'
+    : 'inline-flex flex-wrap max-w-full rounded border overflow-hidden text-xs'
   const button = size === 'md' ? 'px-4 py-1.5 text-sm transition-colors' : 'px-2.5 py-1 transition-colors'
   return (
     <div role="group" aria-label={label} className={group} style={{ borderColor: 'var(--border)' }}>

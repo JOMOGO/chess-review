@@ -23,6 +23,8 @@ import { useMotifHostTip } from '../lib/useMotifHostTip'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLinks'
+import { usePageWidth } from '../lib/pageWidth'
+import { useMinWidth } from '../lib/useMinWidth'
 
 // Motif colours: lib/palette.ts (motifColor), values per theme in index.css.
 
@@ -45,6 +47,11 @@ export default function TacticalPatterns() {
     setParams(next, { replace: true })
   }
   const from = useFromHere()
+  // Motif cards and their chart side by side on a wide screen.
+  usePageWidth('wide')
+  // Below sm the motif names under the bars are tilted further, so that all
+  // of them fit instead of every other one dropping out.
+  const narrow = !useMinWidth(640)
 
   const summaryQuery = useQuery({
     queryKey: ['motifs', id, range, timeClass],
@@ -73,13 +80,13 @@ export default function TacticalPatterns() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Tactical Patterns
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         Tactics the engine spotted that you didn&apos;t play. Detected on user
         moves classified as mistake, blunder, or miss where the engine
         recommended a different move.
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -109,60 +116,68 @@ export default function TacticalPatterns() {
         </AnalysisEmpty>
       ) : (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-6">
-            {data.map((d) => (
-              <MotifCard
-                key={d.motif}
-                d={d}
-                isSelected={selected === d.motif}
-                onToggle={() => setSelected(selected === d.motif ? null : d.motif)}
-              />
-            ))}
-          </div>
+          {/* The cards above the chart; from 2xl side by side (cards 3/5,
+              chart 2/5). The cards fill auto-fill columns: two at 400 px,
+              four at 1280 and in the 2xl column. */}
+          <div className="grid grid-cols-1 gap-6 mb-6 items-start 2xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+            <div className="card-grid gap-3 [--card-min:10rem] md:[--card-min:13rem] lg:[--card-min:15.5rem] 2xl:[--card-min:13rem]">
+              {data.map((d) => (
+                <MotifCard
+                  key={d.motif}
+                  d={d}
+                  isSelected={selected === d.motif}
+                  onToggle={() => setSelected(selected === d.motif ? null : d.motif)}
+                />
+              ))}
+            </div>
 
-          <div
-            className="rounded-lg p-4 border mb-6"
-            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 280 }}
-          >
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: 30 }}>
-                <XAxis
-                  dataKey="label"
-                  tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
-                  angle={-20}
-                  textAnchor="end"
-                  height={50}
-                />
-                <YAxis tick={{ fill: 'var(--chart-axis)' }} allowDecimals={false} />
-                <Tooltip
-                  cursor={{ fill: 'rgba(99, 102, 241, 0.1)' }}
-                  content={({ active, payload }) => {
-                    const bar = payload?.[0]?.payload as (typeof chartData)[number] | undefined
-                    if (!active || !bar) return null
-                    return (
-                      <div
-                        className="w-64 p-2.5 text-xs rounded-md border shadow-lg"
-                        style={{
-                          background: 'var(--tooltip-bg)',
-                          borderColor: 'var(--tooltip-border)',
-                          color: 'var(--text-primary)',
-                        }}
-                      >
-                        <p className="font-semibold">{bar.label}: {bar.count}</p>
-                        {motifDescription(bar.motif) && (
-                          <p className="mt-1"><MotifExplanation motif={bar.motif} /></p>
-                        )}
-                      </div>
-                    )
-                  }}
-                />
-                <Bar dataKey="count" radius={[4, 4, 0, 0]}>
-                  {chartData.map((d) => (
-                    <Cell key={d.motif} fill={d.fill} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+            <div
+              className="rounded-lg p-4 border min-w-0 h-[280px]"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+            >
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: narrow ? 10 : 30 }}>
+                  {/* Every name under its bar (interval 0); tilted so that
+                      neighbouring names don't overlap. */}
+                  <XAxis
+                    dataKey="label"
+                    interval={0}
+                    tick={{ fill: 'var(--chart-axis)', fontSize: narrow ? 10 : 12 }}
+                    angle={narrow ? -45 : -20}
+                    textAnchor="end"
+                    height={narrow ? 70 : 50}
+                  />
+                  <YAxis tick={{ fill: 'var(--chart-axis)' }} allowDecimals={false} />
+                  <Tooltip
+                    cursor={{ fill: 'rgba(99, 102, 241, 0.1)' }}
+                    content={({ active, payload }) => {
+                      const bar = payload?.[0]?.payload as (typeof chartData)[number] | undefined
+                      if (!active || !bar) return null
+                      return (
+                        <div
+                          className="w-64 p-2.5 text-xs rounded-md border shadow-lg"
+                          style={{
+                            background: 'var(--tooltip-bg)',
+                            borderColor: 'var(--tooltip-border)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          <p className="font-semibold">{bar.label}: {bar.count}</p>
+                          {motifDescription(bar.motif) && (
+                            <p className="mt-1"><MotifExplanation motif={bar.motif} /></p>
+                          )}
+                        </div>
+                      )
+                    }}
+                  />
+                  <Bar dataKey="count" radius={[4, 4, 0, 0]}>
+                    {chartData.map((d) => (
+                      <Cell key={d.motif} fill={d.fill} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
           </div>
 
           {selected && (
@@ -190,7 +205,8 @@ export default function TacticalPatterns() {
               ) : (examplesQuery.data ?? []).length === 0 ? (
                 <p style={{ color: 'var(--text-muted)' }}>No examples in this range.</p>
               ) : (
-                <div className="space-y-1.5">
+                // Two columns of examples on a wide screen.
+                <div className="grid grid-cols-1 gap-1.5 2xl:grid-cols-2">
                   {(examplesQuery.data ?? []).map((ex) => (
                     <ExampleCard
                       key={ex.tactic_id}
@@ -422,7 +438,7 @@ function PunishmentSection({
           <p className="text-xs uppercase tracking-wide px-3 pt-3 pb-1" style={{ color: 'var(--text-muted)' }}>
             By motif in the punishing line
           </p>
-          <p className="text-xs px-3 pb-2" style={{ color: 'var(--text-muted)' }}>
+          <p className="text-xs px-3 pb-2 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
             {data.with_motif.toLocaleString()} of the {data.opportunities.toLocaleString()} opportunities
             had a recognised tactic in the engine&apos;s line. A motif with only a few
             opportunities says little on its own; the recommendations only compare
@@ -466,7 +482,7 @@ function PunishmentSection({
             : 'No missed opportunities in this range: you answered every opponent error at least partly.'}
         </p>
       ) : (
-        <div className="space-y-1.5">
+        <div className="grid grid-cols-1 gap-1.5 2xl:grid-cols-2">
           {data.examples.map((ex) => (
             <PunishCard key={`${ex.game_id}-${ex.ply}`} ex={ex} from={from} />
           ))}
@@ -554,12 +570,15 @@ function PunishMotifRow({
   onToggle: () => void
 }) {
   const { hostProps, anchorRef, nodes } = useMotifHostTip([r.motif], { hoverHost: true })
+  // Below sm the counts take a second line under the name (they would
+  // otherwise squeeze the name to a few letters); from sm one line, from md
+  // with the outcome bar.
   return (
     <button
       type="button"
       aria-pressed={isSelected}
       onClick={onToggle}
-      className={`w-full grid grid-cols-[1fr_auto_auto] md:grid-cols-[1fr_140px_auto_auto] gap-3 items-center px-3 py-2 border-t text-left text-sm transition-colors ${
+      className={`w-full grid grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(0,1fr)_auto_auto] md:grid-cols-[minmax(0,1fr)_140px_auto_auto] gap-x-3 gap-y-0.5 items-center px-3 py-2 border-t text-left text-sm transition-colors ${
         isSelected ? '' : 'hover:bg-gray-700/50'
       }`}
       style={{
@@ -571,12 +590,15 @@ function PunishMotifRow({
     >
       <span className="inline-flex items-center gap-2 min-w-0">
         <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: motifColor(r.motif) }} aria-hidden />
-        <span ref={anchorRef} className={`truncate ${nodes ? DOTTED : ''}`} style={{ color: motifColor(r.motif) }}>
+        <span ref={anchorRef} className={`min-w-0 ${nodes ? DOTTED : ''}`} style={{ color: motifColor(r.motif) }}>
           {motifLabel(r.motif)}
         </span>
       </span>
       <span className="hidden md:block"><OutcomeBar t={r} compact /></span>
-      <span className="text-xs whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
+      <span
+        className="text-xs col-span-2 row-start-2 sm:col-span-1 sm:row-start-auto sm:whitespace-nowrap"
+        style={{ color: 'var(--text-secondary)' }}
+      >
         {r.punished}/{r.opportunities} punished · {r.partly} partly · {r.missed} missed
       </span>
       <span className="font-semibold w-12 text-right" style={{ color: 'var(--text-primary)' }}>

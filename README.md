@@ -39,6 +39,8 @@ App data (SQLite DB, log, the auto-downloaded Stockfish binary, WebView2 profile
 
 Only one copy of the app runs at a time: starting it again brings the open window to the front.
 
+**The window** can be anywhere from about 400 px wide to a full wide screen: on a narrow window the navigation folds into a menu and rows and cards wrap; on a wide one the data pages use up to about 1800 px and the board grows with the height of the window. The app remembers the window's size, position and maximized state.
+
 **Updates**: the app checks GitHub for a newer release when it opens (at most every six hours) and shows a banner bottom right. In the installed app, **Update now** downloads the new installer, runs it silently, and the app closes and reopens on the new version; in a dev build the banner opens the download page instead. The running version is shown in the navigation bar and on the Settings page.
 
 ## Using it
@@ -100,14 +102,14 @@ Then open <http://localhost:5173>.
 
 `CHESS_REVIEW_DATA_DIR` moves everything the app keeps in `%LOCALAPPDATA%\ChessReview\` (database, log, downloaded Stockfish, WebView2 profile, backups, update downloads) to another folder, for the source run (`python -m chess_review.entry`, `uvicorn ...`) and the installed app alike. Use it for a trial start that must not touch your real data; `CHESS_REVIEW_DATABASE_URL`, when also set, still decides the database. It is read from the environment only, not from `.env`. The desktop app still runs only once at a time: while the installed app is open, a second start with this variable just brings the open window to the front.
 
-`scripts/screenshots.py` photographs every page in the dark and the light theme, at 1280 and 900 px wide, with headless Microsoft Edge:
+`scripts/screenshots.py` photographs every page with headless Microsoft Edge, by default in the dark and the light theme at 1280 and 900 px wide:
 
 ```powershell
 cd frontend; npm run build; cd ..
 python scripts/screenshots.py path\to\a\copy.db --out C:\temp\shots
 ```
 
-It always works on a copy of the database you name (the migrations run on that copy), in a temporary data folder, without Stockfish, and with every outside connection refused and listed. The output folder gets the images, an `index.html` that shows them side by side and a `report.txt` with what was photographed, what was rejected (a page still loading, the wrong theme) and which connections were attempted. Without `--out` it writes to `screenshots/` in the repository, which git ignores. `--only dashboard,settings` limits the pages; `--player NAME` picks the player.
+It always works on a copy of the database you name (the migrations run on that copy), in a temporary data folder, without Stockfish, and with every outside connection refused and listed. The output folder gets the images, an `index.html` that shows them side by side and a `report.txt` with what was photographed, what was rejected (a page still loading, the wrong theme) and which connections were attempted. Without `--out` it writes to `screenshots/` in the repository, which git ignores. `--only dashboard,settings` limits the pages; `--player NAME` picks the player. `--widths 400,768,1280,1920,2560 --themes dark` photographs the layout at every width and lists horizontal overflow per page in `report.txt`; `--states` adds states other than the default (an expanded row, an open menu, a puzzle in progress). A working engine is simulated unless `--engine missing` is given.
 
 ## Configuration
 

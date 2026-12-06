@@ -169,10 +169,12 @@ function App() {
   const { ready, health, unreachable } = useBackendReady()
   useAutoImportOnOpen(ready)
   // How wide the current page may be (lib/pageWidth.ts); a page sets it
-  // with usePageWidth. The navigation bar takes the same frame.
+  // with usePageWidth. The navigation bar always takes the wide frame, so
+  // it stays in place when the user moves between a normal and a wide page.
   const [pageWidth, setPageWidth] = useState<PageWidth>('normal')
   const widthState = useMemo(() => ({ width: pageWidth, setWidth: setPageWidth }), [pageWidth])
   const frame = pageFrameClass(pageWidth)
+  const navFrame = pageFrameClass('wide')
   const bg = theme === 'dark' ? 'bg-[#1a1a2e]' : 'bg-gray-100'
   const navBg = theme === 'dark' ? 'bg-[#16162a] border-gray-700' : 'bg-white border-gray-200'
 
@@ -180,7 +182,7 @@ function App() {
     <PageWidthContext.Provider value={widthState}>
     <div className={`min-h-screen ${bg}`}>
       <nav className={`${navBg} border-b relative`} aria-label="Main">
-        <div className={`${frame} py-3 flex items-center justify-between gap-3`}>
+        <div className={`${navFrame} py-3 flex items-center justify-between gap-3`}>
           <Link to="/" className="text-xl font-bold hover:text-indigo-400 shrink-0 whitespace-nowrap"
             style={{ color: 'var(--text-primary)' }}>
             Chess Review

@@ -97,7 +97,7 @@ export default function PlayerImport() {
     <div className="flex flex-col items-center justify-center min-h-[60vh]">
       <div className="text-6xl mb-4">♚</div>
       <h1 className="text-4xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>Chess Review</h1>
-      <p className="mb-8" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-8 text-center" style={{ color: 'var(--text-secondary)' }}>
         Analyze your chess.com or Lichess games and find systemic weaknesses
       </p>
 
@@ -124,7 +124,9 @@ export default function PlayerImport() {
         />
       </div>
 
-      <div className="flex gap-3 mb-2">
+      {/* The field takes what the button leaves, up to its old 18rem, so
+          the pair fits a 400 px window and looks as before when wider. */}
+      <div className="flex justify-center gap-3 mb-2 w-full">
         <input
           type="text"
           aria-label={`${source} username`}
@@ -137,7 +139,7 @@ export default function PlayerImport() {
             clearMessages()
           }}
           onKeyDown={(e) => e.key === 'Enter' && submit()}
-          className={`px-4 py-2.5 rounded-lg border focus:outline-none w-72 ${
+          className={`px-4 py-2.5 rounded-lg border focus:outline-none flex-1 min-w-0 max-w-72 ${
             fieldError ? 'border-red-500' : 'focus:border-indigo-500'
           }`}
           style={{
@@ -150,7 +152,7 @@ export default function PlayerImport() {
         <button
           onClick={() => submit()}
           disabled={!username.trim() || importMutation.isPending}
-          className="px-6 py-2.5 bg-indigo-600 text-white rounded-lg font-medium
+          className="shrink-0 whitespace-nowrap px-6 py-2.5 bg-indigo-600 text-white rounded-lg font-medium
                      hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {importMutation.isPending ? `Checking ${source}…` : 'Import & Analyze'}

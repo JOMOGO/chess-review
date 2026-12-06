@@ -12,6 +12,7 @@ import MotifName from '../components/MotifName'
 import { motifInSentence } from '../lib/motifs'
 import { rangeToPlayedFrom } from '../lib/timeRange'
 import { terminationLabel } from '../lib/format'
+import { usePageWidth } from '../lib/pageWidth'
 
 const TIME_CLASSES = [
   { value: 'bullet', label: 'Bullet', icon: '⚡' },
@@ -72,6 +73,7 @@ function parseTermination(v: string | null): Termination | '' {
 export default function GameList() {
   const { id } = useParams<{ id: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
+  usePageWidth('wide')
 
   // Filter state — stored in URL so refresh / share works.
   const [page, setPage] = useState<number>(() => parseInt(searchParams.get('page') || '1', 10) || 1)
@@ -235,91 +237,105 @@ export default function GameList() {
         <span>♟</span> Games
       </h1>
 
-      {/* Quick filters (multi-select chips) */}
-      <div className="flex gap-2 mb-3 flex-wrap items-center">
-        <MultiSelect
-          label="Time"
-          options={TIME_CLASSES}
-          selected={timeClasses}
-          onChange={(v) => { setTimeClasses(v); resetPage() }}
-        />
-        <MultiSelect
-          label="Color"
-          options={COLORS}
-          selected={colors}
-          onChange={(v) => { setColors(v); resetPage() }}
-        />
-        <MultiSelect
-          label="Result"
-          options={RESULTS}
-          selected={results}
-          onChange={(v) => { setResults(v); resetPage() }}
-        />
-        <Select
-          label="Analyzed"
-          value={analyzed}
-          onChange={(v) => { setAnalyzed(v as 'all' | 'yes' | 'no'); resetPage() }}
-          options={[
-            { value: 'all', label: 'All' },
-            { value: 'yes', label: 'Analyzed' },
-            { value: 'no', label: 'Not yet' },
-          ]}
-        />
-        <Select
-          label="How it ended"
-          value={termination}
-          onChange={(v) => { setTermination(parseTermination(v)); resetPage() }}
-          options={[
-            { value: '', label: 'Any' },
-            ...TERMINATIONS.map((t) => ({ value: t, label: terminationLabel(t) })),
-          ]}
-        />
-        <button
-          type="button"
-          onClick={() => { setBookmarked(!bookmarked); resetPage() }}
-          aria-pressed={bookmarked}
-          title="Show only the games you bookmarked (the star on the review page)"
-          className="px-3 py-1.5 text-xs rounded-lg border hover:border-indigo-500 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
-          style={{
-            background: bookmarked ? 'var(--bg-hover)' : 'var(--bg-card)',
-            borderColor: bookmarked ? 'var(--focus-ring)' : 'var(--border)',
-            color: bookmarked ? 'var(--text-primary)' : 'var(--text-secondary)',
-          }}
-        >
-          <span aria-hidden style={{ color: 'var(--warning)' }}>★</span> Bookmarked
-        </button>
-        <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }} aria-hidden>Sort by</span>
-        <Select
-          ariaLabel="Sort by"
-          value={sort}
-          onChange={(v) => { setSort(v as Sort); resetPage() }}
-          options={[
-            { value: 'played_at', label: 'Date' },
-            { value: 'opp_rating', label: 'Opp rating' },
-            { value: 'user_rating', label: 'Your rating' },
-            { value: 'ply_count', label: 'Length' },
-          ]}
-        />
-        <Select
-          ariaLabel="Sort order"
-          value={order}
-          onChange={(v) => { setOrder(v as Order); resetPage() }}
-          options={[
-            { value: 'desc', label: '↓ Descending' },
-            { value: 'asc', label: '↑ Ascending' },
-          ]}
-        />
-        <button
-          onClick={clearAll}
-          className="px-3 py-1.5 text-xs rounded-lg border hover:border-indigo-500"
-          style={{
-            background: 'var(--bg-card)',
-            borderColor: 'var(--border)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          Clear all
-        </button>
+      {/* Quick filters. Below 640 px a column of small grids (the three
+          menus side by side, then the selects, sort and buttons in pairs);
+          from 640 px the groups dissolve (`contents`) into one wrapping row. */}
+      <div className="flex flex-col gap-2 mb-3 sm:flex-row sm:flex-wrap sm:items-center">
+        <div className="grid grid-cols-3 gap-2 sm:contents">
+          <MultiSelect
+            label="Time"
+            options={TIME_CLASSES}
+            selected={timeClasses}
+            onChange={(v) => { setTimeClasses(v); resetPage() }}
+          />
+          <MultiSelect
+            label="Color"
+            options={COLORS}
+            selected={colors}
+            onChange={(v) => { setColors(v); resetPage() }}
+          />
+          <MultiSelect
+            label="Result"
+            options={RESULTS}
+            selected={results}
+            onChange={(v) => { setResults(v); resetPage() }}
+            alignEnd
+          />
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:contents">
+          <Select
+            label="Analyzed"
+            value={analyzed}
+            onChange={(v) => { setAnalyzed(v as 'all' | 'yes' | 'no'); resetPage() }}
+            options={[
+              { value: 'all', label: 'All' },
+              { value: 'yes', label: 'Analyzed' },
+              { value: 'no', label: 'Not yet' },
+            ]}
+          />
+          <Select
+            label="How it ended"
+            value={termination}
+            onChange={(v) => { setTermination(parseTermination(v)); resetPage() }}
+            options={[
+              { value: '', label: 'Any' },
+              ...TERMINATIONS.map((t) => ({ value: t, label: terminationLabel(t) })),
+            ]}
+          />
+        </div>
+        {/* Below 640 px two pairs, in page order: Bookmarked and the sort
+            field, then the sort order and Clear all. */}
+        <div className="grid grid-cols-2 gap-2 sm:contents">
+          <button
+            type="button"
+            onClick={() => { setBookmarked(!bookmarked); resetPage() }}
+            aria-pressed={bookmarked}
+            title="Show only the games you bookmarked (the star on the review page)"
+            className="px-3 py-1.5 text-xs rounded-lg border hover:border-indigo-500 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+            style={{
+              background: bookmarked ? 'var(--bg-hover)' : 'var(--bg-card)',
+              borderColor: bookmarked ? 'var(--focus-ring)' : 'var(--border)',
+              color: bookmarked ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
+          >
+            <span aria-hidden style={{ color: 'var(--warning)' }}>★</span> Bookmarked
+          </button>
+          <div className="flex items-center gap-2 min-w-0 sm:ml-2">
+            <span className="text-xs shrink-0" style={{ color: 'var(--text-muted)' }} aria-hidden>Sort by</span>
+            <Select
+              ariaLabel="Sort by"
+              value={sort}
+              onChange={(v) => { setSort(v as Sort); resetPage() }}
+              className="min-w-0 flex-1 sm:flex-none"
+              options={[
+                { value: 'played_at', label: 'Date' },
+                { value: 'opp_rating', label: 'Opp rating' },
+                { value: 'user_rating', label: 'Your rating' },
+                { value: 'ply_count', label: 'Length' },
+              ]}
+            />
+          </div>
+          <Select
+            ariaLabel="Sort order"
+            value={order}
+            onChange={(v) => { setOrder(v as Order); resetPage() }}
+            options={[
+              { value: 'desc', label: '↓ Descending' },
+              { value: 'asc', label: '↑ Ascending' },
+            ]}
+          />
+          <button
+            onClick={clearAll}
+            className="px-3 py-1.5 text-xs rounded-lg border hover:border-indigo-500"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            Clear all
+          </button>
+        </div>
       </div>
 
       {/* Group filters from links elsewhere in the app */}
@@ -356,7 +372,7 @@ export default function GameList() {
 
       {/* Advanced filters (Elo + dates + opening) */}
       <div
-        className="rounded-lg border p-3 mb-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
+        className="rounded-lg border p-3 mb-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3"
         style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
       >
         <RangeRow
@@ -379,7 +395,7 @@ export default function GameList() {
           onFrom={(v) => { setFrom(v); resetPage() }}
           onTo={(v) => { setTo(v); resetPage() }}
         />
-        <div className="sm:col-span-2 lg:col-span-3">
+        <div className="sm:col-span-2 lg:col-span-3 2xl:col-span-1">
           <label
             htmlFor="game-list-opening"
             className="text-xs uppercase tracking-wide block mb-1"
@@ -416,8 +432,8 @@ export default function GameList() {
 
       {query.data && !query.isError && (
         <>
-          <div className="flex items-center justify-between mb-3 text-sm">
-            <span style={{ color: 'var(--text-secondary)' }}>
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-3 text-sm">
+            <span className="min-w-0" style={{ color: 'var(--text-secondary)' }}>
               {total.toLocaleString()} game{total !== 1 ? 's' : ''} match.{' '}
               {total > 0 && (
                 <>
@@ -443,7 +459,8 @@ export default function GameList() {
             />
           </div>
 
-          <div className="space-y-1.5">
+          {/* Two columns of games from 1920 px (read row by row). */}
+          <div className="grid grid-cols-1 gap-1.5 3xl:grid-cols-2">
             {games.map((g) => {
               const oppRating = g.user_color === 'white' ? g.black_rating : g.white_rating
               const myRating = g.user_color === 'white' ? g.white_rating : g.black_rating
@@ -491,25 +508,26 @@ export default function GameList() {
                     </>
                   }
                   meta={
-                    <span className="flex items-center gap-2">
-                      <span>{g.opening_name || g.eco || '?'}</span>
-                      <span style={{ color: 'var(--text-muted)' }}>|</span>
-                      <span>
+                    // Wraps inside the card (a container): below 36rem of
+                    // card width the opening has a line of its own; the other
+                    // items each keep their "|" in front and wrap as a whole.
+                    <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="basis-full min-w-0 @xl:basis-auto">{g.opening_name || g.eco || '?'}</span>
+                      <span className="whitespace-nowrap">
+                        <span className="hidden @xl:inline mr-2" style={{ color: 'var(--text-muted)' }}>|</span>
                         {TIME_CLASSES.find((t) => t.value === g.time_class)?.icon} {g.time_class} {g.time_control}
                       </span>
                       {g.termination && g.termination !== 'unknown' && (
-                        <>
-                          <span style={{ color: 'var(--text-muted)' }}>|</span>
-                          <span>{terminationLabel(g.termination)}</span>
-                        </>
+                        <span className="whitespace-nowrap">
+                          <span className="mr-2" style={{ color: 'var(--text-muted)' }}>|</span>
+                          {terminationLabel(g.termination)}
+                        </span>
                       )}
                       {(myRating || oppRating) && (
-                        <>
-                          <span style={{ color: 'var(--text-muted)' }}>|</span>
-                          <span>
-                            you {myRating ?? '?'} vs {oppRating ?? '?'}
-                          </span>
-                        </>
+                        <span className="whitespace-nowrap">
+                          <span className="mr-2" style={{ color: 'var(--text-muted)' }}>|</span>
+                          you {myRating ?? '?'} vs {oppRating ?? '?'}
+                        </span>
                       )}
                     </span>
                   }
@@ -563,11 +581,15 @@ function MultiSelect({
   options,
   selected,
   onChange,
+  alignEnd = false,
 }: {
   label: string
   options: { value: string; label: string; icon: string; color?: string }[]
   selected: string[]
   onChange: (values: string[]) => void
+  /** Below 640 px the list opens to the left from the button's right edge
+   * (for the menu at the right of the row, so it stays inside the window). */
+  alignEnd?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
@@ -612,7 +634,7 @@ function MultiSelect({
         aria-haspopup="true"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        className={`px-3 py-1.5 text-sm rounded-lg border flex items-center gap-1.5
+        className={`w-full sm:w-auto justify-center px-3 py-1.5 text-sm rounded-lg border flex items-center gap-1.5
           ${selected.length > 0
             ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
             : ''
@@ -638,7 +660,7 @@ function MultiSelect({
           id={menuId}
           role="group"
           aria-label={label}
-          className="absolute top-full left-0 mt-1 rounded-lg shadow-xl z-50 min-w-[140px] border"
+          className={`absolute top-full ${alignEnd ? 'right-0 sm:right-auto sm:left-0' : 'left-0'} mt-1 rounded-lg shadow-xl z-50 min-w-[140px] max-w-[calc(100vw-2*var(--page-gutter))] border`}
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
         >
           {options.map((opt) => (
@@ -682,6 +704,7 @@ function Select({
   value,
   onChange,
   options,
+  className = '',
 }: {
   label?: string
   /** Name for screen readers when there is no visible label. */
@@ -689,15 +712,22 @@ function Select({
   value: string
   onChange: (v: string) => void
   options: { value: string; label: string }[]
+  /** Extra classes for the outer label (placement in a grid or row). */
+  className?: string
 }) {
+  // Below 640 px the field fills its cell (the select takes the room the
+  // label leaves); from 640 px it is as wide as its longest option.
   return (
-    <label className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
-      {label}
+    <label
+      className={`flex sm:inline-flex items-center gap-1 text-xs min-w-0 ${className}`}
+      style={{ color: 'var(--text-secondary)' }}
+    >
+      {label && <span className="shrink-0">{label}</span>}
       <select
         aria-label={label ? undefined : ariaLabel}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="px-2 py-1 text-sm rounded-md border"
+        className="min-w-0 flex-1 sm:flex-none px-2 py-1 text-sm rounded-md border"
         style={{
           background: 'var(--bg-card)',
           borderColor: 'var(--border)',

@@ -8,7 +8,7 @@ The app runs in a WebView2 window, in a dark and a light theme. The window can b
 
 ## Width and breakpoints
 
-**Page width.** A page chooses how wide it may become with `usePageWidth()` from `lib/pageWidth.ts`, called once at its top; `App.tsx` gives the navigation bar and `<main>` the same frame, so they line up.
+**Page width.** A page chooses how wide it may become with `usePageWidth()` from `lib/pageWidth.ts`, called once at its top; `App.tsx` gives `<main>` that frame. The navigation bar always takes the `wide` frame, so it stays in place when the user moves between pages of different widths.
 
 | Width | Content up to | For |
 |---|---|---|
@@ -17,6 +17,8 @@ The app runs in a WebView2 window, in a dark and a light theme. The window can b
 | `wide` | 112.5rem (1800 px) | data pages: lists, charts, grids of cards, the board |
 
 The frame (`.page-frame` in `index.css`) centres the content and adds the side gutter `--page-gutter`: 12 px below 640, 16 px up to 1535, 24 px from 1536, 32 px from 1920. Do not add horizontal padding of your own to a page's outer element. A page set to `wide` must still look right at 1280, where `normal` and `wide` are the same.
+
+Per page: `wide` for the game list, the game review, Openings (list and tree: one width, so the page does not jump when the view changes), Phases, Time Pressure, Accuracy, Ratings, Tactics, Endgames, Game Endings and Practice; `normal` for the dashboard, Recommendations, Import and Not Found; `read` for Settings. On a `wide` page, prose (the intro, explanations) gets `max-w-4xl` so its lines stay readable at 1800.
 
 **Breakpoints** (viewport, Tailwind's defaults plus one in `@theme`):
 
@@ -30,9 +32,17 @@ The frame (`.page-frame` in `index.css`) centres the content and adds the side g
 | `2xl:` | 1536 | wide: more columns on `wide` pages |
 | `3xl:` | 1920 | very wide |
 
-Write mobile first: the base classes are the narrow layout, prefixes add columns. Use viewport breakpoints for the layout of the page itself (how many columns, what sits beside what).
+Write mobile first: the base classes are the narrow layout, prefixes add columns. Use viewport breakpoints for the layout of the page itself (how many columns, what sits beside what). For a chart setting that a class cannot reach (axis layout, tick angle), `lib/useMinWidth.ts` (`useMinWidth(640)`) follows the same breakpoints in JS.
 
-**Container queries** for a component that sits in columns of different widths (a card in a 1-, 2- or 3-column grid, the move list beside or under a board, a game row in a list or in a card): put `@container` on the component's outer element and use `@sm:`, `@md:`, `@lg:` ... (Tailwind 4: `@3xs` 16rem, `@2xs` 18rem, `@xs` 20rem, `@sm` 24rem, `@md` 28rem, `@lg` 32rem, `@xl` 36rem, `@2xl` 42rem, `@3xl` 48rem) inside it, so it adapts to its own width and not to the window. Shared components (`GameRow`, `ExampleCard`, `StreakBlock`, ...) are to adapt this way (not all of them do yet); pages decide the columns.
+**Recipes** (use these instead of inventing new ones):
+
+- **Filter row**: `<div className="filter-row">` with `RangeTempoFilters` and, for a page's own filters, `FilterGroup` (`components/FilterGroup.tsx`: a label and its controls as one group, `htmlFor` for a select). A label then never ends up alone at the end of a line; the pills wrap after the label.
+- **Grid of equal cards**: `card-grid` with a minimum card width, e.g. `className="card-grid gap-3 [--card-min:14rem]"` (auto-fill: as many columns as fit, one column on a narrow window). Add `card-grid-fit` for a short set that should share the whole row on a wide screen (the rating buckets). Choose `--card-min` so the column count at 1280 stays as intended; change it per breakpoint (`md:[--card-min:…]`) when needed.
+- **Side by side** (chart and table, cards and chart, examples in two columns) from `lg`, or from `2xl` on a `wide` page where the two need more room (Time Pressure, Tactics, Game Endings); below that they stack.
+- **A list of rows** (games, openings, tree nodes) adapts with container queries: on a narrow card the meta wraps and the date or the numbers drop to their own line; a bar in a row has a capped width, so a wide row does not stretch it. The game list shows two columns of games from `3xl`.
+- **The board** takes the width of its column and never more than the window height allows: GameReview computes the size from the grid (width minus the right column, height minus the controls; below `lg` the column width, at most 70% of the window height) and the page fits the window from `lg` on; its right column is 340 px up to `xl`, 380 from `2xl`, 420 from `3xl`. Practice measures where the board starts and sizes it to fit above the fold (`--board-fit`); 520 px at `lg`/`xl`; side by side with the panel already from `md`, so the puzzle's buttons are in view.
+
+**Container queries** for a component that sits in columns of different widths (a card in a 1-, 2- or 3-column grid, the move list beside or under a board, a game row in a list or in a card): put `@container` on the component's outer element and use `@sm:`, `@md:`, `@lg:` ... (Tailwind 4: `@3xs` 16rem, `@2xs` 18rem, `@xs` 20rem, `@sm` 24rem, `@md` 28rem, `@lg` 32rem, `@xl` 36rem, `@2xl` 42rem, `@3xl` 48rem, `@4xl` 56rem, ...) inside it, so it adapts to its own width and not to the window. Pages decide the columns. `GameRow` (card) does this: from `@md` its meta and date share a line, narrower the date drops under the meta, which must be able to wrap; `ExampleCard` lines wrap without pushing the result or date out.
 
 **Not breaking out of the window** (general rules in `index.css`; the rest is per component):
 
@@ -41,15 +51,15 @@ Write mobile first: the base classes are the narrow layout, prefixes add columns
 - A table, or anything that is wider than narrow by nature, sits in `.scroll-x` (its own horizontal scrollbar), never makes the page wider.
 - Charts use `ResponsiveContainer width="100%"`; the board's size comes from its column (never a fixed pixel width without `max-w-full`).
 - Never hide overflow with `overflow-x: hidden` on the page or `body`: that cuts content off instead of fixing it.
-- Fixed elements (the progress card, the update notice, menus, tips) are never wider than the window: `max-w-[calc(100vw-2*var(--page-gutter))]` or a full-width layout below `sm`.
+- Fixed elements (the progress card, the update notice, menus, tips) are never wider than the window: `max-w-[calc(100vw-2*var(--page-gutter))]` or a full-width layout below `sm`. Tooltips (`InfoTip`, motif names) go through `TipBubble`, which keeps them inside the window.
 
-**Checking.** `python scripts/screenshots.py <db copy> --widths 400,768,1280,1920,2560 --themes dark --out <folder>` photographs every page at those widths and lists horizontal overflow per page in `report.txt`; look at the 400 and 1280 pictures of every page you change.
+**Checking a page on every width.** After `npm run build`, `python scripts/screenshots.py <db copy> --widths 400,768,1280,1920,2560 --themes dark --out <new folder>` photographs every page at those widths and lists horizontal overflow per page in `report.txt` (it must say `none` everywhere). Look at every width of the page you changed, not only the report: at 400 nothing cut off or squeezed and the board usable, at 768 no half-empty or crushed columns, at 1280 no change you did not intend (compare with a run from before your change), at 1920 and 2560 no stretched empty areas or overlong lines. Board pages and Practice also get a `-fold` picture at the window height (what shows without scrolling); a full-length picture stretches the window, so judge height-bound sizes on the fold. `--states` adds the states that are not a page's default (an expanded row, an open block, a tooltip, a variation, a hint, a solved puzzle, a started and a finished Today's 10); add a `state-...` page with `steps` in the script for a new one. `--only` limits the pages, but the script first clears its own pictures in the output folder: use a new folder for a partial run. Look at a few pages in the light theme too (`--themes light`).
 
 ## Data and errors
 
 - `api/client.ts` throws `ApiError` (with `status`). Pages show `components/QueryError.tsx` (compact variant for lists). "No data" is only for a successful empty query, via `components/AnalysisEmpty.tsx`. An `ErrorBoundary` wraps the routes.
 - Until the backend reports `ready`, `App.tsx` shows `components/StartupScreen.tsx`.
-- The navigation bar (`App.tsx`) shows the version, the player, Switch player and Settings from `md` on; below that they sit in a disclosure menu (`NavMenu`: `aria-expanded`, Escape and a click outside close it). The progress card (`ImportToast`) and the update notice (`UpdateBanner`) share a bottom column below `sm` and take the top right and bottom right from `sm` on.
+- The navigation bar (`App.tsx`) shows the version, the player, Switch player and Settings from `md` on; below that they sit in a disclosure menu (`NavMenu`: `aria-expanded`, Escape and a click outside close it). The progress card (`ImportToast`) and the update notice (`UpdateBanner`) share a bottom column below `sm` and take the top right and bottom right from `sm` on. A missing engine with no job running can be folded to its one status line ("Engine unavailable", with a Details button); it unfolds by itself when the error changes, so a real problem never disappears.
 - Query keys are `[name, playerId, ...]`; `lib/refresh.ts::invalidatePlayerData` refreshes them when a job ends. `components/ImportToast.tsx` is the only poller of the import status.
 - The `evidence` of a recommendation is typed per kind in `client.ts` and pinned by `backend/tests/test_recommendation_evidence.py`; change both together.
 

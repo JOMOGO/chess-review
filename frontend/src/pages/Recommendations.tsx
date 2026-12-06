@@ -96,7 +96,7 @@ export default function Recommendations() {
         numbers it's based on so you can decide if it's worth working on.
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -254,15 +254,18 @@ function RecommendationCard({
         opacity: tentative ? 0.85 : undefined,
       }}
     >
+      {/* A grid so the priority can move: below sm it sits on one line
+          under the title (the summary gets the full width), from sm in its
+          own column on the right. */}
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={isOpen}
-        className="w-full p-3 text-left flex items-start gap-3"
+        className="w-full p-3 text-left grid grid-cols-[auto_minmax(0,1fr)_auto] sm:grid-cols-[auto_minmax(0,1fr)_auto_auto] gap-x-3 items-start"
         {...hostProps}
       >
         <span
-          className="mt-0.5 w-7 h-7 flex items-center justify-center rounded-full font-bold text-xs flex-shrink-0"
+          className="col-start-1 row-[1/span_3] sm:row-[1/span_2] mt-0.5 w-7 h-7 flex items-center justify-center rounded-full font-bold text-xs flex-shrink-0"
           style={
             tentative
               ? { border: '1px dashed var(--border)', color: 'var(--text-muted)' }
@@ -271,36 +274,45 @@ function RecommendationCard({
         >
           {tentative ? '?' : rank}
         </span>
-        <div className="flex-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span
-              className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded"
-              style={
-                tentative
-                  ? { background: 'var(--bg-hover)', color: 'var(--text-muted)' }
-                  : { background: tint(color, 13), color }
-              }
-            >
-              {kindLabel(r.kind)}
-            </span>
-            <span
-              ref={anchorRef}
-              className={tentative ? 'font-medium' : 'font-semibold'}
-              style={{ color: tentative ? 'var(--text-secondary)' : 'var(--text-primary)' }}
-              {...zoneProps}
-            >
-              {r.title}
-            </span>
-          </div>
-          <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
-            {r.summary}
-          </p>
+        <div className="col-start-2 row-start-1 min-w-0 flex items-center gap-2 flex-wrap">
+          <span
+            className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded"
+            style={
+              tentative
+                ? { background: 'var(--bg-hover)', color: 'var(--text-muted)' }
+                : { background: tint(color, 13), color }
+            }
+          >
+            {kindLabel(r.kind)}
+          </span>
+          <span
+            ref={anchorRef}
+            className={`min-w-0 ${tentative ? 'font-medium' : 'font-semibold'}`}
+            style={{ color: tentative ? 'var(--text-secondary)' : 'var(--text-primary)' }}
+            {...zoneProps}
+          >
+            {r.title}
+          </span>
         </div>
-        <div className="flex flex-col items-end gap-1 self-center">
+        <p
+          className="col-start-2 row-start-3 sm:row-start-2 text-sm mt-1"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          {r.summary}
+        </p>
+        <div
+          className="col-start-2 row-start-2 mt-1 flex items-baseline gap-2
+                     sm:col-start-3 sm:row-[1/span_2] sm:mt-0 sm:self-center
+                     sm:flex-col sm:items-end sm:gap-1"
+        >
           {tentative ? <BarDistance rec={r} /> : <ScoreBar score={r.score} />}
           {!tentative && r.trend && <TrendChip trend={r.trend} />}
         </div>
-        <span className="w-5 text-center self-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
+        <span
+          className="col-start-3 row-[1/span_3] sm:col-start-4 sm:row-[1/span_2] w-5 text-center self-center"
+          style={{ color: 'var(--text-muted)' }}
+          aria-hidden
+        >
           {isOpen ? '▴' : '▾'}
         </span>
         {nodes}
@@ -317,7 +329,7 @@ function BarDistance({ rec }: { rec: Recommendation }) {
   const tooFew = t.sample < t.sample_needed
   return (
     <div
-      className="flex flex-col items-end self-center min-w-[60px]"
+      className="flex items-baseline gap-1.5 sm:flex-col sm:items-end sm:gap-0 sm:self-center sm:min-w-[60px]"
       title={
         `p = ${t.p_value} (needed ${t.p_needed}); z = ${t.z} (needed ${t.z_needed}); ` +
         `${t.sample} ${t.sample_unit} (${t.sample_needed} needed for a firm conclusion)`
@@ -573,9 +585,9 @@ function Catalogue() {
               className="rounded p-3 border"
               style={{ background: 'var(--bg-hover)', borderColor: 'var(--border)' }}
             >
-              <div className="flex items-center gap-2 mb-1">
+              <div className="flex items-center gap-2 mb-1 flex-wrap">
                 <span
-                  className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded"
+                  className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded shrink-0"
                   style={{
                     background: tint(kindColor(kind), 13),
                     color: kindColor(kind),
@@ -583,11 +595,11 @@ function Catalogue() {
                 >
                   {KIND_LABELS[kind]}
                 </span>
-                <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <span className="font-semibold min-w-0" style={{ color: 'var(--text-primary)' }}>
                   {c.title}
                 </span>
               </div>
-              <dl className="text-xs grid grid-cols-1 md:grid-cols-[110px_1fr] gap-x-3 gap-y-1">
+              <dl className="text-xs grid grid-cols-1 md:grid-cols-[110px_minmax(0,1fr)] gap-x-3 gap-y-1">
                 <dt style={{ color: 'var(--text-muted)' }}>What it means</dt>
                 <dd style={{ color: 'var(--text-secondary)' }}>{c.what}</dd>
                 <dt style={{ color: 'var(--text-muted)' }}>Triggered when</dt>
@@ -618,7 +630,7 @@ function ScoreBar({ score }: { score: number }) {
   const pct = Math.round(score * 100)
   const color = pct >= 70 ? 'var(--text-danger)' : pct >= 40 ? 'var(--warning)' : 'var(--success)'
   return (
-    <div className="flex flex-col items-end self-center min-w-[60px]">
+    <div className="flex items-baseline gap-1.5 sm:flex-col sm:items-end sm:gap-0 sm:self-center sm:min-w-[60px]">
       <span className="text-xs" style={{ color: 'var(--text-muted)' }}>priority</span>
       <span className="text-sm font-bold" style={{ color }}>{pct}</span>
     </div>

@@ -32,7 +32,7 @@ export default function RecommendationEvidence({ rec }: { rec: Recommendation })
           Raw data
         </summary>
         <pre
-          className="text-[11px] p-2 mt-1 rounded overflow-x-auto"
+          className="text-[11px] p-2 mt-1 rounded overflow-x-auto max-w-full"
           style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)', maxHeight: 200 }}
         >
           {JSON.stringify(rec.evidence, null, 2)}
@@ -281,7 +281,7 @@ function GenericEvidence({ evidence }: { evidence: unknown }) {
   )
   if (rows.length === 0) return null
   return (
-    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5">
       {rows.map(([k, v]) => (
         <Row key={k} label={k.replace(/_/g, ' ')}>{String(v)}</Row>
       ))}
@@ -293,7 +293,7 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
     <>
       <dt style={{ color: 'var(--text-muted)' }}>{label}</dt>
-      <dd>{children}</dd>
+      <dd className="min-w-0 [overflow-wrap:anywhere]">{children}</dd>
     </>
   )
 }

@@ -19,6 +19,7 @@ import { useTimeClass } from '../lib/useTimeClass'
 import { usePlayerProvider } from '../lib/usePlayerData'
 import { providerName } from '../lib/provider'
 import { gameHref, useFromHere, withScope } from '../lib/gameLinks'
+import { usePageWidth } from '../lib/pageWidth'
 import {
   colorIcon, formatDate, formatUserEval, plural, resultColor, terminationLabel,
 } from '../lib/format'
@@ -42,6 +43,8 @@ export default function GameEndings() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
+  // A data page: lists side by side on a wide window (lib/pageWidth.ts).
+  usePageWidth('wide')
 
   const query = useQuery({
     queryKey: ['gameEndings', id, range, timeClass],
@@ -59,13 +62,13 @@ export default function GameEndings() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Game Endings
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         How your wins, draws and losses ended, and three kinds of ending worth a
         second look: losses on time, resignations in a position that was still
         holdable, and draws from a won position.
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -87,15 +90,21 @@ export default function GameEndings() {
         </AnalysisEmpty>
       ) : (
         <>
-          <p className="text-xs mb-4" style={{ color: 'var(--text-muted)' }}>
+          <p className="text-xs mb-4 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
             {plural(data.games, 'game')} with a result, {data.analyzed_games.toLocaleString()} of
             them analysed. The reasons below cover every game; the three endings
             further down need an eval, so they only look at analysed games.
           </p>
           <Outcomes data={data} playerId={id!} range={range} timeClass={timeClass} />
-          <TimeLosses data={data} playerId={id!} range={range} timeClass={timeClass} />
-          <ResignedHoldable data={data} playerId={id!} range={range} timeClass={timeClass} />
-          <DrawnFromWon data={data} playerId={id!} range={range} timeClass={timeClass} />
+          {/* From 2xl: lost on time on the left, the two shorter endings
+              stacked on the right; below that one column, as before. */}
+          <div className="2xl:grid 2xl:grid-cols-2 2xl:gap-x-6 2xl:items-start">
+            <TimeLosses data={data} playerId={id!} range={range} timeClass={timeClass} />
+            <div className="min-w-0">
+              <ResignedHoldable data={data} playerId={id!} range={range} timeClass={timeClass} />
+              <DrawnFromWon data={data} playerId={id!} range={range} timeClass={timeClass} />
+            </div>
+          </div>
         </>
       )}
     </div>
@@ -248,7 +257,7 @@ function TimeLosses({ data, playerId, range, timeClass }: SectionProps) {
   const clocked = t.count - t.daily
   const withoutEval = clocked - t.analyzed
   return (
-    <section className="mb-8">
+    <section className="mb-8 min-w-0">
       <SectionTitle
         info={
           <>
@@ -498,7 +507,7 @@ function EndingCard({ ex, from, wonDraw }: { ex: EndingExample; from: string; wo
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       <div className="flex justify-between items-center gap-3">
-        <div className="flex items-center gap-3 flex-wrap">
+        <div className="flex items-center gap-3 flex-wrap min-w-0">
           <span aria-hidden>{colorIcon(ex.user_color)}</span>
           <ResultBadge result={ex.user_result} variant="label" className="text-sm" />
           <span className="text-sm" style={{ color: 'var(--text-primary)' }}>
@@ -529,7 +538,7 @@ function EndingCard({ ex, from, wonDraw }: { ex: EndingExample; from: string; wo
         </span>
       </div>
       <div className="flex justify-between text-xs mt-1 gap-3" style={{ color: 'var(--text-muted)' }}>
-        <span className="truncate">{ex.opening_name ?? '?'}</span>
+        <span className="truncate min-w-0">{ex.opening_name ?? '?'}</span>
         <span className="flex-shrink-0">
           {ex.time_class}
           {ex.opponent_rating != null && ` · vs ${ex.opponent_rating}`}

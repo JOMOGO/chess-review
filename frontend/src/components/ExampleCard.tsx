@@ -68,9 +68,9 @@ export default function ExampleCard({
           )}
         </div>
         <div className="flex items-center gap-2 mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-          <span className="truncate flex-1">{ex.opening_name ?? '?'}</span>
-          <ResultBadge result={ex.user_result} />
-          <span>{date}</span>
+          <span className="truncate flex-1 min-w-0">{ex.opening_name ?? '?'}</span>
+          <ResultBadge result={ex.user_result} className="shrink-0" />
+          <span className="shrink-0 whitespace-nowrap">{date}</span>
         </div>
       </Link>
     )
@@ -83,8 +83,8 @@ export default function ExampleCard({
       className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
-      <div className="flex justify-between items-center">
-        <div className="flex items-center gap-3">
+      <div className="flex justify-between items-center gap-x-3">
+        <div className="flex items-center gap-x-3 gap-y-1 flex-wrap min-w-0">
           <span className="font-mono text-sm" style={{ color: 'var(--text-primary)' }}>
             {moveText(ex.ply, ex.san)}
           </span>
@@ -95,11 +95,11 @@ export default function ExampleCard({
             </span>
           )}
         </div>
-        <ResultBadge result={ex.user_result} className="text-sm" />
+        <ResultBadge result={ex.user_result} className="text-sm shrink-0" />
       </div>
-      <div className="flex justify-between text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
-        <span>{ex.opening_name ?? '?'}</span>
-        <span>{date}</span>
+      <div className="flex justify-between gap-3 text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+        <span className="min-w-0">{ex.opening_name ?? '?'}</span>
+        <span className="shrink-0 whitespace-nowrap">{date}</span>
       </div>
       {extra && (
         <div className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>

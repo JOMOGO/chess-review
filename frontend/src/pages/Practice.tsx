@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
@@ -12,6 +12,7 @@ import {
   type PracticeDailyOutcome, type PracticeItem, type PracticeQueue, type PracticeStatus, type PracticeTally,
 } from '../api/client'
 import BackButton from '../components/BackButton'
+import FilterGroup from '../components/FilterGroup'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
@@ -25,6 +26,7 @@ import { MOTIFS, isMotif, motifLabel } from '../lib/motifs'
 import MotifName, { MotifExplanation } from '../components/MotifName'
 import { boardColor, motifColor, tint } from '../lib/palette'
 import { formatDate, formatDueIn, formatUserEval, timeClassLabel } from '../lib/format'
+import { usePageWidth } from '../lib/pageWidth'
 
 // Practice: your own errors as puzzles. The rules (which positions, the
 // repetition schedule, when a move counts as right) are in the backend's
@@ -74,6 +76,16 @@ const BUTTON_STYLE = { borderColor: 'var(--border)', color: 'var(--text-secondar
 const PRIMARY = `px-4 py-1.5 rounded text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-50 ${FOCUS}`
 const PRIMARY_STYLE = { background: 'var(--accent-bg)', color: 'var(--on-accent)' }
 const CARD_STYLE = { background: 'var(--bg-card)', borderColor: 'var(--border)' }
+// The width of the board's column in a puzzle: its grid column, at most 80%
+// of the window height, rounded down to whole multiples of 8 px. A browser
+// without CSS round() drops this and keeps `w-full max-w-[80vh]`.
+const BOARD_COLUMN_STYLE: CSSProperties = { width: 'round(down, min(100%, 80vh), 8px)' }
+// Room kept under the board when it is sized to the window (px): the
+// line-nav buttons (mt-2 + 34), the key under the board (mt-2 + up to four
+// lines) and a little space to the window's edge.
+const UNDER_BOARD = 144
+// The board never gets smaller than this from the window's height (px).
+const MIN_BOARD_FIT = 256
 
 function isPhase(value: string | null): value is Phase {
   return !!value && (PHASES as readonly string[]).includes(value)
@@ -276,6 +288,7 @@ function LookingBack() {
 }
 
 export default function Practice() {
+  usePageWidth('wide')
   const { id } = useParams<{ id: string }>()
   const playerId = id!
   const [range, setRange] = useTimeRange()
@@ -334,7 +347,7 @@ export default function Practice() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Practice
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         Positions from your own games where you went wrong. Find the move you missed.
       </p>
 
@@ -350,7 +363,7 @@ export default function Practice() {
           ]}
         />
       </div>
-      <p className="text-sm mb-4" style={{ color: 'var(--text-muted)' }}>
+      <p className="text-sm mb-4 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
         {mode === 'today'
           ? "Today's 10 is picked from all your analysed games: the range, tempo, phase and motif filters of free practice don't apply to it."
           : "Free practice: pick positions with the filters. It doesn't change today's set; your answers do count for when a position comes back."}
@@ -368,7 +381,10 @@ export default function Practice() {
         </div>
       ) : (
         <>
-          <div className="flex items-center gap-3 mb-3 flex-wrap">
+          {/* Two wrapping rows of filter groups (the app-wide Range and
+              Tempo, then this page's Phase and Motif): each label stays with
+              its controls, so a label never ends a line on its own. */}
+          <div className="filter-row mb-3">
             <RangeTempoFilters
               range={range}
               onRangeChange={setRange}
@@ -376,42 +392,36 @@ export default function Practice() {
               onTimeClassChange={setTimeClass}
             />
           </div>
-          <div className="flex items-center gap-3 mb-5 flex-wrap">
-            <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-              Phase
-            </span>
-            <SegmentedControl<Phase | 'all'>
-              label="Phase"
-              value={phase ?? 'all'}
-              onChange={(v) => setParam({ phase: v === 'all' ? null : v })}
-              options={[
-                { value: 'all', label: 'All' },
-                ...PHASES.map((p) => ({ value: p, label: PHASE_LABEL[p] })),
-              ]}
-            />
-            <label
-              htmlFor="practice-motif"
-              className="text-xs uppercase tracking-wide ml-2"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              Motif
-            </label>
-            <select
-              id="practice-motif"
-              value={motif ?? ''}
-              aria-describedby={motif ? 'practice-motif-help' : undefined}
-              onChange={(e) => setParam({ motif: e.target.value || null })}
-              className={`px-2 py-1 text-sm rounded-md border ${FOCUS}`}
-              style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-            >
-              <option value="">All motifs</option>
-              {MOTIFS.map((m) => (
-                <option key={m} value={m}>{motifLabel(m)}</option>
-              ))}
-            </select>
+          <div className="filter-row mb-5">
+            <FilterGroup label="Phase">
+              <SegmentedControl<Phase | 'all'>
+                label="Phase"
+                value={phase ?? 'all'}
+                onChange={(v) => setParam({ phase: v === 'all' ? null : v })}
+                options={[
+                  { value: 'all', label: 'All' },
+                  ...PHASES.map((p) => ({ value: p, label: PHASE_LABEL[p] })),
+                ]}
+              />
+            </FilterGroup>
+            <FilterGroup label="Motif" htmlFor="practice-motif">
+              <select
+                id="practice-motif"
+                value={motif ?? ''}
+                aria-describedby={motif ? 'practice-motif-help' : undefined}
+                onChange={(e) => setParam({ motif: e.target.value || null })}
+                className={`px-2 py-1 text-sm rounded-md border max-w-full ${FOCUS}`}
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+              >
+                <option value="">All motifs</option>
+                {MOTIFS.map((m) => (
+                  <option key={m} value={m}>{motifLabel(m)}</option>
+                ))}
+              </select>
+            </FilterGroup>
             {opening && (
               <span
-                className="inline-flex items-center gap-1 text-xs pl-2.5 pr-1 py-0.5 rounded-full border"
+                className="inline-flex items-center gap-1 text-xs pl-2.5 pr-1 py-0.5 rounded-full border min-w-0"
                 style={{ ...CARD_STYLE, color: 'var(--text-secondary)' }}
               >
                 Opening: <span style={{ color: 'var(--text-primary)' }}>{opening}</span>
@@ -431,7 +441,7 @@ export default function Practice() {
           {/* What the chosen motif means (a title on an <option> isn't
               shown reliably). You picked it yourself, so it gives nothing away. */}
           {motif && (
-            <p id="practice-motif-help" className="text-xs -mt-3 mb-5" style={{ color: 'var(--text-secondary)' }}>
+            <p id="practice-motif-help" className="text-xs -mt-3 mb-5 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
               <MotifExplanation motif={motif} />
             </p>
           )}
@@ -560,7 +570,7 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
         </div>
       ) : (
         <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
-          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+          <p className="text-sm max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
             {available === daily.size ? 'Ten positions' : `${available} position${available === 1 ? '' : 's'}`}{' '}
             for today: first the ones due again (the ones you missed last time
             first), then new ones: up to half of the remaining places
@@ -866,7 +876,9 @@ function DailySummary({
   const items = daily.items
   const notFirst = items.filter((it) => it.outcome !== 'correct')
   return (
-    <div className="space-y-4">
+    // Capped on a wide page, so the buttons of a row (ml-auto) stay near its
+    // text; wider than the column at 1280, so nothing changes there.
+    <div className="space-y-4 max-w-5xl">
       {/* The streak with today's place in it (and, when today counts, a word on it). */}
       <StreakBlock daily={daily} fetchedAt={fetchedAt} confirm />
       <div className="rounded-lg border p-4 space-y-3" style={CARD_STYLE}>
@@ -885,30 +897,34 @@ function DailySummary({
             </p>
             <ul className="space-y-1.5">
               {notFirst.map((it) => (
-                <li key={it.id} className="flex items-center gap-x-3 gap-y-1 flex-wrap text-sm">
-                  <span className="font-mono w-6" style={{ color: 'var(--text-muted)' }}>{it.position}.</span>
-                  <span style={{ color: 'var(--text-secondary)' }}>
-                    {it.item.user_color === 'white' ? 'White' : 'Black'} to move · you played{' '}
-                    <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
-                      {moveText(it.item.ply, it.item.played.san)}
+                // The number in a column of its own, so it stays beside the
+                // text when the text or the buttons wrap.
+                <li key={it.id} className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-x-3 items-baseline text-sm">
+                  <span className="font-mono" style={{ color: 'var(--text-muted)' }}>{it.position}.</span>
+                  <div className="min-w-0 flex items-center gap-x-3 gap-y-1 flex-wrap">
+                    <span className="min-w-0" style={{ color: 'var(--text-secondary)' }}>
+                      {it.item.user_color === 'white' ? 'White' : 'Black'} to move · you played{' '}
+                      <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
+                        {moveText(it.item.ply, it.item.played.san)}
+                      </span>
+                      {' · '}
+                      <span style={{ color: it.outcome === 'solved' ? 'var(--text-secondary)' : 'var(--text-danger)' }}>
+                        {it.outcome ? OUTCOME_LABEL[it.outcome] : 'Not saved'}
+                      </span>
                     </span>
-                    {' · '}
-                    <span style={{ color: it.outcome === 'solved' ? 'var(--text-secondary)' : 'var(--text-danger)' }}>
-                      {it.outcome ? OUTCOME_LABEL[it.outcome] : 'Not saved'}
+                    <span className="flex items-center gap-3 ml-auto">
+                      <button type="button" onClick={() => onReplay(it)} className={BUTTON} style={BUTTON_STYLE}>
+                        Try again
+                      </button>
+                      <Link
+                        to={gameHref(it.item.game_id, beforeMove(it.item.ply))}
+                        state={{ from }}
+                        className={`text-sm text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}
+                      >
+                        Open the game →
+                      </Link>
                     </span>
-                  </span>
-                  <span className="flex items-center gap-3 ml-auto">
-                    <button type="button" onClick={() => onReplay(it)} className={BUTTON} style={BUTTON_STYLE}>
-                      Try again
-                    </button>
-                    <Link
-                      to={gameHref(it.item.game_id, beforeMove(it.item.ply))}
-                      state={{ from }}
-                      className={`text-sm text-indigo-400 hover:text-indigo-300 rounded ${FOCUS}`}
-                    >
-                      Open the game →
-                    </Link>
-                  </span>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -1284,6 +1300,32 @@ function Puzzle({
   const nextRef = useRef<HTMLButtonElement>(null)
   const prevRef = useRef<HTMLButtonElement>(null)
 
+  // How big the board may be so that it, with the buttons and the key under
+  // it, fits in the window below where it starts on the page (used from md to
+  // lg and from 2xl on; see the grid below). Measured from the page top, so
+  // scrolling doesn't change it; again when the window or anything on the
+  // page changes size (a filter row wrapping, a note above the puzzle).
+  const gridRef = useRef<HTMLDivElement>(null)
+  const [boardFit, setBoardFit] = useState<number | null>(null)
+  useLayoutEffect(() => {
+    const el = gridRef.current
+    if (!el) return
+    const recompute = () => {
+      const top = el.getBoundingClientRect().top + window.scrollY
+      const fit = Math.max(MIN_BOARD_FIT, Math.floor((window.innerHeight - top - UNDER_BOARD) / 8) * 8)
+      setBoardFit((prev) => (prev === fit ? prev : fit))
+    }
+    recompute()
+    const ro = new ResizeObserver(recompute)
+    ro.observe(el)
+    ro.observe(document.body)
+    window.addEventListener('resize', recompute)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', recompute)
+    }
+  }, [])
+
   const done = status === 'solved' || status === 'revealed'
   // Moves can be played: your own puzzle, not over, no move being checked.
   const playable = !readOnly && status === 'solving'
@@ -1589,9 +1631,27 @@ function Puzzle({
   )
 
   return (
-    <div className="grid grid-cols-1 md:grid-cols-[minmax(0,520px)_minmax(0,1fr)] gap-4 items-start">
-      <div>
-        <div className="w-full max-w-[520px] aspect-square">
+    // Board and panel:
+    // - below md stacked, the board on the column's width (at most 80vh);
+    // - from md side by side, an exception to "side by side from lg": stacked
+    //   at 768 the panel with the moves to make would sit below the fold. The
+    //   panel takes at least 18rem, the board the rest, at most what fits in
+    //   the window (--board-fit, measured above);
+    // - lg and xl: the board column is 520 px (at most 80vh), as before 2.4;
+    // - from 2xl the board grows to what fits in the window (never smaller
+    //   than the 520 px of xl), leaving the
+    //   panel at least 23rem.
+    <div
+      ref={gridRef}
+      className="grid grid-cols-1 md:grid-cols-[minmax(0,min(100%_-_19rem,var(--board-fit,80vh)))_minmax(0,1fr)] lg:grid-cols-[minmax(0,min(520px,80vh))_minmax(0,1fr)] 2xl:grid-cols-[minmax(0,min(max(520px,var(--board-fit,80vh)),100%_-_24rem))_minmax(0,1fr)] gap-4 items-start"
+      style={boardFit != null ? { '--board-fit': `${boardFit}px` } as CSSProperties : undefined}
+    >
+      {/* The board's width (and with it the buttons and the key under it):
+          the column, at most 80% of the window height, rounded down to a
+          multiple of 8 px so the board's 8 squares don't fall on sub-pixel
+          boundaries (hairline gaps). Without round() the classes apply. */}
+      <div className="min-w-0 w-full max-w-[80vh] mx-auto md:mx-0" style={BOARD_COLUMN_STYLE}>
+        <div className="w-full aspect-square">
           <Chessboard options={{
             position: boardFen,
             boardOrientation: item.user_color,
@@ -1603,7 +1663,7 @@ function Puzzle({
           }} />
         </div>
         {done && line.length > 0 && (
-          <div className="flex items-center justify-center gap-2 mt-2 max-w-[520px]">
+          <div className="flex items-center justify-center gap-2 mt-2">
             <button
               type="button"
               onClick={() => setLineIndex((i) => Math.max(0, i - 1))}
@@ -1883,7 +1943,7 @@ function Puzzle({
 // in words, so it reads without telling the colours apart.
 function BoardLegend({ children }: { children: ReactNode }) {
   return (
-    <ul className="mt-2 max-w-[520px] space-y-1 text-xs" style={{ color: 'var(--text-secondary)' }}
+    <ul className="mt-2 space-y-1 text-xs" style={{ color: 'var(--text-secondary)' }}
       aria-label="What the board shows">
       {children}
     </ul>

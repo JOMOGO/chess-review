@@ -189,7 +189,7 @@ export default function PlayerDashboard() {
         </div>
       </div>
 
-      <div className="mb-4 flex items-center gap-3 flex-wrap">
+      <div className="filter-row mb-4">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -305,7 +305,7 @@ export default function PlayerDashboard() {
 
       <PracticeCard playerId={id!} />
 
-      <div className="grid grid-cols-3 gap-3 mb-8">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-8">
         <NavCard to={`/players/${id}/games`} Icon={List} label="Games" desc={`${totalGames} games`} />
         <NavCard to={`/players/${id}/accuracy`} Icon={Target} label="Accuracy" desc="Trend over time" />
         <NavCard to={`/players/${id}/openings`} Icon={BookOpen} label="Openings" desc="Win rates & move tree" />
@@ -332,7 +332,7 @@ export default function PlayerDashboard() {
             <h2 id="bookmarked-heading" className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
               <span aria-hidden style={{ color: 'var(--warning)' }}>★</span> Bookmarked games
             </h2>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 flex-wrap">
               <button
                 type="button"
                 onClick={() => saveBookmarked.mutate()}
@@ -374,7 +374,7 @@ export default function PlayerDashboard() {
                   <span className="text-xs leading-none" style={{ color: 'var(--text-muted)' }}
                     role="img" aria-label="Has a note" title="Has a note">✎</span>
                 )}
-                meta={<span>{g.opening_name || g.eco || '?'} &middot; {g.time_class}</span>}
+                meta={<span>{g.opening_name || g.eco || '?'} <span className="whitespace-nowrap">&middot; {g.time_class}</span></span>}
               />
             ))}
           </div>
@@ -416,7 +416,7 @@ export default function PlayerDashboard() {
                 result={g.user_result}
                 playedAt={g.played_at}
                 players={`${g.white_username} vs ${g.black_username}`}
-                meta={<span>{g.opening_name || g.eco || '?'} &middot; {g.time_class}</span>}
+                meta={<span>{g.opening_name || g.eco || '?'} <span className="whitespace-nowrap">&middot; {g.time_class}</span></span>}
               />
             ))}
           </div>
@@ -458,7 +458,7 @@ function NavCard({ to, Icon, label, desc }: { to: string; Icon: LucideIcon; labe
   return (
     <Link
       to={to}
-      className="rounded-lg p-4 border hover:border-indigo-500 transition-colors group"
+      className="min-w-0 rounded-lg p-3 sm:p-4 border hover:border-indigo-500 transition-colors group"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       <Icon className="w-6 h-6 mb-1 text-indigo-400 group-hover:scale-110 transition-transform" strokeWidth={1.75} />

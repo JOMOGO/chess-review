@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-06
+
+The layout follows the window: every page works from a window of 400 px wide, and data pages use a wide screen up to about 1800 px. Only the layout changed; colours, type and controls are as they were.
+
+### Added
+- **The window remembers its size, position and maximized state** between starts, and opens centred when its screen is no longer connected.
+- **A menu in the navigation bar** on a narrow window: below 768 px the version, the player, "Switch player" and "Settings" move behind a Menu button; it closes with Escape or a click outside it.
+
+### Changed
+- **Every page works from 400 px wide.** Rows, filters and cards wrap instead of being squeezed, and no page scrolls sideways any more (the openings list and the import page did).
+- **Wide screens are used.** Data pages grow to about 1800 px:
+  - the game list shows two columns of games from 1920 px;
+  - chart and table sit side by side on Time Pressure, Tactics and Game Endings;
+  - Endgames, Tactics and Ratings show more cards per row.
+- **Game review**: the board grows with the height of the window (the limit of 920 px is gone) and the evaluation bar is exactly as high as the board. On a narrow window the board takes the width of the column and the move list scrolls in its own box.
+- **Practice**: the board grows on a large screen and stays above the fold; from 768 px the board and the puzzle panel sit side by side.
+- **Game list on a narrow window**: opening, tempo, ending and ratings wrap, with the date on its own line.
+- **Openings list**: a row takes three lines, two lines or one, depending on the room it has.
+- **Openings tree**: deeper levels no longer indent further and further.
+- The dashboard shows its navigation cards in two columns on a narrow window.
+- The window can be as narrow as about 400 px (it was 900).
+- On a narrow window the progress card and the update notice sit at the bottom instead of over the page.
+- The navigation bar lines up with the page and stays in the same place on every page.
+- The "Engine unavailable" message can be folded to one line; it opens again when the error changes.
+- Tooltips always stay inside the window.
+- The filter label ("Range", "Tempo") stays with its buttons instead of ending up alone on a line.
+
 ## [2.3.0] - 2026-12-06
 
 ### Added

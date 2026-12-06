@@ -7,6 +7,7 @@ import type { OpeningTreeNode } from '../api/client'
 import { scoreColor } from '../lib/openings'
 import WdlBar from '../components/WdlBar'
 import SegmentedControl from '../components/SegmentedControl'
+import FilterGroup from '../components/FilterGroup'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { withScope } from '../lib/gameLinks'
@@ -89,8 +90,8 @@ export default function OpeningTree({
 
   return (
     <>
-      <div className="flex items-center gap-3 mb-3 flex-wrap text-sm">
-        <span style={{ color: 'var(--text-secondary)' }}>
+      <div className="filter-row mb-3 text-sm">
+        <span className="min-w-0" style={{ color: 'var(--text-secondary)' }}>
           {nodes.length} first {nodes.length === 1 ? 'move' : 'moves'} · {reachable} games shown
           {colorFilter !== 'all' && (
             <span style={{ color: 'var(--text-muted)' }}>
@@ -98,22 +99,19 @@ export default function OpeningTree({
             </span>
           )}
         </span>
-        <span className="ml-auto inline-flex items-center gap-2 flex-wrap">
-          <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-            You play
-          </span>
-          <ColorToggle value={colorFilter} onChange={setColorFilter} />
-
-          <span className="text-xs uppercase tracking-wide ml-3" style={{ color: 'var(--text-muted)' }}>
-            Min games per branch
-          </span>
-          <SegmentedControl
-            label="Min games per branch"
-            value={minVisits}
-            onChange={setMinVisits}
-            options={MIN_VISITS_OPTIONS.map((n) => ({ value: n, label: n }))}
-          />
-        </span>
+        <div className="filter-row sm:ml-auto">
+          <FilterGroup label="You play">
+            <ColorToggle value={colorFilter} onChange={setColorFilter} />
+          </FilterGroup>
+          <FilterGroup label="Min games per branch">
+            <SegmentedControl
+              label="Min games per branch"
+              value={minVisits}
+              onChange={setMinVisits}
+              options={MIN_VISITS_OPTIONS.map((n) => ({ value: n, label: n }))}
+            />
+          </FilterGroup>
+        </div>
       </div>
 
       {nodes.length === 0 ? (
@@ -165,6 +163,24 @@ function ColorToggle({ value, onChange }: { value: ColorFilter; onChange: (v: Co
   )
 }
 
+/**
+ * One node's row: a grid that adapts to the row's own width (the node's box
+ * is a container; deeper nodes are narrower).
+ * - narrow (under 22.5rem): move, games and score on line one; CPL and the
+ *   W/D/L bar on line two;
+ * - from 22.5rem: one line, compact columns;
+ * - from 48rem: one line over the whole row: the move takes the free width,
+ *   games, CPL, an 11rem bar and the score keep fixed columns at the right
+ *   edge (so they line up at every depth).
+ */
+const TREE_ROW_CLASS = [
+  'w-full grid items-center gap-x-1.5 gap-y-1 rounded px-3 py-2 border text-left hover:opacity-90',
+  "grid-cols-[1rem_1fr_auto_auto] [grid-template-areas:'caret_san_games_score'_'._cpl_wdl_wdl']",
+  '@min-[22.5rem]:grid-cols-[1rem_1fr_4.75rem_3.5rem_minmax(4rem,8rem)_2.75rem]',
+  "@min-[22.5rem]:[grid-template-areas:'caret_san_games_cpl_wdl_score']",
+  '@3xl:gap-x-3 @3xl:grid-cols-[1rem_1fr_5rem_6rem_11rem_3rem]',
+].join(' ')
+
 function cplColorClass(avg: number, hasCpl: boolean): string {
   if (!hasCpl) return ''
   if (avg >= 100) return 'text-red-400'
@@ -212,8 +228,10 @@ function TreeNode({
   // role at each depth is unambiguous.
   const hasCpl = showCpl && node.user_move_count > 0
 
+  // Each level is indented one step from its parent (the children render
+  // inside this box): 12 px below 640, 20 px from there.
   return (
-    <div style={{ paddingLeft: depth * 20 }}>
+    <div className={`@container ${depth > 0 ? 'pl-3 sm:pl-5' : ''}`}>
       <button
         onClick={() => {
           // Select the node (board + link to its games) and open or close
@@ -221,9 +239,7 @@ function TreeNode({
           if (hasChildren) setOpen((o) => (selected ? !o : true))
           onSelect(selected ? null : node.fen_key)
         }}
-        className={`w-full flex items-center gap-3 rounded px-3 py-2 border text-left hover:opacity-90 ${
-          selected ? 'border-indigo-500' : ''
-        }`}
+        className={`${TREE_ROW_CLASS} ${selected ? 'border-indigo-500' : ''}`}
         style={{
           background: 'var(--bg-card)',
           borderColor: selected ? '#6366f1' : 'var(--border)',
@@ -231,40 +247,38 @@ function TreeNode({
         }}
         aria-expanded={hasChildren ? open : undefined}
       >
-        <span className="w-4 text-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
+        <span className="[grid-area:caret] text-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
           {hasChildren ? (open ? '▾' : '▸') : '·'}
         </span>
-        <span className="font-mono w-16" style={{ color: 'var(--text-primary)' }}>
+        <span className="[grid-area:san] font-mono" style={{ color: 'var(--text-primary)' }}>
           {node.san}
         </span>
-        <span className="text-sm w-20" style={{ color: 'var(--text-secondary)' }}>
+        <span className="[grid-area:games] text-sm whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
           {node.visit_count} games
         </span>
-        {hasCpl ? (
-          <span className={`text-sm font-medium w-24 ${cplColorClass(node.avg_cp_loss, hasCpl)}`}>
-            {node.avg_cp_loss.toFixed(0)} CPL
-          </span>
-        ) : (
-          <span className="w-24" />
-        )}
-        <WdlBar wins={node.wins} draws={node.draws} losses={node.losses} width={80} />
-        <span className={`text-sm font-bold w-12 text-right ${scoreColor(node.score_rate)}`}>
+        <span className={`[grid-area:cpl] text-sm font-medium whitespace-nowrap ${cplColorClass(node.avg_cp_loss, hasCpl)}`}>
+          {hasCpl && `${node.avg_cp_loss.toFixed(0)} CPL`}
+        </span>
+        <span className="[grid-area:wdl] min-w-0">
+          <WdlBar wins={node.wins} draws={node.draws} losses={node.losses} width="fill" />
+        </span>
+        <span className={`[grid-area:score] text-sm font-bold text-right whitespace-nowrap ${scoreColor(node.score_rate)}`}>
           {Math.round(node.score_rate * 100)}%
         </span>
       </button>
       {selected && (
         <div
-          className="flex flex-wrap items-start gap-4 rounded border px-3 py-3 mt-1"
-          style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', marginLeft: 20 }}
+          className="flex flex-wrap items-start gap-4 rounded border px-3 py-3 mt-1 ml-3 sm:ml-5"
+          style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
         >
-          <div style={{ width: 200, height: 200 }}>
+          <div className="w-50 max-w-full aspect-square shrink-0">
             <Chessboard options={{
               position: `${node.fen_key} 0 1`,
               boardOrientation: orientation,
               allowDragging: false,
             }} />
           </div>
-          <div className="text-sm space-y-2" style={{ color: 'var(--text-secondary)' }}>
+          <div className="text-sm space-y-2 min-w-0 flex-1 basis-64 max-w-2xl" style={{ color: 'var(--text-secondary)' }}>
             <p>
               After <span className="font-mono">{node.san}</span>: {node.visit_count} games on
               this line, scored {Math.round(node.score_rate * 100)}%.

@@ -2,7 +2,7 @@
 
     python scripts/screenshots.py <database.db> [--out DIR] [--player NAME]
         [--widths 400,768,1280,1920,2560] [--themes dark] [--only SLUGS]
-        [--engine working|missing] [--mock-job] [--mock-update]
+        [--engine working|missing] [--mock-job] [--mock-update] [--states]
 
 Starts the backend with the built frontend (``frontend/dist``; run ``npm run
 build`` first) on a free port, photographs every page with headless
@@ -91,6 +91,15 @@ Nothing real is touched:
   outside closes it. The outcome is in the report; the picture shows the
   menu open.
 
+* State pages (``state-...``, with ``--states`` or by name in ``--only``)
+  show what is not a page's default: an expanded row, an open block, a
+  tooltip, a variation on the board, a hint, a solved puzzle, a started
+  Today's 10 and its summary. The frame page carries out each page's
+  ``steps`` (see ``STEPS_HELP``) before the picture; the report lists every
+  step and whether it worked, and a shot whose steps did not finish is
+  rejected. These steps write to the database copy (a started set stays
+  started for the following widths), never to the original.
+
 Not photographed: ``/`` (redirects to the dashboard of the stored player)
 and ``/players/:id/opening-stats`` (an old address that redirects to the
 openings list).
@@ -169,14 +178,27 @@ class Page:
     fold: bool = False
     # A scripted check run by the frame page (see FRAME_SCRIPT).
     probe: str = ""
+    # Steps the frame page carries out before the picture (STEPS_HELP), to
+    # show a state that is not the page's default: an expanded row, an open
+    # block, a started set. Such a page is a "state" and is only
+    # photographed with --states or when --only names it.
+    steps: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def state(self) -> bool:
+        """A state page (``state-...``): photographed only with --states or
+        when --only names it."""
+        return self.slug.startswith("state-")
 
 
 # Every route of frontend/src/App.tsx. A new page is one line here.
 PAGES: tuple[Page, ...] = (
     Page("dashboard", "/players/{player}", "{username}"),
     Page("games", "/players/{player}/games", "Games"),
+    # fold: below 1024 the board's size and the move list's box follow the
+    # window height, which a full-length picture stretches.
     Page("game", "/games/{game}?ply=first-error", "Move classifications", window_from=1024,
-         needs_game=True),
+         needs_game=True, fold=True),
     Page("openings-list", "/players/{player}/openings?view=list", "Openings"),
     Page("openings-tree", "/players/{player}/openings?view=tree", "Openings"),
     Page("phases", "/players/{player}/phases", "Phase Performance"),
@@ -193,7 +215,77 @@ PAGES: tuple[Page, ...] = (
     Page("import", "/import", "Analyze your chess.com or Lichess games", window_from=0),
     Page("not-found", "/this-page-does-not-exist", "Page not found", window_from=0),
     Page("menu", "/players/{player}", "{username}", window_from=0, probe="menu"),
+    # States (--states): not the default look of a page.
+    Page("state-openings-row", "/players/{player}/openings?view=list", "Openings", steps=(
+        {"click": "main button[aria-expanded='false']"},
+    )),
+    Page("state-games-filters", "/players/{player}/games", "Games", steps=(
+        {"click": "main button[aria-expanded='false']", "text": ["More filters", "Advanced",
+                                                                 "Filters"], "optional": True},
+        {"click": "main button[aria-haspopup], main button[aria-expanded='false']",
+         "text": ["Time"], "optional": True},
+    )),
+    Page("state-game-variation", "/games/{game}?ply=first-error", "Move classifications",
+         window_from=1024, needs_game=True, steps=(
+             # A move of the side to move, played on the board, opens a variation.
+             {"click_move": True},
+         )),
+    Page("state-tooltip", "/players/{player}", "{username}", window_from=0, steps=(
+        {"focus": "main button[aria-expanded]", "info": True, "last": True},
+    )),
+    # With --engine missing: the progress card's engine problem folded to its line.
+    Page("state-engine-folded", "/players/{player}", "{username}", window_from=0, steps=(
+        {"click": "section button[aria-expanded='true']",
+         "text": ["Details of the engine problem"], "optional": True},
+    )),
+    Page("state-tactics-motif", "/players/{player}/tactics?motif=fork", "Tactical Patterns"),
+    Page("state-ratings-bucket", "/players/{player}/ratings", "Performance by Rating", steps=(
+        {"click": "main button[aria-expanded='false']"},
+    )),
+    Page("state-endgames-bucket", "/players/{player}/endgames", "Endgame Conversion", steps=(
+        {"click": "main button[aria-pressed='false']", "text": [" vs "]},
+    )),
+    # Two levels deeper than the default: the indent and the narrow row.
+    Page("state-openings-tree-deep", "/players/{player}/openings?view=tree", "Openings", steps=(
+        {"click": "main button[aria-expanded='false']"},
+        {"click": "main button[aria-expanded='false']"},
+    )),
+    Page("state-games-result-menu", "/players/{player}/games", "Games", steps=(
+        {"click": "main button", "text": ["Result"]},
+    )),
+    Page("state-recommendation-open", "/players/{player}/recommendations",
+         "What should you train?", steps=(
+             {"click": "main button[aria-expanded='false']"},
+             {"click": "main details:not([open]) > summary", "optional": True},
+         )),
+    Page("state-settings-advanced", "/settings", "Settings", steps=(
+        {"click": "main details:not([open]) > summary", "all": True},
+    )),
+    Page("state-practice-hint", "/players/{player}/practice?mode=free", "Practice", fold=True,
+         steps=({"click": "main button", "text": ["Hint"]},)),
+    Page("state-practice-solved", "/players/{player}/practice?mode=free", "Practice", fold=True,
+         steps=({"click": "main button", "text": ["Show solution"]},)),
+    Page("state-practice-started", "/players/{player}/practice?mode=today", "Practice",
+         fold=True, steps=(
+             {"click": "main button", "text": ["Start today's"], "optional": True, "after": 1500},
+         )),
+    Page("state-practice-summary", "/players/{player}/practice?mode=today", "Practice",
+         steps=(
+             {"click": "main button", "text": ["Start today's"], "optional": True, "after": 1500},
+             *({"click": "main button", "text": ["Skip"], "optional": True, "after": 700},)
+             * 10,
+         )),
 )
+
+STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
+  {"click": CSS, "text": [..], "all": bool, "last": bool}: click the first (or last, or
+      every) visible element matching CSS whose text contains one of "text";
+  {"focus": CSS, ...}: focus it instead (opens a tooltip);
+  {"click_move": true}: click pieces until one shows legal targets (GameReview's
+      click-to-move marks), then the first target: opens a variation;
+  "info": true: the step is for an InfoTip "i" button (other steps never take one);
+  common keys: "optional" (a missing element is not a failure), "after" (ms to wait
+      afterwards, default 500). A step waits up to 4 s for its element."""
 
 # Shown while a page or the app is not ready yet (pages, StartupScreen).
 NOT_READY = (
@@ -320,11 +412,85 @@ function offenders(d, w) {
   return { count: bad.length, roots: roots };
 }
 
+function visible(el) { return !!el && el.getClientRects().length > 0; }
+
+// The steps of a state page (STEPS in Python's Page.steps).
+function runSteps(d, w) {
+  probe = { state: 'running', steps: [] };
+  var i = 0;
+  function log(name, ok, info) { probe.steps.push({ step: name, ok: ok, info: info || '' }); }
+  function textOf(el) { return (el.textContent || '').replace(/\s+/g, ' ').trim(); }
+  function find(s) {
+    var all = Array.prototype.slice.call(d.querySelectorAll(s.click || s.focus));
+    all = all.filter(visible);
+    // The "i" buttons of InfoTip also report aria-expanded: only a step
+    // that asks for them ("info": true) gets them.
+    all = all.filter(function (el) { return (textOf(el) === 'i') === !!s.info; });
+    if (s.text) all = all.filter(function (el) {
+      var t = textOf(el) + ' ' + (el.getAttribute('aria-label') || '');
+      return s.text.some(function (x) { return t.indexOf(x) >= 0; });
+    });
+    return all;
+  }
+  function clickMove(done) {
+    // GameReview marks the legal targets of a selected piece (a dot or a
+    // ring in the square's style); click pieces until one shows targets,
+    // then click the first target.
+    var squares = Array.prototype.slice.call(d.querySelectorAll('[data-square]'));
+    var pieces = squares.filter(function (sq) { return sq.querySelector('svg, img'); });
+    var k = 0;
+    function target() {
+      for (var t = 0; t < squares.length; t++) {
+        var st = squares[t].getAttribute('style') || '';
+        var inner = squares[t].innerHTML;
+        if (/radial-gradient|inset 0px 0px 0px 4px/.test(st + inner)) return squares[t];
+      }
+      return null;
+    }
+    (function attempt() {
+      if (k >= pieces.length) { log('move on the board', false, 'no piece showed a target'); done(); return; }
+      var from = pieces[k++];
+      from.click();
+      setTimeout(function () {
+        var to = target();
+        if (!to) { from.click(); setTimeout(attempt, 100); return; }
+        to.click();
+        log('move on the board', true, from.getAttribute('data-square') + '-' + to.getAttribute('data-square'));
+        done();
+      }, 250);
+    })();
+  }
+  function run() {
+    if (i >= STEPS.length) { probe.state = 'done'; return; }
+    var s = STEPS[i++];
+    var name = s.click_move ? 'move on the board' : (s.click ? 'click ' : 'focus ') + (s.click || s.focus)
+      + (s.text ? ' "' + s.text.join('|') + '"' : '');
+    if (s.wait) { setTimeout(run, s.wait); return; }
+    if (s.click_move) { clickMove(function () { setTimeout(run, s.after || 500); }); return; }
+    var waited = 0;
+    (function look() {
+      var els = find(s);
+      if (!els.length) {
+        if (waited < 4000) { waited += 200; setTimeout(look, 200); return; }
+        log(name, !!s.optional, s.optional ? 'not there (optional)' : 'not found');
+        if (s.optional) { setTimeout(run, 0); } else { probe.state = 'failed'; }
+        return;
+      }
+      var targets = s.all ? els : [s.last ? els[els.length - 1] : els[0]];
+      targets.forEach(function (el) {
+        if (s.focus) { el.focus(); } else { el.click(); }
+      });
+      log(name, true, targets.length + 'x: ' + textOf(targets[0]).slice(0, 40));
+      setTimeout(run, s.after || 500);
+    })();
+  }
+  run();
+}
+
 function runMenuProbe(d, w) {
   probe = { state: 'running', steps: [] };
   var btn = d.querySelector('nav button[aria-controls][aria-expanded]');
   function step(name, ok, extra) { probe.steps.push({ step: name, ok: ok, info: extra || '' }); }
-  function visible(el) { return !!el && el.getClientRects().length > 0; }
   if (!btn || !visible(btn)) { probe.state = 'no menu button at this width'; return; }
   var menuId = btn.getAttribute('aria-controls');
   function menu() { return menuId ? d.getElementById(menuId) : null; }
@@ -374,9 +540,11 @@ function snap() {
       r.height = h;
     }
     r.overflow = offenders(d, w);
-    if (PROBE === 'menu' && !probe && r.href.indexOf('/__screenshots/') !== 0
+    if (PROBE && !probe && r.href.indexOf('/__screenshots/') !== 0
         && d.querySelector('nav') && main && main.textContent.length > 200) {
-      setTimeout(function () { runMenuProbe(d, w); }, 1500);
+      setTimeout(function () {
+        if (PROBE === 'menu') runMenuProbe(d, w); else runSteps(d, w);
+      }, 1500);
       probe = { state: 'waiting' };
     }
     r.probe = probe;
@@ -398,8 +566,13 @@ def _frame_page(query: str) -> tuple[int, bytes]:
     launch = q.get("launch", "")
     if not launch.startswith(LAUNCH_PATH + "?"):
         return 400, b"bad frame request"
+    try:
+        steps = json.loads(q.get("steps") or "[]")
+    except ValueError:
+        return 400, b"bad frame request"
     config = (f"var W = {width}, H = {height}, FULL = {'true' if q.get('full') == '1' else 'false'}, "
-              f"PROBE = {json.dumps(q.get('probe', ''))};")
+              f"PROBE = {json.dumps(q.get('probe', ''))}, "
+              f"STEPS = {json.dumps(steps).replace('<', chr(92) + 'u003c')};")
     page = (
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>frame</title>"
         "<style>html,body{margin:0;padding:0;background:#000}"
@@ -816,14 +989,14 @@ def describe_overflow(snap: dict[str, Any]) -> str:
     return "\n      ".join(parts)
 
 
-def describe_probe(probe: Any) -> str:
+def describe_probe(probe: Any, kind: str = "menu check") -> str:
     if not isinstance(probe, dict):
-        return "the menu check did not run"
+        return f"the {kind} did not run"
     steps = probe.get("steps") or []
-    text = f"menu check: {probe.get('state')}"
+    text = f"{kind}: {probe.get('state')}"
     for s in steps:
         text += f"; {s['step']}: {'ok' if s['ok'] else 'FAILED'}"
-        if s.get("info") and not s["ok"]:
+        if s.get("info") and (not s["ok"] or kind == "steps"):
             text += f" ({s['info']})"
     return text
 
@@ -866,9 +1039,12 @@ def take(edge: Path, profile: Path, shot: Shot, url: str, raw_png: Path,
             if snap.get("innerWidth") != shot.width:
                 shot.problems.append(f"the app was laid out {snap.get('innerWidth')} px wide, "
                                      f"not {shot.width}")
-            if shot.page.probe and (snap.get("probe") or {}).get("state") in (None, "waiting",
-                                                                               "running"):
+            state = (snap.get("probe") or {}).get("state")
+            if shot.page.probe and state in (None, "waiting", "running"):
                 shot.problems.append("the menu check did not finish")
+            if shot.page.steps and state != "done":
+                shot.problems.append(f"the steps did not finish ({state or 'not started'}): "
+                                     + describe_probe(snap.get("probe"), "steps"))
         if not raw_png.is_file():
             shot.problems.append(f"Edge wrote no screenshot (exit {result.returncode})")
         if not shot.problems:
@@ -972,9 +1148,9 @@ def write_report(run: Run, backend_seen: list[str], edge_seen: list[str],
     probes = [s for s in run.shots if s.probe]
     if probes:
         lines.append("")
-        lines.append("Navigation menu:")
+        lines.append("Navigation menu and the steps of state pages:")
         for s in probes:
-            lines.append(f"  {s.theme:5} {s.width:5}  {s.probe}")
+            lines.append(f"  {s.page.slug:23} {s.theme:5} {s.width:5}  {s.probe}")
     lines.append("")
     lines.append(f"Skipped pages: {len(run.skipped)}")
     lines += [f"  {x}" for x in run.skipped]
@@ -1035,7 +1211,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT,
                         help=f"output folder (default: {DEFAULT_OUT})")
     parser.add_argument("--player", help="username to show (default: the most recent player)")
-    parser.add_argument("--only", help="comma-separated page slugs (default: all)")
+    parser.add_argument("--only", help="comma-separated page slugs (default: all pages, "
+                                       "without the states)")
+    parser.add_argument("--states", action="store_true",
+                        help="also photograph the state pages (state-...: an expanded row, an "
+                             "open block, a started set; they change the database copy)")
     parser.add_argument("--widths", default=DEFAULT_WIDTHS,
                         help=f"comma-separated W or WxH (default: {DEFAULT_WIDTHS})")
     parser.add_argument("--themes", default=",".join(THEMES),
@@ -1072,7 +1252,7 @@ def main(argv: list[str]) -> int:
     edge = edge_headless.find_edge()
     if edge is None:
         parser.error("Microsoft Edge (msedge.exe) was not found")
-    pages = PAGES
+    pages = tuple(p for p in PAGES if args.states or not p.state)
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
         unknown = wanted - {p.slug for p in PAGES}
@@ -1175,7 +1355,8 @@ def main(argv: list[str]) -> int:
                         })
                         url = base + FRAME_PATH + "?" + urllib.parse.urlencode({
                             "w": width, "h": height, "full": "1" if is_full else "0",
-                            "probe": page.probe, "launch": launch,
+                            "probe": page.probe or ("steps" if page.steps else ""),
+                            "steps": json.dumps(list(page.steps)), "launch": launch,
                         })
                         name = f"{index:02d}-{page.slug}-{theme}-{width}{suffix}.png"
                         shot = Shot(file=name, page=page, theme=theme, width=width,
@@ -1187,6 +1368,8 @@ def main(argv: list[str]) -> int:
                             shot.overflow = describe_overflow(snap)
                             if page.probe:
                                 shot.probe = describe_probe(snap.get("probe"))
+                            elif page.steps:
+                                shot.probe = describe_probe(snap.get("probe"), "steps")
                         if raw_png.is_file():
                             data = raw_png.read_bytes()
                             pw, _ = png_size(data)

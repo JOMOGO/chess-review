@@ -608,7 +608,7 @@ function ThisPc({ data }: { data: AppSettings }) {
         )}
       </div>
 
-      <dl className="py-3 border-t grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm" style={{ borderColor: 'var(--border)' }}>
+      <dl className="py-3 border-t grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm" style={{ borderColor: 'var(--border)' }}>
         <dt style={{ color: 'var(--text-secondary)' }}>Logical cores</dt>
         <dd style={{ color: 'var(--text-primary)' }}>{data.cpu_count}</dd>
         <dt style={{ color: 'var(--text-secondary)' }}>Memory</dt>

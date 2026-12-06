@@ -57,11 +57,11 @@ export default function AccuracyTrend() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         ♛ Accuracy Trend
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         Your accuracy over time. Higher is better. The line shows a 20-game rolling average.
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -104,9 +104,11 @@ export default function AccuracyTrend() {
             <StatCard label="Games" value={data.length} info="Games analyzed in this range." />
           </div>
 
+          {/* Taller on a large screen, so the line keeps its proportions as
+              the chart gets wider. */}
           <div
-            className="rounded-lg p-4 border"
-            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 400 }}
+            className="rounded-lg p-4 border h-[400px] 2xl:h-[480px] 3xl:h-[560px]"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
           >
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={withRolling}>

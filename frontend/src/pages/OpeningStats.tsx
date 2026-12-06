@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -15,14 +15,37 @@ import { colorIcon } from '../lib/format'
 import WdlBar from '../components/WdlBar'
 import GameRow from '../components/GameRow'
 import SegmentedControl from '../components/SegmentedControl'
+import FilterGroup from '../components/FilterGroup'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { gameHref, useFromHere } from '../lib/gameLinks'
 import { usePlayerProvider } from '../lib/usePlayerData'
 import { providerName } from '../lib/provider'
 
-const MAX_LABEL_CHARS = 30
 const CHART_TOP_N = 12
+
+/** Width of the chart's label column for a chart `w` px wide: 220 px (the
+ * width it always had) from about 730 px up to 1220 px, narrower on a narrow
+ * window so the bars keep room, wider on a wide one. */
+function chartLabelWidth(w: number): number {
+  if (w <= 0) return 220
+  return Math.round(Math.max(130, Math.min(0.3 * w, Math.max(220, 0.18 * w), 330)))
+}
+
+/** A label column narrower than this wraps its labels over two lines (on a
+ * narrow window), with more height per bar. */
+const TWO_LINE_LABEL_BELOW = 200
+
+/** Characters of an opening name for a label column: one line from 200 px
+ * (30 at 220 px); about 30 over two lines in a narrower one. */
+function chartLabelChars(labelWidth: number): number {
+  return labelWidth < TWO_LINE_LABEL_BELOW ? 30 : Math.floor(labelWidth / 7.3)
+}
+
+/** Height per bar: 32 px for a one-line label, 40 px for a two-line one. */
+function chartRowHeight(labelWidth: number): number {
+  return labelWidth < TWO_LINE_LABEL_BELOW ? 40 : 32
+}
 const GROUP_STORAGE_KEY = 'openingStats.groupMode'
 
 // Mirrors the Move Tree's "min games per branch" control. Default 2 so rare
@@ -76,17 +99,17 @@ function aggregate(items: OpeningStat[]): Aggregate {
  * has one (e.g. games that ended before your first move). */
 function Cpl({ value }: { value: number | null }) {
   return value == null ? (
-    <span style={{ color: 'var(--text-muted)' }} title="No analysed move of yours in these games">
+    <span className="whitespace-nowrap" style={{ color: 'var(--text-muted)' }} title="No analysed move of yours in these games">
       – CPL
     </span>
   ) : (
-    <span style={{ color: 'var(--text-muted)' }}>{value.toFixed(1)} CPL</span>
+    <span className="whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>{value.toFixed(1)} CPL</span>
   )
 }
 
 function AvgOpp({ rating }: { rating: number | null }) {
   return (
-    <span className="w-20 text-right" style={{ color: 'var(--text-muted)' }} title="Average opponent rating">
+    <span className="whitespace-nowrap @4xl:w-24 @4xl:text-right" style={{ color: 'var(--text-muted)' }} title="Average opponent rating">
       {rating == null ? '–' : `avg opp ${Math.round(rating)}`}
     </span>
   )
@@ -99,7 +122,7 @@ const FORM_COLOR = { up: 'var(--success)', down: 'var(--text-danger)', flat: 'va
 /** Recent form of one (unmerged) opening: the last 5 games against its overall score. */
 function RecentFormArrow({ opening }: { opening: OpeningStat }) {
   const f = opening.recent_form
-  if (!f) return <span className="w-4" />
+  if (!f) return <span className="hidden @4xl:block w-4" />
   const points = Number.isInteger(f.points) ? String(f.points) : f.points.toFixed(1)
   const text =
     `Last ${f.games} games: ${points}/${f.games} (${Math.round(f.score_rate * 100)}%) vs ` +
@@ -205,6 +228,9 @@ export default function OpeningStats({
   }
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [minGames, setMinGames] = useState<MinGames>(2)
+  // The chart's width, measured by its ResponsiveContainer: the label column
+  // follows it (narrow window: short labels; wide window: longer ones).
+  const [chartWidth, setChartWidth] = useState(0)
   const [groupMode, setGroupMode] = useState<GroupMode>(() => {
     const stored = localStorage.getItem(GROUP_STORAGE_KEY)
     return (stored === 'eco' || stored === 'name' || stored === 'flat') ? stored : 'flat'
@@ -237,13 +263,15 @@ export default function OpeningStats({
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
 
+  const labelWidth = chartLabelWidth(chartWidth)
+  const labelChars = chartLabelChars(labelWidth)
   const chartData = sorted.slice(0, CHART_TOP_N).map((o) => ({
     ...o,
-    label: `${truncate(o.opening_name, MAX_LABEL_CHARS)} ${colorIcon(o.color)}`,
+    label: `${truncate(o.opening_name, labelChars)} ${colorIcon(o.color)}`,
     barLabel: `${o.games}g · ${Math.round(o.score_rate * 100)}%`,
   }))
 
-  const chartHeight = Math.max(240, chartData.length * 32 + 40)
+  const chartHeight = Math.max(240, chartData.length * chartRowHeight(labelWidth) + 40)
 
   const toggleGroup = (key: string) => {
     setExpandedGroups((prev) => {
@@ -256,21 +284,18 @@ export default function OpeningStats({
 
   return (
     <>
-      <div className="flex items-center gap-3 mb-4 flex-wrap">
-        <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Group
-        </span>
-        <GroupToggle value={groupMode} onChange={setGroupMode} />
-
-        <span className="text-xs uppercase tracking-wide ml-3" style={{ color: 'var(--text-muted)' }}>
-          Min games per branch
-        </span>
-        <SegmentedControl
-          label="Min games per branch"
-          value={minGames}
-          onChange={setMinGames}
-          options={MIN_GAMES_OPTIONS.map((n) => ({ value: n, label: n }))}
-        />
+      <div className="filter-row mb-4">
+        <FilterGroup label="Group">
+          <GroupToggle value={groupMode} onChange={setGroupMode} />
+        </FilterGroup>
+        <FilterGroup label="Min games per branch">
+          <SegmentedControl
+            label="Min games per branch"
+            value={minGames}
+            onChange={setMinGames}
+            options={MIN_GAMES_OPTIONS.map((n) => ({ value: n, label: n }))}
+          />
+        </FilterGroup>
       </div>
 
       {sorted.length === 0 ? (
@@ -289,7 +314,7 @@ export default function OpeningStats({
           height: chartHeight,
         }}
       >
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer width="100%" height="100%" onResize={(w) => setChartWidth(w)}>
           <BarChart
             data={chartData}
             layout="vertical"
@@ -304,7 +329,7 @@ export default function OpeningStats({
             <YAxis
               type="category"
               dataKey="label"
-              width={220}
+              width={labelWidth}
               tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
               interval={0}
             />
@@ -408,6 +433,62 @@ function GroupToggle({ value, onChange }: { value: GroupMode; onChange: (v: Grou
   )
 }
 
+/**
+ * The button of an opening or group row. Its card is a container (`@container`):
+ * from 56rem of card width the name, the numbers and the arrow share one line,
+ * the numbers in fixed columns so they line up from row to row; narrower, the
+ * numbers go on a line of their own under the name (see RowStats).
+ */
+const ROW_BUTTON_CLASS =
+  'w-full p-3 text-left hover:opacity-90 grid items-center gap-x-4 gap-y-1.5 '
+  + 'grid-cols-[minmax(0,1fr)_auto] @4xl:grid-cols-[minmax(0,1fr)_auto_auto]'
+
+/** The numbers of a row. `form` and `lastPlayed` only for a single opening. */
+function RowStats({
+  stats,
+  form,
+  lastPlayed,
+}: {
+  stats: Aggregate
+  form?: ReactNode
+  lastPlayed?: string | null
+}) {
+  return (
+    <div
+      className="col-span-2 row-start-2 @4xl:col-span-1 @4xl:col-start-2 @4xl:row-start-1
+        flex flex-wrap @4xl:flex-nowrap items-center gap-x-4 gap-y-1 text-sm min-w-0"
+    >
+      <span className="whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>{stats.games} games</span>
+      <Cpl value={stats.avg_cpl} />
+      <AvgOpp rating={stats.avg_opponent_rating} />
+      {/* Bar, score, form and date: a full line of their own in the
+          narrowest row (the bar takes the free width); from 36rem they follow
+          the numbers with a 100 px bar; from 56rem fixed columns. */}
+      <div className="flex items-center gap-4 w-full @xl:w-auto">
+        <div className="flex-1 min-w-16 @xl:flex-none @xl:w-25 @7xl:w-40">
+          <WdlBar wins={stats.wins} draws={stats.draws} losses={stats.losses} width="fill" />
+        </div>
+        <span className={`font-bold whitespace-nowrap text-right @4xl:w-12 ${scoreColor(stats.score_rate)}`}>
+          {Math.round(stats.score_rate * 100)}%
+        </span>
+        {form !== undefined ? (
+          <>
+            {form}
+            <span className="text-xs whitespace-nowrap text-right @4xl:w-16" style={{ color: 'var(--text-muted)' }}>
+              {relativeDate(lastPlayed ?? null)}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="hidden @4xl:block w-4" />
+            <span className="hidden @4xl:block w-16" />
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function OpeningRow({
   opening,
   isOpen,
@@ -425,7 +506,7 @@ function OpeningRow({
 }) {
   return (
     <div
-      className="rounded-lg border"
+      className="@container rounded-lg border"
       style={{
         background: 'var(--bg-card)',
         borderColor: 'var(--border)',
@@ -436,40 +517,36 @@ function OpeningRow({
         type="button"
         onClick={onToggle}
         aria-expanded={isOpen}
-        className="w-full p-3 flex items-center justify-between text-left hover:opacity-90"
+        className={ROW_BUTTON_CLASS}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-lg" aria-hidden>{colorIcon(opening.color)}</span>
+        <div className="col-start-1 row-start-1 flex items-center gap-2 min-w-0">
+          <span className="text-lg shrink-0" aria-hidden>{colorIcon(opening.color)}</span>
           <div className="min-w-0">
-            <span className="text-sm truncate" style={{ color: 'var(--text-primary)' }}>
+            <span className="text-sm" style={{ color: 'var(--text-primary)' }}>
               {opening.opening_name}
             </span>
-            <span className="text-xs ml-2" style={{ color: 'var(--text-secondary)' }}>
+            <span className="text-xs ml-2 whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
               as {opening.color === 'white' ? 'White' : 'Black'}
             </span>
             {opening.eco && (
-              <span className="text-xs ml-2" style={{ color: 'var(--text-muted)' }}>
+              <span className="text-xs ml-2 whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
                 {opening.eco}
               </span>
             )}
           </div>
         </div>
-        <div className="flex items-center gap-4 text-sm">
-          <span style={{ color: 'var(--text-muted)' }}>{opening.games} games</span>
-          <Cpl value={opening.avg_cpl} />
-          <AvgOpp rating={opening.avg_opponent_rating} />
-          <WdlBar wins={opening.wins} draws={opening.draws} losses={opening.losses} />
-          <span className={`font-bold w-12 text-right ${scoreColor(opening.score_rate)}`}>
-            {Math.round(opening.score_rate * 100)}%
-          </span>
-          <RecentFormArrow opening={opening} />
-          <span className="text-xs w-16 text-right" style={{ color: 'var(--text-muted)' }}>
-            {relativeDate(opening.last_played_at)}
-          </span>
-          <span className="w-5 text-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
-            {isOpen ? '▴' : '▾'}
-          </span>
-        </div>
+        <RowStats
+          stats={opening}
+          form={<RecentFormArrow opening={opening} />}
+          lastPlayed={opening.last_played_at}
+        />
+        <span
+          className="col-start-2 row-start-1 @4xl:col-start-3 w-5 text-center"
+          style={{ color: 'var(--text-muted)' }}
+          aria-hidden
+        >
+          {isOpen ? '▴' : '▾'}
+        </span>
       </button>
       {isOpen && (
         <OpeningGames
@@ -518,39 +595,33 @@ function GroupBlock({
 
   return (
     <div
-      className="rounded-lg border"
+      className="@container rounded-lg border"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={isOpen}
-        className="w-full p-3 flex items-center justify-between text-left hover:opacity-90"
+        className={ROW_BUTTON_CLASS}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="w-5 text-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
+        <div className="col-span-2 @4xl:col-span-1 row-start-1 flex items-center gap-2 min-w-0">
+          <span className="w-5 shrink-0 text-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
             {isOpen ? '▾' : '▸'}
           </span>
-          <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-            {label}
-          </span>
-          <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            ({items.length} openings)
+          <span className="min-w-0">
+            <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+              {label}
+            </span>
+            <span className="text-xs ml-2 whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
+              ({items.length} openings)
+            </span>
           </span>
         </div>
-        <div className="flex items-center gap-4 text-sm">
-          <span style={{ color: 'var(--text-muted)' }}>{agg.games} games</span>
-          <Cpl value={agg.avg_cpl} />
-          <AvgOpp rating={agg.avg_opponent_rating} />
-          <WdlBar wins={agg.wins} draws={agg.draws} losses={agg.losses} />
-          <span className={`font-bold w-12 text-right ${scoreColor(agg.score_rate)}`}>
-            {Math.round(agg.score_rate * 100)}%
-          </span>
-          {/* No recent-form arrow on a merged group: it describes one opening. */}
-          <span className="w-4" />
-          <span className="w-16" />
-          <span className="w-5" />
-        </div>
+        {/* No recent-form arrow or date on a merged group: they describe one
+            opening. */}
+        <RowStats stats={agg} />
+        {/* Keeps the columns in line with the rows' open/close arrow. */}
+        <span className="hidden @4xl:block @4xl:col-start-3 @4xl:row-start-1 w-5" />
       </button>
       {isOpen && (
         <div className="px-2 pb-2 space-y-1.5 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
@@ -645,7 +716,8 @@ function OpeningGames({
                 <span style={{ color: 'var(--text-muted)' }}>
                   {g.accuracy.toFixed(1)}% acc
                 </span>
-                <span style={{ color: 'var(--text-muted)' }}>
+                {/* Below 640 px the one-line row keeps room for the names. */}
+                <span className="hidden sm:inline" style={{ color: 'var(--text-muted)' }}>
                   {g.avg_cpl.toFixed(1)} CPL
                 </span>
               </>

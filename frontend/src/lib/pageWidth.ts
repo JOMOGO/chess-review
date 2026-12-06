@@ -10,8 +10,9 @@ import { createContext, useContext, useLayoutEffect } from 'react'
  * - `wide`: a data page that uses a large screen: content up to 112.5rem
  *   (1800 px).
  *
- * The navigation bar takes the same frame as the page below it, so the two
- * line up. App.tsx owns the state; a page only calls `usePageWidth`.
+ * The navigation bar always takes the wide frame, so it stays in place when
+ * the user moves between pages of different widths. App.tsx owns the state;
+ * a page only calls `usePageWidth`.
  */
 export type PageWidth = 'read' | 'normal' | 'wide'
 
@@ -35,8 +36,8 @@ export function usePageWidth(width: PageWidth): void {
   }, [width, setWidth])
 }
 
-/** The classes of the frame (max width, centring, side gutters) for the
- * navigation bar and <main>. */
+/** The classes of the frame (max width, centring, side gutters) for <main>
+ * (the page's width) and the navigation bar (always `wide`). */
 export function pageFrameClass(width: PageWidth): string {
   return width === 'wide' ? 'page-frame page-frame-wide' : 'page-frame page-frame-normal'
 }

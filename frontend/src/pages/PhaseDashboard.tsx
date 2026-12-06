@@ -14,6 +14,7 @@ import { CPL_EXPLANATION } from '../lib/explanations'
 import { beforeMove, gameHref, practiceHref } from '../lib/gameLinks'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
+import { usePageWidth } from '../lib/pageWidth'
 
 const PHASE_DESCRIPTIONS: Record<string, string> = {
   opening:
@@ -53,6 +54,8 @@ export default function PhaseDashboard() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
+  // Three columns of worst moves: on a wide screen each gets more room.
+  usePageWidth('wide')
 
   const query = useQuery({
     queryKey: ['phasePerformance', id, range, timeClass],
@@ -71,12 +74,12 @@ export default function PhaseDashboard() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Phase Performance
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         How you perform in the opening, middlegame, and endgame &mdash; and how
         you stack up against the opponents you face there.
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -95,7 +98,9 @@ export default function PhaseDashboard() {
           another tempo.
         </AnalysisEmpty>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-start">
+        // One phase per row below lg (at 768 three columns were too narrow
+        // for a move and its opening); three side by side from lg.
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-start">
           {data.map((d) => (
             <PhaseColumn
               key={d.phase}
@@ -179,7 +184,7 @@ function PhaseColumn({
 
       {/* Worst moves — always-visible. Each item is a two-line compact card
           so several fit per column without horizontal overflow. */}
-      <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+      <div className="@container border-t pt-3" style={{ borderColor: 'var(--border)' }}>
         <div className="flex items-center justify-between mb-2">
           <span className="text-xs uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
             Worst moves
@@ -206,7 +211,9 @@ function PhaseColumn({
             No mistakes worse than inaccuracy in this range.
           </p>
         ) : (
-          <div className="space-y-1.5">
+          // Two columns of moves when the phase has a full row to itself
+          // (a container query: one column inside the three-column layout).
+          <div className="grid grid-cols-1 gap-1.5 @2xl:grid-cols-2">
             {examples.map((ex) => (
               <ExampleCard
                 key={ex.move_id}

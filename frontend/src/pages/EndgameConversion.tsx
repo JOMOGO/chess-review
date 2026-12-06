@@ -16,6 +16,8 @@ import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { colorIcon, formatDate } from '../lib/format'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
+import { usePageWidth } from '../lib/pageWidth'
+import { useMinWidth } from '../lib/useMinWidth'
 
 function bucketLabel(bucket: string): string {
   // KRPvKR -> "K+R+P vs K+R" for readability
@@ -54,6 +56,11 @@ export default function EndgameConversion() {
     setParams(next, { replace: true })
   }
   const from = useFromHere()
+  // Up to six columns of endgame cards on a wide screen.
+  usePageWidth('wide')
+  // Below lg the bars lie down: one row per endgame with its name beside it,
+  // instead of thirty narrow columns whose names drop out.
+  const horizontalChart = !useMinWidth(1024)
 
   const summaryQuery = useQuery({
     queryKey: ['endgames', id, range, timeClass],
@@ -85,13 +92,13 @@ export default function EndgameConversion() {
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Endgame Conversion
       </h1>
-      <p className="mb-3" style={{ color: 'var(--text-secondary)' }}>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         When you reach a won endgame &mdash; eval &ge; +200cp for at least 4
         consecutive plies in the endgame phase &mdash; how often do you
         actually win it?
       </p>
 
-      <div className="flex items-center gap-3 mb-5 flex-wrap">
+      <div className="filter-row mb-5">
         <RangeTempoFilters
           range={range}
           onRangeChange={setRange}
@@ -151,12 +158,19 @@ export default function EndgameConversion() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-6">
+          {/* Auto-fill columns: two at 400 px, three at 1280 (as before),
+              four to five on a wide screen. The minimum steps up at lg so
+              the cards don't get narrower than at 1280. */}
+          <div className="card-grid gap-3 mb-6 [--card-min:10rem] md:[--card-min:14rem] lg:[--card-min:19.5rem]">
             {data.map((d) => (
+              // A column: the name at the top, the figures at the bottom,
+              // so a row of cards lines up when one name wraps.
               <button
                 key={d.bucket}
+                type="button"
+                aria-pressed={selected === d.bucket}
                 onClick={() => setSelected(selected === d.bucket ? null : d.bucket)}
-                className={`text-left rounded-lg p-4 border transition-colors ${
+                className={`flex flex-col items-start text-left rounded-lg p-4 border transition-colors ${
                   selected === d.bucket ? 'border-indigo-500' : 'hover:border-indigo-500'
                 }`}
                 style={{
@@ -164,65 +178,25 @@ export default function EndgameConversion() {
                   borderColor: selected === d.bucket ? '#6366f1' : 'var(--border)',
                 }}
               >
-                <p className="font-mono text-sm" style={{ color: 'var(--text-secondary)' }}>
+                <p className="font-mono text-sm max-w-full" style={{ color: 'var(--text-secondary)' }}>
                   {bucketLabel(d.bucket)}
                 </p>
-                <p
-                  className="text-2xl font-bold mt-0.5"
-                  style={{ color: conversionColor(d.conversion_rate) }}
-                >
-                  {Math.round(d.conversion_rate * 100)}%
-                </p>
-                <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                  {d.converted} / {d.reached} won
-                </p>
+                <div className="mt-auto pt-0.5">
+                  <p
+                    className="text-2xl font-bold"
+                    style={{ color: conversionColor(d.conversion_rate) }}
+                  >
+                    {Math.round(d.conversion_rate * 100)}%
+                  </p>
+                  <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                    {d.converted} / {d.reached} won
+                  </p>
+                </div>
               </button>
             ))}
           </div>
 
-          <div
-            className="rounded-lg p-4 border mb-6"
-            style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: 280 }}
-          >
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: 30 }}>
-                <XAxis
-                  dataKey="label"
-                  tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
-                  angle={-20}
-                  textAnchor="end"
-                  height={50}
-                />
-                <YAxis
-                  tick={{ fill: 'var(--chart-axis)' }}
-                  domain={[0, 100]}
-                  tickFormatter={(v) => `${v}%`}
-                />
-                <Tooltip
-                  contentStyle={{
-                    background: 'var(--tooltip-bg)',
-                    border: '1px solid var(--tooltip-border)',
-                    color: 'var(--text-primary)',
-                  }}
-                  cursor={{ fill: 'rgba(99, 102, 241, 0.1)' }}
-                  formatter={(v) => [`${v}%`, 'Converted']}
-                />
-                {/* A conversion of 0 keeps a sliver of a bar and a "0%"
-                    label, so it doesn't read as missing data. */}
-                <Bar dataKey="Conversion %" radius={[4, 4, 0, 0]} minPointSize={3}>
-                  {chartData.map((d) => (
-                    <Cell key={d.bucket} fill={d.fill} />
-                  ))}
-                  <LabelList
-                    dataKey="Conversion %"
-                    position="top"
-                    formatter={(v) => (Number(v) === 0 ? '0%' : '')}
-                    style={{ fill: 'var(--text-secondary)', fontSize: 11 }}
-                  />
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          <ConversionChart data={chartData} horizontal={horizontalChart} />
 
           {selected && (
             <div>
@@ -241,7 +215,8 @@ export default function EndgameConversion() {
               ) : (examplesQuery.data ?? []).length === 0 ? (
                 <p style={{ color: 'var(--text-muted)' }}>No examples in this range.</p>
               ) : (
-                <div className="space-y-1.5">
+                // Two columns of games on a wide screen.
+                <div className="grid grid-cols-1 gap-1.5 2xl:grid-cols-2">
                   {(examplesQuery.data ?? []).map((ex) => (
                     <Link
                       key={ex.reach_id}
@@ -250,8 +225,8 @@ export default function EndgameConversion() {
                       className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
                       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
                     >
-                      <div className="flex justify-between items-center">
-                        <div className="flex items-center gap-3">
+                      <div className="flex justify-between items-center gap-3">
+                        <div className="flex items-center gap-x-3 gap-y-1 flex-wrap min-w-0">
                           <span className="text-sm" style={{ color: 'var(--text-primary)' }}>
                             {colorIcon(ex.user_color)} ply {ex.entry_ply}
                           </span>
@@ -268,13 +243,13 @@ export default function EndgameConversion() {
                             </span>
                           )}
                         </div>
-                        <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                        <span className="text-xs shrink-0" style={{ color: 'var(--text-muted)' }}>
                           {ex.time_class}
                         </span>
                       </div>
-                      <div className="flex justify-between text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
-                        <span>{ex.opening_name ?? '?'}</span>
-                        <span>{formatDate(ex.played_at)}</span>
+                      <div className="flex justify-between gap-3 text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                        <span className="min-w-0">{ex.opening_name ?? '?'}</span>
+                        <span className="shrink-0 whitespace-nowrap">{formatDate(ex.played_at)}</span>
                       </div>
                     </Link>
                   ))}
@@ -284,6 +259,106 @@ export default function EndgameConversion() {
           )}
         </>
       )}
+    </div>
+  )
+}
+
+interface ChartRow {
+  label: string
+  bucket: string
+  'Conversion %': number
+  fill: string
+}
+
+/**
+ * Conversion per endgame. Upright bars on a large window; below lg
+ * (`horizontal`) one bar per row with the endgame's name beside it, the
+ * chart as tall as the rows need, so every name stays readable.
+ */
+function ConversionChart({ data, horizontal }: { data: ChartRow[]; horizontal: boolean }) {
+  const tooltip = (
+    <Tooltip
+      contentStyle={{
+        background: 'var(--tooltip-bg)',
+        border: '1px solid var(--tooltip-border)',
+        color: 'var(--text-primary)',
+      }}
+      cursor={{ fill: 'rgba(99, 102, 241, 0.1)' }}
+      formatter={(v) => [`${v}%`, 'Converted']}
+    />
+  )
+  const cells = data.map((d) => <Cell key={d.bucket} fill={d.fill} />)
+  // A conversion of 0 keeps a sliver of a bar and a "0%" label, so it
+  // doesn't read as missing data.
+  const zeroLabel = (position: 'top' | 'right') => (
+    <LabelList
+      dataKey="Conversion %"
+      position={position}
+      formatter={(v) => (Number(v) === 0 ? '0%' : '')}
+      style={{ fill: 'var(--text-secondary)', fontSize: 11 }}
+    />
+  )
+  const percentTicks = (v: number) => `${v}%`
+
+  if (horizontal) {
+    // 22 px per endgame plus room for the axis and the padding.
+    return (
+      <div
+        className="rounded-lg p-4 border mb-6"
+        style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', height: data.length * 22 + 64 }}
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={data} layout="vertical" margin={{ top: 0, right: 28, left: 0, bottom: 0 }}>
+            <XAxis
+              type="number"
+              domain={[0, 100]}
+              tickFormatter={percentTicks}
+              tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+            />
+            <YAxis
+              type="category"
+              dataKey="label"
+              width="auto"
+              interval={0}
+              tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+            />
+            {tooltip}
+            <Bar dataKey="Conversion %" radius={[0, 4, 4, 0]} minPointSize={3}>
+              {cells}
+              {zeroLabel('right')}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className="rounded-lg p-4 border mb-6 h-[280px] 2xl:h-[340px]"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
+    >
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={data} margin={{ top: 10, right: 10, left: 0, bottom: 30 }}>
+          <XAxis
+            dataKey="label"
+            tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+            angle={-20}
+            textAnchor="end"
+            height={50}
+          />
+          <YAxis
+            tick={{ fill: 'var(--chart-axis)' }}
+            domain={[0, 100]}
+            tickFormatter={percentTicks}
+          />
+          {tooltip}
+          <Bar dataKey="Conversion %" radius={[4, 4, 0, 0]} minPointSize={3}>
+            {cells}
+            {zeroLabel('top')}
+          </Bar>
+        </BarChart>
+      </ResponsiveContainer>
     </div>
   )
 }

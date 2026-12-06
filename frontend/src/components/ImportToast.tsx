@@ -115,6 +115,10 @@ export default function ImportToast() {
   })
   // A dismissed engine notice stays hidden until its text changes.
   const [dismissedNotice, setDismissedNotice] = useState<string | null>(null)
+  // A missing engine can be folded to its one status line (it would
+  // otherwise cover the bottom of a narrow window for good); it unfolds
+  // again when the error changes.
+  const [foldedEngineError, setFoldedEngineError] = useState<string | null>(null)
   const [engineRetryError, setEngineRetryError] = useState<string | null>(null)
   const engineRetried = useRef(false)
   const retryEngineNow = () => {
@@ -284,6 +288,8 @@ export default function ImportToast() {
   const engineNotice = health?.engine_notice && health.engine_notice !== dismissedNotice
     ? health.engine_notice
     : null
+  const engineMissing = !!health && !engineOk && !engineBusy
+  const engineErrorKey = engineMissing ? (health.engine_error || 'unavailable') : null
   const engineLabel = engineUpdating
     ? 'Updating Stockfish…'
     : engineOk
@@ -333,6 +339,11 @@ export default function ImportToast() {
   // Minimized — don't render (navbar icon handles reopening)
   if (!visible && (stored || finished)) return live
 
+  // Only the missing engine to report (no job, no result): it can be folded
+  // to its status line, which stays in view.
+  const foldable = !stored && !finished && engineMissing
+  const folded = foldable && foldedEngineError === engineErrorKey
+
   return (
     <>
     {live}
@@ -370,6 +381,14 @@ export default function ImportToast() {
             className="text-gray-500 hover:text-white text-xs" title="Dismiss"
             aria-label="Dismiss the Stockfish notice">✕</button>
         )}
+        {foldable && (
+          <button type="button" aria-expanded={!folded} aria-label="Details of the engine problem"
+            onClick={() => setFoldedEngineError(folded ? null : engineErrorKey)}
+            className="text-gray-500 hover:text-white text-xs"
+            title={folded ? 'Show details' : 'Hide details'}>
+            {folded ? 'Details' : 'Hide'}
+          </button>
+        )}
       </div>
 
       {/* An update to a newer Stockfish: being installed, or it failed while
@@ -394,7 +413,7 @@ export default function ImportToast() {
       )}
 
       {/* Engine missing: why, and a way to try again without restarting */}
-      {health && !engineOk && !engineBusy && (
+      {engineMissing && !folded && (
         <div>
           <p className="text-red-400 text-xs">
             {health.engine_error || 'The Stockfish engine is not running.'}

@@ -15,7 +15,7 @@ export default function TimeClassFilter({
   onChange: (v: TimeClassValue) => void
 }) {
   return (
-    <div role="group" aria-label="Tempo" className="flex items-center gap-1 flex-wrap">
+    <div role="group" aria-label="Tempo" className="flex items-center gap-1 flex-wrap min-w-0 flex-1">
       {OPTIONS.map((opt) => {
         const active = opt.value === value
         return (

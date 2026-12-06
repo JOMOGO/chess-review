@@ -257,6 +257,28 @@ body {
     max-width: 100%;
     overflow-x: auto;
   }
+  /* The row of filters at the top of a page: groups of a label and its
+     controls (components/FilterGroup.tsx), wrapping as whole groups. */
+  .filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 1.25rem;
+    row-gap: 0.5rem;
+  }
+  /* A grid of cards that fills the width with as many columns as fit, each
+     at least --card-min wide (default 16rem; set it on the element, e.g.
+     `[--card-min:14rem]`), never wider than the box on a narrow window.
+     The gap comes from Tailwind (gap-3, gap-4). */
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--card-min, 16rem)), 1fr));
+  }
+  /* For a short set of cards (fewer than fit on a row on a wide screen):
+     the cards share the whole row instead of leaving empty columns. */
+  .card-grid-fit {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--card-min, 16rem)), 1fr));
+  }
 }
 
 /* --- Rules against breaking out of the window --- */

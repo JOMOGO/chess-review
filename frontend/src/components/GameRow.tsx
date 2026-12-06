@@ -57,7 +57,7 @@ export default function GameRow({
         className="block rounded px-2 py-1.5 text-xs flex items-center justify-between hover:bg-gray-700/50"
         style={{ color: 'var(--text-secondary)' }}
       >
-        <span className="truncate">
+        <span className="truncate min-w-0">
           {colorIcon(userColor)} {players}
         </span>
         <span className="flex items-center gap-3 flex-shrink-0">
@@ -68,38 +68,47 @@ export default function GameRow({
       </Link>
     )
   }
+  // The card adapts to its own width (a container query, see "Width and
+  // breakpoints" in frontend/CLAUDE.md): from @md (28rem) on, `meta` and the
+  // date share line two; narrower, the date drops under `meta`, which may
+  // wrap. The players' names wrap instead of pushing the result out.
   const card = (
     <>
-      <div className="flex justify-between items-center">
-        <div className="flex items-center gap-2">
-          <span className={large ? 'text-lg' : undefined}>{colorIcon(userColor)}</span>
-          <span className="text-sm" style={{ color: 'var(--text-primary)' }}>{players}</span>
-          {badge}
+      <div className="flex justify-between items-center gap-x-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className={`shrink-0 ${large ? 'text-lg' : ''}`}>{colorIcon(userColor)}</span>
+          {/* Names and badges flow as text, so a long pair of names wraps
+              beside the icon and the badges follow on the last line. */}
+          <span className="min-w-0">
+            <span className="text-sm" style={{ color: 'var(--text-primary)' }}>{players}</span>
+            {badge && <span className="inline-flex items-center gap-2 ml-2 align-middle empty:hidden">{badge}</span>}
+          </span>
         </div>
-        <ResultBadge result={result} variant="label" className={large ? 'text-sm font-medium' : 'text-sm'} />
+        <ResultBadge result={result} variant="label"
+          className={`shrink-0 whitespace-nowrap ${large ? 'text-sm font-medium' : 'text-sm'}`} />
       </div>
       <div
-        className={`flex justify-between text-xs mt-1 ${large ? 'ml-7' : 'ml-6'}`}
+        className={`flex flex-col gap-0.5 @md:flex-row @md:justify-between @md:gap-3 text-xs mt-1 ${large ? 'ml-7' : 'ml-6'}`}
         style={{ color: 'var(--text-muted)' }}
       >
-        {meta}
-        {aside ?? <span>{date}</span>}
+        <div className="min-w-0">{meta}</div>
+        <div className="shrink-0 whitespace-nowrap">{aside ?? <span>{date}</span>}</div>
       </div>
     </>
   )
   const cardStyle = { background: 'var(--bg-card)', borderColor: 'var(--border)' }
   if (external) {
     // The extra link sits beside the row's link, not inside it: a link
-    // within a link is invalid HTML and would also open the review.
+    // within a link is invalid HTML and would also open the review. In a
+    // narrow card it gets a line of its own at the bottom right.
     return (
-      <div
-        className="flex items-end rounded-lg border hover:border-indigo-500 transition-colors"
-        style={cardStyle}
-      >
-        <Link to={to} state={{ from }} title={title} className="block flex-1 min-w-0 p-3">
-          {card}
-        </Link>
-        <div className="flex-shrink-0 pr-3 pb-3 text-xs">{external}</div>
+      <div className="@container rounded-lg border hover:border-indigo-500 transition-colors" style={cardStyle}>
+        <div className="flex flex-col @md:flex-row @md:items-end">
+          <Link to={to} state={{ from }} title={title} className="block flex-1 min-w-0 p-3 pb-1 @md:pb-3">
+            {card}
+          </Link>
+          <div className="flex-shrink-0 self-end px-3 pb-3 @md:pl-0 text-xs">{external}</div>
+        </div>
       </div>
     )
   }
@@ -108,7 +117,7 @@ export default function GameRow({
       to={to}
       state={{ from }}
       title={title}
-      className="block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
+      className="@container block rounded-lg p-3 border hover:border-indigo-500 transition-colors"
       style={cardStyle}
     >
       {card}
