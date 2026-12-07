@@ -2,7 +2,7 @@ import { useEffect, useReducer } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getImportStatus, getPlayer, listGames, type Provider } from '../api/client'
 import { getStoredImport, getStoredPlayer, onImportChanged, onPlayerChanged } from './storage'
-import { toProvider } from './provider'
+import { playerProviders } from './provider'
 
 /** The player record. One query key for every page that needs it. */
 export function usePlayer(playerId: string | undefined) {
@@ -14,16 +14,17 @@ export function usePlayer(playerId: string | undefined) {
 }
 
 /**
- * Where this player's games come from: the player record, or the stored
- * player while that loads (a stored player without a provider is a
- * chess.com player). Undefined while unknown, so texts can stay neutral
- * instead of naming the wrong source.
+ * Where this player's games come from: the sources of its accounts (one, or
+ * chess.com and Lichess), from the player record, or from the stored player
+ * while that loads (a stored player without a provider is a chess.com
+ * player). Undefined while unknown, so texts can stay neutral instead of
+ * naming the wrong source. Name them with `providersName`.
  */
-export function usePlayerProvider(playerId: string | undefined): Provider | undefined {
+export function usePlayerProviders(playerId: string | undefined): Provider[] | undefined {
   const player = usePlayer(playerId)
   const saved = useStoredPlayer()
-  if (player.data) return toProvider(player.data.provider)
-  if (playerId && saved?.id === playerId) return toProvider(saved.provider)
+  if (player.data) return playerProviders(player.data)
+  if (playerId && saved?.id === playerId) return playerProviders(saved)
   return undefined
 }
 

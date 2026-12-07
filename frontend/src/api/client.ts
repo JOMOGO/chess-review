@@ -120,10 +120,12 @@ export type Provider = 'chesscom' | 'lichess';
 export const USERNAME_PATTERN = /^[A-Za-z0-9_-]{1,50}$/;
 
 // Creates the player once the source (chess.com or Lichess) confirms the
-// username exists, or returns the stored one (same source and name, any
-// case). Rejects with ApiError 422 for an unknown or closed account and 502
-// when the source can't be reached; `allowUnverified` creates the player
-// anyway in that last case. The same name on both sources is two players.
+// username exists, or returns the player that already has this account
+// (same source and name, any case; also when it was linked to a player
+// created from the other source). Rejects with ApiError 422 for an unknown or
+// closed account and 502 when the source can't be reached; `allowUnverified`
+// creates the player anyway in that last case. An account not linked anywhere
+// becomes a new player; linking it to an existing one is `linkAccount`.
 export function createPlayer(
   username: string,
   opts?: { provider?: Provider; allowUnverified?: boolean },
@@ -140,6 +142,42 @@ export function createPlayer(
 
 export function getPlayer(id: string) {
   return request<Player>(`/players/${id}`);
+}
+
+// Links the player's account at a source it has no account at yet, so every
+// statistic counts the games of both. Does not import: call `startImport`
+// afterwards. Rejects with 409 when the account is linked already (here or to
+// another player) or the player already has an account at that source, then
+// like `createPlayer`: 422 unknown or closed account, 502 source unreachable
+// unless `allowUnverified`.
+export function linkAccount(
+  playerId: string,
+  provider: Provider,
+  username: string,
+  opts?: { allowUnverified?: boolean },
+) {
+  return request<Player>(`/players/${playerId}/accounts`, {
+    method: 'POST',
+    body: JSON.stringify({
+      provider,
+      username,
+      allow_unverified: opts?.allowUnverified ?? false,
+    }),
+  });
+}
+
+// What removing the account would delete, and whether it can be removed now.
+export function getAccountRemoval(playerId: string, accountId: string) {
+  return request<AccountRemovalPreview>(`/players/${playerId}/accounts/${accountId}/removal`);
+}
+
+// Removes the account with the player's games from its source and everything
+// on them, after a copy of the database. 409 for the last account and while a
+// job of the player runs; 500 when no copy could be made (nothing removed).
+export function removeAccount(playerId: string, accountId: string) {
+  return request<AccountRemovalResult>(`/players/${playerId}/accounts/${accountId}`, {
+    method: 'DELETE',
+  });
 }
 
 // Every player in the local database, most recently imported first
@@ -195,6 +233,7 @@ export function listGames(playerId: string, params?: GameListParams) {
   if (params?.played_to) search.set('played_to', params.played_to);
   if (params?.analyzed != null) search.set('analyzed', String(params.analyzed));
   if (params?.bookmarked != null) search.set('bookmarked', String(params.bookmarked));
+  if (params?.provider) search.set('provider', params.provider);
   if (params?.sort) search.set('sort', params.sort);
   if (params?.order) search.set('order', params.order);
   const qs = search.toString();
@@ -473,7 +512,7 @@ export function getMoveTimes(
   return request<MoveTimes>(`/players/${playerId}/insights/move-times${qs}`);
 }
 
-// Your rating after each game, one series per tempo (never mixed).
+// Your rating after each game, one series per source and tempo (never mixed).
 export function getRatingHistory(
   playerId: string,
   range?: TimeRange,
@@ -567,27 +606,68 @@ export function installUpdate() {
 }
 
 // Types
-export interface Player {
+/** One account of a player at a source; a player has at most one per source. */
+export interface Account {
   id: string;
   /** A Provider ('chesscom' or 'lichess'). */
   provider: string;
   username: string;
+  /** This account's last completed import; null before the first one. */
+  last_imported_at: string | null;
+  /** Games stored for the player from this source. */
+  games: number;
+}
+
+export interface Player {
+  id: string;
+  /** The player's name and first source (one of `accounts`): a Provider. */
+  provider: string;
+  username: string;
   display_name: string | null;
   created_at: string;
+  /** The latest import of any of its accounts. */
   last_imported_at: string | null;
   total_games_imported: number;
+  /** Oldest first, at most one per source. */
+  accounts: Account[];
 }
 
 /** One row of `listPlayers`. */
 export interface PlayerSummary {
   id: string;
-  /** A Provider ('chesscom' or 'lichess'). */
+  /** The player's name and first source: a Provider ('chesscom' or 'lichess'). */
   provider: string;
   username: string;
   last_imported_at: string | null;
   /** Games stored for the player, and how many of them are analysed. */
   game_count: number;
   analyzed_count: number;
+  /** Oldest first, at most one per source. */
+  accounts: Account[];
+}
+
+/** What removing an account would delete (all of it hangs on the games of the
+ * account's source), and whether it can be removed now. */
+export interface AccountRemovalPreview {
+  account: Account;
+  games: number;
+  analyzed_games: number;
+  games_with_notes: number;
+  bookmarked_games: number;
+  practice_attempts: number;
+  /** Positions of daily practice sets ("Today's 10") from these games. */
+  daily_items: number;
+  /** False for the player's last account or while a job of the player runs;
+   * `reason` then says why. */
+  can_remove: boolean;
+  reason: string | null;
+}
+
+/** What was deleted, the player as it is now, and the copy made first. */
+export interface AccountRemovalResult extends AccountRemovalPreview {
+  player: Player;
+  /** The database copy made before deleting; null for a database that is not a file. */
+  backup_path: string | null;
 }
 
 /** Final statuses are 'done', 'failed' and 'cancelled' (stopped by the user). */
@@ -653,6 +733,8 @@ export interface GameListParams {
   analyzed?: boolean;
   /** Only bookmarked games (true) or only the others (false). */
   bookmarked?: boolean;
+  /** Only games from this source (one account of the player). */
+  provider?: Provider;
   sort?: 'played_at' | 'opp_rating' | 'user_rating' | 'ply_count';
   order?: 'asc' | 'desc';
 }
@@ -1034,13 +1116,24 @@ export interface OpeningStat {
    * games abandoned before your first move). */
   avg_cpl: number | null;
   last_played_at: string | null;
-  /** Mean opponent rating over the rated games; null without any. */
+  /** Mean opponent rating over the rated games; null without any, and null
+   * when they come from both sources (different rating scales): then see
+   * `opponent_rating_by_provider`. */
   avg_opponent_rating: number | null;
-  /** Sum of opponent ratings and the games that have one (to merge rows). */
+  /** Sum of opponent ratings and the games that have one, over both sources:
+   * only average them when `opponent_rating_by_provider` has one source. */
   opponent_rating_total: number;
   rated_games: number;
+  /** Per source with rated games (to merge rows one source at a time). */
+  opponent_rating_by_provider: Partial<Record<Provider, OpponentRatingTally>>;
   /** Last 5 games in the opening against the row's score; null under 10 games. */
   recent_form: RecentForm | null;
+}
+
+export interface OpponentRatingTally {
+  total: number;
+  games: number;
+  avg: number;
 }
 
 /** Descriptive only: the last 5 games against the row's overall score. */
@@ -1052,6 +1145,8 @@ export interface RecentForm {
 }
 
 export interface RatingBucket {
+  /** The source of the games: buckets are per source (different scales). */
+  provider: Provider;
   bucket: string;
   low?: number;
   high?: number;
@@ -1225,6 +1320,9 @@ export interface TimePressureEvidence {
 }
 
 export interface RatingWallEvidence {
+  /** The source whose games and ratings these are (the two sites' ratings
+   * are different scales, so a bracket is one source's bracket). */
+  provider: Provider;
   bucket: string;
   /** Opponent rating range [low, high). */
   low: number;
@@ -1638,6 +1736,10 @@ export interface RatingPoint {
 }
 
 export interface RatingSeries {
+  /** "<provider>:<time_class>", e.g. "lichess:blitz". */
+  key: string;
+  provider: Provider;
+  time_class: string;
   /** Oldest first; the rating after each game. */
   points: RatingPoint[];
   first: RatingPoint;
@@ -1648,10 +1750,13 @@ export interface RatingSeries {
 }
 
 export interface RatingHistory {
-  /** Tempos with a rated game, most games first. */
-  time_classes: { time_class: string; games: number }[];
-  /** The tempo to show first; null without data. */
+  /** Sources with a rated game, chess.com first. */
+  providers: Provider[];
+  /** One entry per series (source and tempo), most games first. */
+  time_classes: { key: string; provider: Provider; time_class: string; games: number }[];
+  /** The key of the series to show first; null without data. */
   default: string | null;
+  /** By key ("<provider>:<time_class>"). */
   series: Record<string, RatingSeries>;
 }
 

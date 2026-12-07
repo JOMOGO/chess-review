@@ -5,8 +5,10 @@ import GameRow from '../components/GameRow'
 import SourceLink from '../components/SourceLink'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import {
-  listGames, TERMINATIONS, type GameListParams, type Termination, type TimeRange,
+  listGames, TERMINATIONS, type GameListParams, type Provider, type Termination, type TimeRange,
 } from '../api/client'
+import { isProvider, providerName, PROVIDERS } from '../lib/provider'
+import { usePlayerProviders } from '../lib/usePlayerData'
 import QueryError from '../components/QueryError'
 import MotifName from '../components/MotifName'
 import { motifInSentence } from '../lib/motifs'
@@ -114,6 +116,13 @@ export default function GameList() {
   )
   // Only your bookmarked games (?bookmarked=yes, also the dashboard's "View all").
   const [bookmarked, setBookmarked] = useState<boolean>(searchParams.get('bookmarked') === 'yes')
+  // The site the games come from (?provider=, also set by the rating-wall
+  // recommendation, whose rating bounds are one site's scale).
+  const [provider, setProvider] = useState<Provider | ''>(() => {
+    const v = searchParams.get('provider')
+    return isProvider(v) ? v : ''
+  })
+  const sources = usePlayerProviders(id)
   const [sort, setSort] = useState<Sort>((searchParams.get('sort') as Sort) || 'played_at')
   const [order, setOrder] = useState<Order>((searchParams.get('order') as Order) || 'desc')
 
@@ -149,13 +158,14 @@ export default function GameList() {
     if (to) next.set('to', to)
     if (analyzed !== 'all') next.set('analyzed', analyzed)
     if (bookmarked) next.set('bookmarked', 'yes')
+    if (provider) next.set('provider', provider)
     if (sort !== 'played_at') next.set('sort', sort)
     if (order !== 'desc') next.set('order', order)
     setSearchParams(next, { replace: true })
   }, [
     page, timeClasses, colors, results, opening, openingName, eco, endgame, motif,
     position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed, bookmarked,
-    sort, order, setSearchParams,
+    provider, sort, order, setSearchParams,
   ])
 
   const apiParams: GameListParams = useMemo(() => ({
@@ -180,12 +190,13 @@ export default function GameList() {
     played_to: endOfDayIso(to),
     analyzed: analyzed === 'yes' ? true : analyzed === 'no' ? false : undefined,
     bookmarked: bookmarked || undefined,
+    provider: provider || undefined,
     sort,
     order,
   }), [
     offset, apiTimeClass, apiColor, apiResult, opening, openingName, eco, endgame,
     motif, position, termination, range, oppMin, oppMax, meMin, meMax, from, to, analyzed,
-    bookmarked, sort, order,
+    bookmarked, provider, sort, order,
   ])
 
   const query = useQuery({
@@ -212,7 +223,11 @@ export default function GameList() {
     timeClasses.length > 0 || colors.length > 0 || results.length > 0
     || !!opening || !!openingName || !!eco || !!endgame || !!motif || !!position || !!termination || !!range
     || !!oppMin || !!oppMax || !!meMin || !!meMax || !!from || !!to
-    || analyzed !== 'all' || bookmarked
+    || analyzed !== 'all' || bookmarked || !!provider
+  // The site filter only for a player with accounts at both sites. For a
+  // player with one account a ?provider= from a link is that account's site,
+  // so it changes nothing and stays out of sight (Clear all resets it).
+  const showSiteFilter = (sources?.length ?? 0) > 1
   // When multi-select is active we can't trust server total — show a hint.
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -223,7 +238,7 @@ export default function GameList() {
     setOpening(''); setOppMin(''); setOppMax('')
     setOpeningName(''); setEco(''); setEndgame(''); setMotif(''); setPosition(''); setTermination(''); setRange('')
     setMeMin(''); setMeMax(''); setFrom(''); setTo('')
-    setAnalyzed('all'); setBookmarked(false); setSort('played_at'); setOrder('desc')
+    setAnalyzed('all'); setBookmarked(false); setProvider(''); setSort('played_at'); setOrder('desc')
     setPage(1)
   }
 
@@ -282,6 +297,17 @@ export default function GameList() {
               ...TERMINATIONS.map((t) => ({ value: t, label: terminationLabel(t) })),
             ]}
           />
+          {showSiteFilter && (
+            <Select
+              label="Site"
+              value={provider}
+              onChange={(v) => { setProvider(isProvider(v) ? v : ''); resetPage() }}
+              options={[
+                { value: '', label: 'Both' },
+                ...PROVIDERS.map((p) => ({ value: p, label: providerName(p) })),
+              ]}
+            />
+          )}
         </div>
         {/* Below 640 px two pairs, in page order: Bookmarked and the sort
             field, then the sort order and Clear all. */}

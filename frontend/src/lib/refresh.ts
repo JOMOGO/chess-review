@@ -1,4 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query'
+import type { Player } from '../api/client'
+import { getStoredPlayer, setStoredPlayer, storedPlayerOf } from './storage'
 
 // Query keys are [name, playerId, ...filters], except ['game', gameId]
 // (one game, no player id), ['players'] (every player) and the polls ['importStatus', ...] and
@@ -33,4 +35,17 @@ export function invalidatePlayerData(
       return pid === playerId
     },
   })
+}
+
+/**
+ * After an account was linked to or removed from a player (`player` is the
+ * record the backend returned): the player record and the stored player take
+ * its accounts at once, so every text that names the sources follows, and
+ * everything of the player refetches. A removal deleted games, and with them
+ * every statistic, list and practice position that rested on them.
+ */
+export function refreshAfterAccountChange(queryClient: QueryClient, player: Player): Promise<void> {
+  queryClient.setQueryData(['player', player.id], player)
+  if (getStoredPlayer()?.id === player.id) setStoredPlayer(storedPlayerOf(player))
+  return invalidatePlayerData(queryClient, player.id, 'all')
 }

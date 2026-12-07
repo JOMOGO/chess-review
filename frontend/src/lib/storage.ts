@@ -1,4 +1,5 @@
 import type { Provider, ReanalysisMode } from '../api/client'
+import { playerProviders, toProvider } from './provider'
 
 const PLAYER_KEY = 'chess_review_player'
 const IMPORT_KEY = 'chess_review_import'
@@ -12,6 +13,10 @@ export interface StoredPlayer {
   // 'chesscom' or 'lichess'. Players stored before Lichess import existed
   // have none: treat a missing provider as chess.com (lib/provider.ts::toProvider).
   provider?: Provider
+  // The sources of all its accounts (oldest first). Missing on a player stored
+  // before accounts existed: then `provider` is its one source
+  // (lib/provider.ts::playerProviders).
+  providers?: Provider[]
 }
 
 export interface StoredImport {
@@ -35,12 +40,28 @@ export function getStoredPlayer(): StoredPlayer | null {
   }
 }
 
+/** The StoredPlayer of a player record (`Player` or a `PlayerSummary`). */
+export function storedPlayerOf(player: {
+  id: string
+  username: string
+  provider: string
+  accounts?: readonly { provider: string }[]
+}): StoredPlayer {
+  return {
+    id: player.id,
+    username: player.username,
+    provider: toProvider(player.provider),
+    providers: playerProviders(player),
+  }
+}
+
 export function setStoredPlayer(player: StoredPlayer): void {
   const current = getStoredPlayer()
   if (
     current?.id === player.id
     && current.username === player.username
     && current.provider === player.provider
+    && (current.providers ?? []).join() === (player.providers ?? []).join()
   ) return
   localStorage.setItem(PLAYER_KEY, JSON.stringify(player))
   window.dispatchEvent(new Event(PLAYER_EVENT))

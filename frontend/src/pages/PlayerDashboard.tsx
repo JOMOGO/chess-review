@@ -7,7 +7,9 @@ import {
   getAccuracyTrend, saveBookmarkedPgn, getPracticeDaily, startPracticeDaily,
 } from '../api/client'
 import { practiceHref } from '../lib/gameLinks'
-import { setStoredPlayer, setStoredImport, getStoredImport, getStoredPlayer, clearStoredPlayer } from '../lib/storage'
+import {
+  setStoredPlayer, setStoredImport, getStoredImport, getStoredPlayer, clearStoredPlayer, storedPlayerOf,
+} from '../lib/storage'
 import { useAnalysisCoverage, useLastImport, usePlayer } from '../lib/usePlayerData'
 import QueryError from '../components/QueryError'
 import { useTimeRange } from '../lib/useTimeRange'
@@ -17,7 +19,7 @@ import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import StreakBlock from '../components/StreakBlock'
 import { CPL_EXPLANATION } from '../lib/explanations'
-import { providerName, toProvider } from '../lib/provider'
+import { playerProviders, providerName, providersName } from '../lib/provider'
 
 export default function PlayerDashboard() {
   const { id } = useParams<{ id: string }>()
@@ -41,7 +43,7 @@ export default function PlayerDashboard() {
 
   useEffect(() => {
     if (player) {
-      setStoredPlayer({ id: player.id, username: player.username, provider: toProvider(player.provider) })
+      setStoredPlayer(storedPlayerOf(player))
     }
   }, [player])
 
@@ -127,7 +129,13 @@ export default function PlayerDashboard() {
   const totalGames = player.total_games_imported
   const analyzedGames = coverage.analyzedGames
   const lastImport = lastImportQuery.data
-  const source = providerName(player.provider)
+  // "chess.com", or "chess.com and Lichess" for a player with both accounts.
+  const providers = playerProviders(player)
+  const source = providersName(providers)
+  // An account whose name differs from the player's is named in the header.
+  const otherNames = player.accounts.filter(
+    (a) => a.username.toLowerCase() !== player.username.toLowerCase(),
+  )
 
   // One or two sentences on why the cards are empty, and what to do. Without
   // games (and no import running) the note gets a button that downloads them.
@@ -151,7 +159,9 @@ export default function PlayerDashboard() {
       // Finished, but with a warning (e.g. months that could not be downloaded).
       emptyNote = <>The last import found no games: {lastImport.error} Try again with the button below.</>
     } else if (lastImport?.status === 'done') {
-      emptyNote = `${source} has no finished games for this account yet. Once you have played some, fetch them with the button below.`
+      emptyNote = providers.length > 1
+        ? `${source} have no finished games for these accounts yet. Once you have played some, fetch them with the button below.`
+        : `${source} has no finished games for this account yet. Once you have played some, fetch them with the button below.`
     } else {
       emptyNote = `No games imported yet. Download your games from ${source} with the button below.`
     }
@@ -185,6 +195,9 @@ export default function PlayerDashboard() {
           </h1>
           <span className="text-sm" style={{ color: 'var(--text-secondary)' }}>
             <span className="sr-only">Games from </span>{source}
+            {otherNames.map((a) => (
+              <span key={a.id}> · {a.username} on {providerName(a.provider)}</span>
+            ))}
           </span>
         </div>
       </div>

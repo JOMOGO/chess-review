@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, type ReactNode } from 'react'
+import { createContext, useContext, useState, useEffect, useMemo, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -6,7 +6,7 @@ import {
 } from 'recharts'
 import {
   getOpeningStats, listGames,
-  type OpeningStat, type TimeClassFilter, type TimeRange,
+  type OpeningStat, type OpponentRatingTally, type Provider, type TimeClassFilter, type TimeRange,
 } from '../api/client'
 import { rangeToPlayedFrom } from '../lib/timeRange'
 import { useTimeClass } from '../lib/useTimeClass'
@@ -19,8 +19,8 @@ import FilterGroup from '../components/FilterGroup'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { gameHref, useFromHere } from '../lib/gameLinks'
-import { usePlayerProvider } from '../lib/usePlayerData'
-import { providerName } from '../lib/provider'
+import { usePlayerProviders } from '../lib/usePlayerData'
+import { PROVIDERS, providerName, providersName } from '../lib/provider'
 
 const CHART_TOP_N = 12
 
@@ -75,8 +75,25 @@ interface Aggregate {
   score_rate: number
   /** Over the merged rows that have a CPL; null when none has. */
   avg_cpl: number | null
-  /** Over the rated games of all merged rows; null without any. */
-  avg_opponent_rating: number | null
+  /** Opponent ratings per source over the merged rows. Never averaged over
+   * both sources: chess.com's and Lichess's ratings are different scales. */
+  opponent_rating_by_provider: Partial<Record<Provider, OpponentRatingTally>>
+}
+
+function mergeOpponentRatings(items: OpeningStat[]): Partial<Record<Provider, OpponentRatingTally>> {
+  const out: Partial<Record<Provider, OpponentRatingTally>> = {}
+  for (const o of items) {
+    for (const p of PROVIDERS) {
+      const t = o.opponent_rating_by_provider?.[p]
+      if (!t || t.games === 0) continue
+      const sum = out[p] ?? { total: 0, games: 0, avg: 0 }
+      sum.total += t.total
+      sum.games += t.games
+      sum.avg = sum.total / sum.games
+      out[p] = sum
+    }
+  }
+  return out
 }
 
 function aggregate(items: OpeningStat[]): Aggregate {
@@ -89,10 +106,8 @@ function aggregate(items: OpeningStat[]): Aggregate {
   const cplGames = withCpl.reduce((s, o) => s + o.games, 0)
   const totalCpl = withCpl.reduce((s, o) => s + (o.avg_cpl ?? 0) * o.games, 0)
   const avg_cpl = cplGames > 0 ? totalCpl / cplGames : null
-  const ratingTotal = items.reduce((s, o) => s + (o.opponent_rating_total ?? 0), 0)
-  const rated = items.reduce((s, o) => s + (o.rated_games ?? 0), 0)
-  const avg_opponent_rating = rated > 0 ? ratingTotal / rated : null
-  return { games, wins, draws, losses, score_rate, avg_cpl, avg_opponent_rating }
+  const opponent_rating_by_provider = mergeOpponentRatings(items)
+  return { games, wins, draws, losses, score_rate, avg_cpl, opponent_rating_by_provider }
 }
 
 /** The average CPL of a row; a dash when no move of yours in those games
@@ -107,10 +122,33 @@ function Cpl({ value }: { value: number | null }) {
   )
 }
 
-function AvgOpp({ rating }: { rating: number | null }) {
+// True when the player has accounts at both sources: then every average
+// opponent rating names its source (one line per source).
+const SeveralSourcesContext = createContext(false)
+
+function AvgOpp({ ratings }: { ratings: Partial<Record<Provider, OpponentRatingTally>> }) {
+  const severalSources = useContext(SeveralSourcesContext)
+  const present = PROVIDERS.filter((p) => (ratings[p]?.games ?? 0) > 0)
+  if (!severalSources) {
+    // One source: the one average, as it always was.
+    const t = present.length ? ratings[present[0]] : undefined
+    return (
+      <span className="whitespace-nowrap @4xl:w-24 @4xl:text-right" style={{ color: 'var(--text-muted)' }} title="Average opponent rating">
+        {t ? `avg opp ${Math.round(t.total / t.games)}` : '–'}
+      </span>
+    )
+  }
+  // Both sources: one average per source, never one over both (different scales).
   return (
-    <span className="whitespace-nowrap @4xl:w-24 @4xl:text-right" style={{ color: 'var(--text-muted)' }} title="Average opponent rating">
-      {rating == null ? '–' : `avg opp ${Math.round(rating)}`}
+    <span
+      className="inline-flex flex-col text-xs leading-tight whitespace-nowrap @4xl:w-36 @4xl:items-end"
+      style={{ color: 'var(--text-muted)' }}
+      title="Average opponent rating per site (the two sites' ratings are different scales)"
+    >
+      {present.length === 0 ? '–' : present.map((p) => {
+        const t = ratings[p]!
+        return <span key={p}>opp {Math.round(t.total / t.games)} {providerName(p)}</span>
+      })}
     </span>
   )
 }
@@ -257,7 +295,7 @@ export default function OpeningStats({
     if (groupMode === 'eco') return buildEcoGroups(sorted)
     return buildNameGroups(sorted)
   }, [sorted, groupMode])
-  const provider = usePlayerProvider(playerId)
+  const providers = usePlayerProviders(playerId)
 
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
@@ -283,7 +321,10 @@ export default function OpeningStats({
   }
 
   return (
-    <>
+    <SeveralSourcesContext.Provider value={
+      (providers?.length ?? 0) > 1
+      || sorted.some((o) => Object.keys(o.opponent_rating_by_provider ?? {}).length > 1)
+    }>
       <div className="filter-row mb-4">
         <FilterGroup label="Group">
           <GroupToggle value={groupMode} onChange={setGroupMode} />
@@ -302,7 +343,7 @@ export default function OpeningStats({
         <AnalysisEmpty playerId={playerId}>
           {minGames > 1
             ? `No openings with at least ${minGames} analyzed games in this range and tempo. Try lowering the threshold.`
-            : `No openings to show in this range and tempo: either no analyzed games there, or ${provider ? providerName(provider) : 'the source'} didn't tag the openings.`}
+            : `No openings to show in this range and tempo: either no analyzed games there, or ${providers ? providersName(providers) : 'the source'} didn't tag the openings.`}
         </AnalysisEmpty>
       ) : (
       <>
@@ -414,7 +455,7 @@ export default function OpeningStats({
       </div>
       </>
       )}
-    </>
+    </SeveralSourcesContext.Provider>
   )
 }
 
@@ -460,7 +501,7 @@ function RowStats({
     >
       <span className="whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>{stats.games} games</span>
       <Cpl value={stats.avg_cpl} />
-      <AvgOpp rating={stats.avg_opponent_rating} />
+      <AvgOpp ratings={stats.opponent_rating_by_provider} />
       {/* Bar, score, form and date: a full line of their own in the
           narrowest row (the bar takes the free width); from 36rem they follow
           the numbers with a 100 px bar; from 56rem fixed columns. */}

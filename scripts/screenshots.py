@@ -65,8 +65,8 @@ Nothing real is touched:
   record every connection attempt and refuse it (the update check at
   GitHub, imports, the Lichess cloud, anything else); Edge also resolves no
   host name but 127.0.0.1. Requests that would start a job (import,
-  re-analysis, adding a player, installing an update, retrying the engine,
-  measuring this PC) are refused by the server wrapper of this script
+  re-analysis, adding a player, linking or removing an account, installing
+  an update, retrying the engine, measuring this PC) are refused by the server wrapper of this script
   before they reach the app, and reported.
 * The stored player and the theme live in the page's ``localStorage``
   (``frontend/src/lib/storage.ts``, ``lib/theme.tsx``). The iframe first
@@ -261,6 +261,11 @@ PAGES: tuple[Page, ...] = (
     Page("state-settings-advanced", "/settings", "Settings", steps=(
         {"click": "main details:not([open]) > summary", "all": True},
     )),
+    # A player with two accounts: the confirmation of removing one (what it
+    # would delete). Linking and removing are refused by the server wrapper.
+    Page("state-settings-remove-account", "/settings", "Settings", steps=(
+        {"click": "main button", "text": ["Remove…"], "last": True, "after": 1500},
+    )),
     Page("state-practice-hint", "/players/{player}/practice?mode=free", "Practice", fold=True,
          steps=({"click": "main button", "text": ["Hint"]},)),
     Page("state-practice-solved", "/players/{player}/practice?mode=free", "Practice", fold=True,
@@ -301,7 +306,8 @@ ERRORS = re.compile(
 # Requests that would start work or change the copy beyond reading it.
 # The launch page already prevents the automatic import; this is the net.
 BLOCKED = re.compile(
-    r"^/api/players(?:/[^/]+/(?:import|reanalyze))?$|^/api/update/install$|^/api/engine/retry$"
+    r"^/api/players(?:/[^/]+/(?:import|reanalyze|accounts(?:/[^/]+)?))?$"
+    r"|^/api/update/install$|^/api/engine/retry$"
     r"|^/api/settings/benchmark$"
 )
 IMPORT_STATUS = re.compile(r"^/api/players/([^/]+)/import/status$")

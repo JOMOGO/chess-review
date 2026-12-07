@@ -68,8 +68,16 @@ Write mobile first: the base classes are the narrow layout, prefixes add columns
 - Link to a game through `lib/gameLinks.ts` (`?ply=` also takes `first-error` and `opening`; pass `state.from` so Back returns where the user came from).
 - Selections on a page live in the URL (`?motif=`, `?bucket=`, `?mode=`, `?puzzle=`), so Back and a reload keep them.
 - App-wide range and tempo: `components/RangeTempoFilters.tsx` (`lib/useTimeRange`, `lib/useTimeClass`).
-- The stored player and small preferences are in `lib/storage.ts` (localStorage). The source of a player or game goes through `lib/provider.ts` and `usePlayerProvider`; the link to the game at its source through `components/SourceLink.tsx`. Texts name the source, not "chess.com".
+- The stored player and small preferences are in `lib/storage.ts` (localStorage; build it from a player record with `storedPlayerOf`). The source of a game goes through `lib/provider.ts`; the link to the game at its source through `components/SourceLink.tsx`. Texts name the source, not "chess.com"; a player's sources are under *Accounts and sources* below.
 - On the Practice page the position in view is in the URL and the state of each puzzle of the session is kept in memory, so coming back from a game or paging back shows a puzzle as it was left.
+
+## Accounts and sources
+
+- A player has one or two accounts (`Player.accounts`: at most one per source, oldest first); `provider`/`username` on the player are its first account. The sources of a player come from `usePlayerProviders(playerId)` (the record, or the stored player while it loads) or `playerProviders(record)`, and are named with `providersName()`: "chess.com" for one account, "chess.com and Lichess" for two. **A one-account player keeps the exact wording it had**; write a two-account variant next to it rather than rewording the one-account text.
+- Accounts are linked and removed in Settings → Games (`Accounts` in `pages/Settings.tsx`). After either, `lib/refresh.ts::refreshAfterAccountChange` puts the returned player in the cache and the stored player, and refreshes everything of the player. Linking imports nothing; the page starts the import itself.
+- **Never mix the two sites' ratings**: they are different scales. Anything that shows, averages or buckets a rating does it per source and names the source when the player has two accounts: Performance by Rating has a block per source; the rating line is one series (`"<provider>:<time_class>"`) at a time and every figure of it names its site; the openings list shows `opponent_rating_by_provider` per source and never averages over both (also in grouped rows). With one account these pages look as before. Everything without a rating combines both sources.
+- `?provider=` is a selection in the URL like the others: the game list's Site filter (shown only with two accounts; a link may still set it), and on Ratings the source of the open bucket (`?bucket=&provider=`), which also picks the rating line when none was chosen (`?ratingTempo=` holds a series key; an older link's bare tempo still works). Recommendation links set both.
+- A job that ends `done` with an `error` is "Finished, with a problem" in `ImportToast` (warning colour, Try again), never a clean success or a failure: with two accounts one site can fail while the other imports.
 
 ## Look and accessibility
 

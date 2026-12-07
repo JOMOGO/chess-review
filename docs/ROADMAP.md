@@ -35,6 +35,9 @@ Shipped in v2.2.0. A game as PGN with `[%eval]` and `[%clk]` comments, NAGs for 
 ### Lichess import ✓
 Players can come from chess.com or Lichess (`Player.provider`). The importer works against a small source interface (`ingestion/source.py`: check a username, fetch games since a moment in batches, convert one raw game); `ingestion/chesscom.py` and `ingestion/lichess.py` implement it. Only standard chess from the normal starting position is imported, and games are unique per player. "Classical" is a tempo of its own.
 
+### One player, chess.com and Lichess ✓
+A player can combine a chess.com and a Lichess account (`player_accounts`, at most one per site; linked and removed under Settings → Games). One import job fetches both, each account from its own watermark; every statistic counts both sites, while ratings stay per site (rating line, Performance by Rating, the rating-wall recommendation and the average opponent rating per opening). Lichess opening names are stored in chess.com's form so one opening is one row. Removing an account deletes that site's games after a database copy.
+
 ### Stockfish 19 and analysis profiles ✓
 Shipped in v2.3.0. The app downloads the universal Stockfish 19 build (checked against its SHA-256) and moves an existing installation over at startup; the processor detection is gone. The Settings page offers Fast, Balanced and Thorough with the estimated time on this PC, from a measurement of how fast Stockfish runs here, and can re-analyze games with the current settings or the current engine. Every tactical motif is explained on hover. Dates are day-month-year.
 
@@ -72,6 +75,11 @@ Shipped in v2.4.0. Every page works from 400 px wide, and data pages use a wide 
 - Use a personal Lichess API token when the user gives one (30 games/s instead of 20; 60 for your own games).
 - Skip runs of empty months on a full import of an old account (today every month since the account was created is one request).
 - Bring the PGN `Termination` header reading (migration 10) in line with Lichess's texts if games ever arrive without the export's `status`.
+
+### Combined accounts, left open
+- Merging two players that already exist (today the second account is linked to a player before its games are imported; two existing players stay apart).
+- One tempo rule for both sites: classify every game's tempo from its time control by one rule, instead of each site's own labels.
+- Opening names by position, so both sites' games of one opening share a row even where the sites word the name differently or chess.com names it by its moves.
 
 ## Not planned
 

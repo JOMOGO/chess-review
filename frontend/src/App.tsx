@@ -27,9 +27,10 @@ import {
   getStoredPlayer, getStoredImport, setStoredImport, isToastVisible, setToastVisible, onImportChanged,
   clearStoredPlayer, isAutoImportDone, suppressAutoImport,
 } from './lib/storage'
-import { useStoredPlayer } from './lib/usePlayerData'
+import { usePlayerProviders, useStoredPlayer } from './lib/usePlayerData'
+import type { StoredPlayer } from './lib/storage'
 import { useTheme } from './lib/useTheme'
-import { providerName } from './lib/provider'
+import { playerProviders, providersName } from './lib/provider'
 import { PageWidthContext, pageFrameClass } from './lib/pageWidth'
 import type { PageWidth } from './lib/pageWidth'
 
@@ -192,7 +193,7 @@ function App() {
                 version, the player and Settings move into the menu. */}
             <div className="hidden md:flex items-center gap-3 min-w-0">
               <VersionBadge version={health?.version} />
-              <PlayerNav />
+              <PlayerNav ready={ready} />
               {ready && <SettingsLink />}
             </div>
             {ready && <ToastToggle />}
@@ -232,6 +233,7 @@ function App() {
 function NavMenu({ version, ready }: { version: string | undefined; ready: boolean }) {
   const [open, setOpen] = useState(false)
   const saved = useStoredPlayer()
+  const sources = useNavSources(saved, ready)
   const { pathname } = useLocation()
   const buttonRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -287,7 +289,7 @@ function NavMenu({ version, ready }: { version: string | undefined; ready: boole
           <Link to={`/players/${saved.id}`} className={item} style={{ color: 'var(--text-primary)' }}>
             {saved.username}{' '}
             <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              <span className="sr-only">on </span>{providerName(saved.provider)}
+              <span className="sr-only">on </span>{sources}
             </span>
           </Link>
         )}
@@ -326,8 +328,17 @@ function VersionBadge({ version }: { version: string | undefined }) {
   )
 }
 
-function PlayerNav() {
+// "chess.com", or "chess.com and Lichess": from the player record once the
+// backend is ready (so a link or removal elsewhere shows at once), from the
+// stored player before that.
+function useNavSources(saved: StoredPlayer | null, ready: boolean): string {
+  const providers = usePlayerProviders(ready ? saved?.id : undefined)
+  return providersName(providers ?? (saved ? playerProviders(saved) : []))
+}
+
+function PlayerNav({ ready }: { ready: boolean }) {
   const saved = useStoredPlayer()
+  const sources = useNavSources(saved, ready)
   const { pathname } = useLocation()
   if (!saved) return null
   return (
@@ -336,7 +347,7 @@ function PlayerNav() {
         className="hover:opacity-80 inline-flex items-baseline gap-1.5">
         {saved.username}
         <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-          <span className="sr-only">on </span>{providerName(saved.provider)}
+          <span className="sr-only">on </span>{sources}
         </span>
       </Link>
       {pathname !== '/import' && (

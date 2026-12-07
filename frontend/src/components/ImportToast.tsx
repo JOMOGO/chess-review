@@ -11,8 +11,8 @@ import {
 import type { StoredImport } from '../lib/storage'
 import { invalidatePlayerData } from '../lib/refresh'
 import { tint } from '../lib/palette'
-import { providerName } from '../lib/provider'
-import { usePlayerProvider } from '../lib/usePlayerData'
+import { providersName } from '../lib/provider'
+import { usePlayerProviders } from '../lib/usePlayerData'
 
 // While a job runs, refresh what's on screen at a calm pace instead of on
 // every 1-second poll: game counts and lists at most every 10 s (only when
@@ -132,10 +132,10 @@ export default function ImportToast() {
   const status = query.data
   const health = healthQuery.data
 
-  // The source of the job's player (not necessarily the active one), named
-  // in the texts below once known.
-  const jobProvider = usePlayerProvider(stored?.playerId ?? finished?.playerId)
-  const source = jobProvider ? providerName(jobProvider) : null
+  // The source(s) of the job's player (not necessarily the active one), named
+  // in the texts below once known: "chess.com", or "chess.com and Lichess".
+  const jobProviders = usePlayerProviders(stored?.playerId ?? finished?.playerId)
+  const source = jobProviders ? providersName(jobProviders) : null
 
   // Once a retry got the engine running, the backend queues analysis of the
   // games that were waiting for it. Show that job like any other.
@@ -314,6 +314,8 @@ export default function ImportToast() {
     ? `${isReanalysis ? 'Re-analysis' : 'Import'} failed. ${result.error ?? ''}`
     : result?.status === 'cancelled'
       ? (isReanalysis ? 'Re-analysis cancelled.' : 'Analysis cancelled.')
+      : result?.status === 'done' && result.error
+        ? `${isReanalysis ? 'Re-analysis' : 'Import'} finished, with a problem. ${result.error}`
       : result?.status === 'done'
         ? (isReanalysis
           ? 'Re-analysis complete.'
@@ -620,7 +622,37 @@ export default function ImportToast() {
         </div>
       )}
 
-      {result?.status === 'done' && (
+      {/* Finished, but with a note (an account whose source failed while the
+          others were imported, months that could not be downloaded, games
+          that could not be read): neither a clean success nor a failure. */}
+      {result?.status === 'done' && result.error && (
+        <div
+          className="border rounded p-2"
+          style={{ background: tint('var(--warning)', 10), borderColor: tint('var(--warning)', 30), color: 'var(--warning)' }}
+        >
+          <div className="flex items-center gap-1.5 text-sm font-medium">
+            <span aria-hidden>⚠</span> Finished, with a problem
+          </div>
+          <p className="text-xs mt-0.5">
+            {result.total_games === 0
+              ? (isReanalysis ? 'Nothing was re-analyzed.' : 'No new games were downloaded.')
+              : `${result.imported_games} games · ${result.analyzed_positions.toLocaleString()} positions`}
+          </p>
+          <p className="text-xs mt-1.5">{result.error}</p>
+          {!isReanalysis && (
+            <button onClick={retry} disabled={retrying}
+              className="mt-1.5 px-2 py-1 border border-gray-600 rounded text-xs text-gray-300
+                         hover:border-indigo-500 hover:text-white disabled:opacity-40 transition-colors">
+              ↻ Try again
+            </button>
+          )}
+          {retryError && (
+            <p className="text-[10px] mt-1" style={{ color: 'var(--text-danger)' }}>{retryError}</p>
+          )}
+        </div>
+      )}
+
+      {result?.status === 'done' && !result.error && (
         <div
           className="border rounded p-2"
           style={{ background: tint('var(--success)', 10), borderColor: tint('var(--success)', 30), color: 'var(--success)' }}
@@ -651,9 +683,6 @@ export default function ImportToast() {
                 <span>♜ {result.engine_hits.toLocaleString()} Stockfish</span>
               </div>
             </>
-          )}
-          {result.error && (
-            <p className="text-xs mt-1.5" style={{ color: 'var(--warning)' }}>⚠ {result.error}</p>
           )}
         </div>
       )}

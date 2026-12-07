@@ -8,12 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **One player, two accounts.** A chess.com account and a Lichess account can be combined into one player: every statistic, recommendation and the practice positions then count the games of both. One import fetches the new games of both accounts, each from where its own previous import stopped. If one site can't be reached, or does not know the name, the games of the other are still imported and the import says which account failed.
-- **Removing a linked account** (for instance one linked by mistake) removes that site's games of the player and everything that hangs on them: notes and bookmarks on those games, practice attempts and the positions of daily practice sets from them. Before anything is deleted, the app makes a copy of the database next to it, and it shows how many games, notes, bookmarks and practice attempts will go. The games of the other account and their notes, bookmarks and practice history stay. A player's last account can't be removed, and nothing is removed while an import or analysis runs.
-- The game list can be filtered on the site a game comes from.
+- **One player, two accounts.** A chess.com account and a Lichess account can be combined into one player: every statistic, recommendation and the practice positions then count the games of both. Link the other site's account under *Settings → Games* ("Link your Lichess account"); the app checks the name at that site, links it and starts importing its games. The import page points there for someone who already has a player. One import fetches the new games of both accounts, each from where its own previous import stopped. If one site can't be reached, or does not know the name, the games of the other are still imported and the progress panel says which account failed. Entering either username on the import page opens the same player.
+- **Settings → Games lists the player's accounts**: site, username, number of games and last import.
+- **Removing a linked account** (for instance one linked by mistake), with *Remove…* next to the account in Settings, removes that site's games of the player and everything that hangs on them: notes and bookmarks on those games, practice attempts and the positions of daily practice sets from them. The confirmation first says how many games, notes, bookmarks and practice attempts will go, and that the app makes a copy of the database before deleting anything; afterwards it says where that copy is. The games of the other account and their notes, bookmarks and practice history stay. A player's only account can't be removed, and nothing is removed while an import or analysis runs (the confirmation says why).
+- The game list has a **Site** filter (chess.com or Lichess) for a player with both accounts.
 
 ### Changed
-- **Ratings of the two sites are never mixed.** chess.com and Lichess ratings are different scales, so the rating history has a line per site and tempo, Performance by Rating has its rating brackets per site, a "rating wall" recommendation is about the games of one site and says which, and the average opponent rating of an opening is shown per site when it was played on both.
+- **Ratings of the two sites are never mixed.** chess.com and Lichess ratings are different scales, so for a player with both accounts:
+  - Performance by Rating shows its chart and rating brackets once per site, each under its own heading;
+  - the rating line shows one site's one tempo at a time, chosen together ("chess.com Rapid", "Lichess Blitz"), and its highest, lowest and change name the site;
+  - a "rating wall" recommendation is about the games of one site and says which; its links open the game list and the bracket on Ratings for that site;
+  - the openings list shows the average opponent rating per site when an opening (or a group of openings) was played on both.
+  A player with one account sees these pages as before.
+- **An import that finished with a problem** (one site could not be reached, months that could not be downloaded, games that could not be read) shows in the progress panel as *Finished, with a problem*, in the warning colour and with a *Try again* button, instead of a green "Analysis complete" with a warning line under it.
+- The navigation bar, the dashboard and the list of players name both sites for a player with two accounts ("chess.com and Lichess").
 - **Lichess opening names are stored the way chess.com writes them** ("Caro-Kann Defense: Advance Variation" becomes "Caro Kann Defense Advance Variation"), so an opening played on both sites is one row in the openings list, the recommendations and the filters. Games already imported from Lichess are renamed once at the first start. Where the two sites give a line a different name, or a different ECO code, it still shows twice.
 
 ## [2.4.0] - 2026-12-06

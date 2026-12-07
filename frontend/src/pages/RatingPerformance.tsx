@@ -6,14 +6,14 @@ import {
 } from 'recharts'
 import {
   getRatingHistory, getRatingPerformance, listGames,
-  type RatingBucket, type RatingPoint, type TimeClassFilter, type TimeRange,
+  type Provider, type RatingBucket, type RatingPoint, type TimeClassFilter, type TimeRange,
 } from '../api/client'
 import SegmentedControl from '../components/SegmentedControl'
 import {
   formatAxisDate, formatDate, parseTimestamp, timeAxisTicks, timeClassLabel,
 } from '../lib/format'
-import { providerName } from '../lib/provider'
-import { usePlayerProvider } from '../lib/usePlayerData'
+import { isProvider, providerName, providersName, toProvider } from '../lib/provider'
+import { usePlayerProviders } from '../lib/usePlayerData'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import { rangeToPlayedFrom } from '../lib/timeRange'
@@ -33,16 +33,25 @@ export default function RatingPerformance() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   const [timeClass, setTimeClass] = useTimeClass()
-  // The open bucket lives in the URL (?bucket=), so "Back" from a game
-  // returns to it.
+  // The open bucket lives in the URL (?bucket=, with ?provider= for the
+  // source whose bucket it is), so "Back" from a game returns to it. A
+  // rating-wall recommendation links here the same way.
   const [params, setParams] = useSearchParams()
   const openBucket = params.get('bucket')
-  const setOpenBucket = (bucket: string | null) => {
+  const urlProvider = params.get('provider')
+  const openProvider = isProvider(urlProvider) ? urlProvider : null
+  const setOpenBucket = (bucket: RatingBucket | null) => {
     const next = new URLSearchParams(params)
-    if (bucket) next.set('bucket', bucket)
-    else next.delete('bucket')
+    if (bucket) {
+      next.set('bucket', bucket.bucket)
+      next.set('provider', bucket.provider)
+    } else {
+      // ?provider= stays: it also chose the rating line below.
+      next.delete('bucket')
+    }
     setParams(next, { replace: true })
   }
+  const playerProviders = usePlayerProviders(id)
   // More bucket cards per row, and the rating line beside its figures, on a
   // wide screen.
   usePageWidth('wide')
@@ -61,16 +70,23 @@ export default function RatingPerformance() {
   if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
-
-  const chartData = data.map((d) => ({
-    bucket: d.bucket,
-    'Win %': Math.round(d.win_rate * 100),
-    'Avg CPL': d.avg_cpl,
-    Games: d.games,
-  }))
-  const axisTick = narrow
-    ? { fill: 'var(--chart-axis)', fontSize: 11 }
-    : { fill: 'var(--chart-axis)' }
+  // The buckets per source, in the order the backend sends them (chess.com
+  // first). chess.com's and Lichess's ratings are different scales, so each
+  // source gets its own chart and cards; a one-source player sees one block
+  // without a heading, as before.
+  const blocks: { provider: Provider; rows: RatingBucket[] }[] = []
+  for (const d of data) {
+    const p = toProvider(d.provider)
+    const block = blocks.find((b) => b.provider === p)
+    if (block) block.rows.push(d)
+    else blocks.push({ provider: p, rows: [d] })
+  }
+  const severalSources = (playerProviders?.length ?? 0) > 1 || blocks.length > 1
+  // Without ?provider= (an older link), the bucket opens in the first source
+  // that has it.
+  const bucketProvider = openProvider
+    ?? blocks.find((b) => b.rows.some((r) => r.bucket === openBucket))?.provider
+    ?? null
 
   return (
     <div>
@@ -80,6 +96,12 @@ export default function RatingPerformance() {
       </h1>
       <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         How you perform against opponents of different strengths. Click a bucket to drill into those games.
+        {severalSources && (
+          <>
+            {' '}chess.com and Lichess ratings are different scales, so each site has its own
+            rating brackets and its own rating line.
+          </>
+        )}
       </p>
 
       <div className="filter-row mb-5">
@@ -101,7 +123,77 @@ export default function RatingPerformance() {
           tempo. Pick a wider range or another tempo.
         </AnalysisEmpty>
       ) : (
-        <>
+        blocks.map((b) => (
+          <BucketBlock
+            key={b.provider}
+            playerId={id!}
+            provider={b.provider}
+            rows={b.rows}
+            severalSources={severalSources}
+            openBucket={bucketProvider === b.provider ? openBucket : null}
+            onToggle={setOpenBucket}
+            range={range}
+            narrow={narrow}
+          />
+        ))
+      )}
+
+      <RatingOverTime
+        playerId={id!}
+        range={range}
+        timeClass={timeClass}
+        severalSources={severalSources}
+        preferredProvider={openProvider}
+      />
+    </div>
+  )
+}
+
+// One source's buckets: the chart and a card per bucket. With two sources it
+// gets a heading naming the source and every card names it too.
+function BucketBlock({
+  playerId,
+  provider,
+  rows,
+  severalSources,
+  openBucket,
+  onToggle,
+  range,
+  narrow,
+}: {
+  playerId: string
+  provider: Provider
+  rows: RatingBucket[]
+  severalSources: boolean
+  openBucket: string | null
+  onToggle: (bucket: RatingBucket | null) => void
+  range: TimeRange
+  narrow: boolean
+}) {
+  const id = playerId
+  const data = rows
+  const site = providerName(provider)
+  const chartData = data.map((d) => ({
+    bucket: d.bucket,
+    'Win %': Math.round(d.win_rate * 100),
+    'Avg CPL': d.avg_cpl,
+    Games: d.games,
+  }))
+  const axisTick = narrow
+    ? { fill: 'var(--chart-axis)', fontSize: 11 }
+    : { fill: 'var(--chart-axis)' }
+
+  return (
+        <section className={severalSources ? 'mb-8' : undefined}
+          aria-label={severalSources ? `Performance by opponent rating on ${site}` : undefined}>
+          {severalSources && (
+            <h2 className="text-lg font-semibold mb-2" style={{ color: 'var(--text-primary)' }}>
+              On {site}{' '}
+              <span className="text-sm font-normal" style={{ color: 'var(--text-secondary)' }}>
+                · opponents&apos; {site} ratings
+              </span>
+            </h2>
+          )}
           <div
             className="rounded-lg p-4 mb-6 border h-[350px] 2xl:h-[400px]"
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
@@ -175,7 +267,7 @@ export default function RatingPerformance() {
               const isOpen = openBucket === d.bucket
               return (
                 <div
-                  key={d.bucket}
+                  key={`${d.provider}:${d.bucket}`}
                   // Narrow (two small columns): an opened bucket takes the
                   // whole row, so its games have room for the names.
                   className={`rounded-lg border overflow-hidden ${isOpen ? 'col-span-full md:col-span-1' : ''}`}
@@ -187,15 +279,15 @@ export default function RatingPerformance() {
                   <div className="relative p-3">
                     <button
                       type="button"
-                      onClick={() => setOpenBucket(isOpen ? null : d.bucket)}
+                      onClick={() => onToggle(isOpen ? null : d)}
                       aria-expanded={isOpen}
-                      aria-label={`Opponents rated ${d.bucket}: ${Math.round(d.win_rate * 100)}% won, ${d.games} games. ${isOpen ? 'Hide' : 'Show'} the games`}
+                      aria-label={`Opponents rated ${d.bucket}${severalSources ? ` on ${site}` : ''}: ${Math.round(d.win_rate * 100)}% won, ${d.games} games. ${isOpen ? 'Hide' : 'Show'} the games`}
                       className="absolute inset-0 w-full h-full rounded-lg"
                     />
                     <div className="pointer-events-none">
                       <div className="flex items-center justify-between">
                         <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                          {d.bucket}
+                          {d.bucket}{severalSources ? ` · ${site}` : ''}
                         </p>
                         <span style={{ color: 'var(--text-muted)' }} aria-hidden>
                           {isOpen ? '▴' : '▾'}
@@ -227,17 +319,13 @@ export default function RatingPerformance() {
                     </div>
                   </div>
                   {isOpen && (
-                    <BucketGames playerId={id!} bucket={d} range={range} />
+                    <BucketGames playerId={id} bucket={d} range={range} />
                   )}
                 </div>
               )
             })}
           </div>
-        </>
-      )}
-
-      <RatingOverTime playerId={id!} range={range} timeClass={timeClass} />
-    </div>
+        </section>
   )
 }
 
@@ -247,23 +335,33 @@ export default function RatingPerformance() {
 const STAT_CARD_CLASS =
   'rounded-lg border p-3 sm:p-4 flex flex-wrap items-baseline gap-x-3 sm:block'
 
-// Your rating after each game, one tempo at a time: chess.com and Lichess
-// keep a separate rating per tempo, so the lines are never mixed or averaged.
+// Your rating after each game, one series at a time: chess.com and Lichess
+// keep a separate rating per tempo, and the two sites' ratings are different
+// scales, so a series is one source's one tempo and the lines are never mixed
+// or averaged.
 function RatingOverTime({
   playerId,
   range,
   timeClass,
+  severalSources,
+  preferredProvider,
 }: {
   playerId: string
   range: TimeRange
   timeClass: TimeClassFilter
+  /** The player has accounts at both sources: every label names its source. */
+  severalSources: boolean
+  /** The source chosen on the page (?provider=, e.g. from a recommendation):
+   * its series is shown first when no series was chosen. */
+  preferredProvider: Provider | null
 }) {
   const from = useFromHere()
-  // With "All" tempos the shown tempo lives in the URL (?ratingTempo=).
+  // The shown series lives in the URL (?ratingTempo=, the series key
+  // "<provider>:<tempo>"; an older link holds only the tempo).
   const [params, setParams] = useSearchParams()
-  const setRatingTempo = (tc: string) => {
+  const setRatingTempo = (key: string) => {
     const next = new URLSearchParams(params)
-    next.set('ratingTempo', tc)
+    next.set('ratingTempo', key)
     setParams(next, { replace: true })
   }
 
@@ -271,16 +369,28 @@ function RatingOverTime({
     queryKey: ['ratingHistory', playerId, range, timeClass],
     queryFn: () => getRatingHistory(playerId, range, timeClass),
   })
-  const provider = usePlayerProvider(playerId)
+  const providers = usePlayerProviders(playerId)
 
   const heading = (
     <h2 className="text-lg font-semibold mb-1 inline-flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
       Rating over time
       <InfoTip label="About the rating line">
-        Your {provider ? `${providerName(provider)} ` : ''}rating after each game, analysed or not. Every tempo
-        has its own rating pool, so each tempo is shown on its own and never
-        averaged with the others. The change is your rating after the last
-        game in the range minus the rating after the first.
+        {severalSources ? (
+          <>
+            Your chess.com and Lichess ratings after each game, analysed or not.
+            The two sites&apos; ratings are different scales and every tempo has its
+            own rating pool, so each site&apos;s tempo is shown on its own and never
+            averaged with the others. The change is your rating after the last
+            game in the range minus the rating after the first.
+          </>
+        ) : (
+          <>
+            Your {providers ? `${providersName(providers)} ` : ''}rating after each game, analysed or not. Every tempo
+            has its own rating pool, so each tempo is shown on its own and never
+            averaged with the others. The change is your rating after the last
+            game in the range minus the rating after the first.
+          </>
+        )}
       </InfoTip>
     </h2>
   )
@@ -308,10 +418,23 @@ function RatingOverTime({
 
   const data = query.data!
   const urlTempo = params.get('ratingTempo')
-  const shown = timeClass !== 'all'
-    ? timeClass
-    : urlTempo && data.series[urlTempo] ? urlTempo : data.default
+  // The series key in the URL; an older link names only the tempo (its first
+  // series); then the series of the source chosen on the page; then the one
+  // with the most games.
+  const fromUrl = urlTempo
+    ? (data.series[urlTempo] ? urlTempo : data.time_classes.find((t) => t.time_class === urlTempo)?.key)
+    : undefined
+  const preferred = preferredProvider
+    ? data.time_classes.find((t) => t.provider === preferredProvider)?.key
+    : undefined
+  const shown = fromUrl ?? preferred ?? data.default
   const series = shown ? data.series[shown] : undefined
+  // "Blitz", or "Lichess Blitz" when the player has both sources: every
+  // number below then names its source.
+  const seriesLabel = (provider: string, tc: string) => (
+    severalSources ? `${providerName(provider)} ${timeClassLabel(tc)}` : timeClassLabel(tc)
+  )
+  const site = series && severalSources ? ` on ${providerName(series.provider)}` : ''
   const points = (series?.points ?? []).flatMap((p) => (p.played_at
     ? [{ t: parseTimestamp(p.played_at).getTime(), rating: p.rating }]
     : []))
@@ -321,16 +444,16 @@ function RatingOverTime({
   return (
     <section className="mt-10">
       {heading}
-      {timeClass === 'all' && data.time_classes.length > 1 && (
+      {data.time_classes.length > 1 && (
         <div className="filter-row mb-3 mt-1">
           <FilterGroup label="Show">
             <SegmentedControl
-              label="Tempo of the rating line"
+              label={severalSources ? 'Site and tempo of the rating line' : 'Tempo of the rating line'}
               value={shown ?? ''}
               onChange={setRatingTempo}
               options={data.time_classes.map((t) => ({
-                value: t.time_class,
-                label: `${timeClassLabel(t.time_class)} (${t.games})`,
+                value: t.key,
+                label: `${seriesLabel(t.provider, t.time_class)} (${t.games})`,
               }))}
             />
           </FilterGroup>
@@ -344,20 +467,20 @@ function RatingOverTime({
       ) : (
         <>
           <p className="text-sm mb-3" style={{ color: 'var(--text-secondary)' }}>
-            {timeClassLabel(shown)}: {series.points.length.toLocaleString()} rated game
+            {seriesLabel(series.provider, series.time_class)}: {series.points.length.toLocaleString()} rated game
             {series.points.length === 1 ? '' : 's'} in this range.
           </p>
           {/* The three figures above the line; from 2xl in a column beside
               it. Below sm each figure is one slim row. */}
           <div className="grid grid-cols-1 gap-y-4 gap-x-3 2xl:grid-cols-[18rem_minmax(0,1fr)] 2xl:items-start">
             <div className="grid grid-cols-1 sm:grid-cols-3 2xl:grid-cols-1 gap-2 sm:gap-3">
-              <RatingStat label="Highest" point={series.highest} from={from} />
-              <RatingStat label="Lowest" point={series.lowest} from={from} />
+              <RatingStat label={`Highest${site}`} point={series.highest} from={from} />
+              <RatingStat label={`Lowest${site}`} point={series.lowest} from={from} />
               <div
                 className={STAT_CARD_CLASS}
                 style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
               >
-                <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Change over the range</p>
+                <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Change over the range{site}</p>
                 <p
                   className="text-2xl font-bold"
                   style={{
@@ -404,7 +527,7 @@ function RatingOverTime({
                       color: 'var(--text-primary)',
                     }}
                     labelFormatter={(v) => formatDate(new Date(Number(v)))}
-                    formatter={(v) => [String(v), `${timeClassLabel(shown)} rating`]}
+                    formatter={(v) => [String(v), `${seriesLabel(series.provider, series.time_class)} rating`]}
                   />
                   {/* A step: the rating after a game holds until the next
                       one, also through months without games. */}
@@ -461,9 +584,11 @@ function BucketGames({
   const [timeClass] = useTimeClass()
   const from = useFromHere()
   const q = useQuery({
-    queryKey: ['games', playerId, 'rating', bucket.bucket, range, timeClass],
+    queryKey: ['games', playerId, 'rating', bucket.provider, bucket.bucket, range, timeClass],
     queryFn: () =>
       listGames(playerId, {
+        // The bucket is one source's ratings: only that source's games.
+        provider: bucket.provider,
         opp_rating_min: bucket.low,
         opp_rating_max: bucket.high,
         analyzed: true,

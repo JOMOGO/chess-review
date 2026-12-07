@@ -5,9 +5,11 @@ import {
   createPlayer, isApiError, listPlayers, startImport, USERNAME_PATTERN,
   type PlayerSummary, type Provider,
 } from '../api/client'
-import { setStoredPlayer, setStoredImport } from '../lib/storage'
+import { setStoredPlayer, setStoredImport, storedPlayerOf } from '../lib/storage'
 import { useStoredPlayer } from '../lib/usePlayerData'
-import { isProvider, providerName, PROVIDERS, toProvider } from '../lib/provider'
+import {
+  isProvider, otherProvider, playerProviders, providerName, providersName, PROVIDERS,
+} from '../lib/provider'
 import { formatDate } from '../lib/format'
 import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
@@ -50,7 +52,7 @@ export default function PlayerImport() {
     }) => {
       const player = await createPlayer(name, { provider: chosen, allowUnverified })
       const { job_id } = await startImport(player.id)
-      setStoredPlayer({ id: player.id, username: player.username, provider: toProvider(player.provider) })
+      setStoredPlayer(storedPlayerOf(player))
       setStoredImport({ playerId: player.id, jobId: job_id })
       return player
     },
@@ -184,6 +186,17 @@ export default function PlayerImport() {
         {otherError && <p className="text-red-400">{otherError}</p>}
       </div>
 
+      {/* Someone who already has a player and also plays on the other site
+          links that account to it, instead of making a second player. */}
+      {current && playerProviders(current).length === 1 && (
+        <p className="mt-4 w-full max-w-md text-xs text-center" style={{ color: 'var(--text-muted)' }}>
+          Also play on {providerName(otherProvider(playerProviders(current)[0]))}? Link that
+          account to {current.username} in{' '}
+          <Link to="/settings" className="text-indigo-400 hover:text-indigo-300">Settings</Link>,
+          so every statistic counts both, instead of adding it here as a new player.
+        </p>
+      )}
+
       {current && (
         <Link
           to={`/players/${current.id}`}
@@ -247,7 +260,6 @@ function KnownPlayers({ currentId }: { currentId: string | undefined }) {
 }
 
 function KnownPlayerRow({ player, isCurrent }: { player: PlayerSummary; isCurrent: boolean }) {
-  const provider = toProvider(player.provider)
   const games = `${player.game_count.toLocaleString()} game${player.game_count === 1 ? '' : 's'}`
   const analyzed = player.game_count > 0 ? ` · ${player.analyzed_count.toLocaleString()} analyzed` : ''
   const lastImport = player.last_imported_at
@@ -256,7 +268,7 @@ function KnownPlayerRow({ player, isCurrent }: { player: PlayerSummary; isCurren
   return (
     <Link
       to={`/players/${player.id}`}
-      onClick={() => setStoredPlayer({ id: player.id, username: player.username, provider })}
+      onClick={() => setStoredPlayer(storedPlayerOf(player))}
       aria-current={isCurrent ? 'true' : undefined}
       className="block rounded-lg border px-3 py-2 hover:border-indigo-500 transition-colors"
       style={{
@@ -268,7 +280,7 @@ function KnownPlayerRow({ player, isCurrent }: { player: PlayerSummary; isCurren
         <span className="truncate text-sm" style={{ color: 'var(--text-primary)' }}>
           {player.username}{' '}
           <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-            <span className="sr-only">on </span>{providerName(provider)}
+            <span className="sr-only">on </span>{providersName(playerProviders(player))}
           </span>
         </span>
         {isCurrent && (

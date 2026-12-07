@@ -1,11 +1,14 @@
 import type { ReactNode } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import type {
   EndingSample,
+  RatingWallEvidence,
   Recommendation,
   SampleGame,
   TentativeEvidence,
 } from '../api/client'
+import { providerName } from '../lib/provider'
+import { usePlayerProviders } from '../lib/usePlayerData'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
 import { motifInSentence } from '../lib/motifs'
 import MotifName from './MotifName'
@@ -109,23 +112,9 @@ function KindEvidence({ rec }: { rec: Recommendation }) {
         </>
       )
     }
-    case 'rating_wall': {
-      const e = rec.evidence
-      return (
-        <>
-          <p>
-            Against opponents rated {e.bucket} you scored{' '}
-            <b>{one(e.points)} of {e.games}</b> ({e.wins}W {e.draws}D {e.losses}L), where both
-            ratings predict <b>{one(e.expected_points)}</b>. Plausible range of your score:{' '}
-            {range(e.score_ci)} against {pct(e.expected_score_rate)} predicted.
-          </p>
-          <p>
-            Average ratings: you {e.avg_own_rating}, them {e.avg_opponent_rating}. Your CPL there
-            is {one(e.avg_cpl)} against your baseline {one(e.baseline_cpl)} ({e.mode}).
-          </p>
-        </>
-      )
-    }
+    case 'rating_wall':
+      return <RatingWallText e={rec.evidence} />
+
     case 'color_asymmetry': {
       const e = rec.evidence
       const weaker = e.weaker_color
@@ -274,6 +263,29 @@ function KindEvidence({ rec }: { rec: Recommendation }) {
 }
 
 /** A kind this version doesn't know: its plain numbers and words. */
+// The ratings are one source's (its own scale): for a player with accounts at
+// both sources the text names it; for one source it reads as it always did.
+function RatingWallText({ e }: { e: RatingWallEvidence }) {
+  const { id } = useParams<{ id: string }>()
+  const providers = usePlayerProviders(id)
+  const severalSources = (providers?.length ?? 0) > 1
+  const site = providerName(e.provider)
+  return (
+    <>
+      <p>
+        Against opponents rated {e.bucket}{severalSources ? ` on ${site}` : ''} you scored{' '}
+        <b>{one(e.points)} of {e.games}</b> ({e.wins}W {e.draws}D {e.losses}L), where both
+        ratings predict <b>{one(e.expected_points)}</b>. Plausible range of your score:{' '}
+        {range(e.score_ci)} against {pct(e.expected_score_rate)} predicted.
+      </p>
+      <p>
+        Average {severalSources ? `${site} ` : ''}ratings: you {e.avg_own_rating}, them {e.avg_opponent_rating}. Your CPL there
+        is {one(e.avg_cpl)} against your baseline {one(e.baseline_cpl)} ({e.mode}).
+      </p>
+    </>
+  )
+}
+
 function GenericEvidence({ evidence }: { evidence: unknown }) {
   if (!evidence || typeof evidence !== 'object') return null
   const rows = Object.entries(evidence as Record<string, unknown>).filter(

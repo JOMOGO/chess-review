@@ -1,20 +1,22 @@
-import { useId, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  getReanalysisEstimate, getSettingEstimate, getSettings, openSettingsPath, retryEngine,
-  startBenchmark, startImport, startReanalysis, updateSettings,
-  type AnalysisProfile, type AppSettings, type ProfileKey, type ReanalysisMode, type SettingEstimate,
-  type SettingsUpdate,
+  getAccountRemoval, getImportStatus, getReanalysisEstimate, getSettingEstimate, getSettings,
+  isApiError, linkAccount, openSettingsPath, removeAccount, retryEngine,
+  startBenchmark, startImport, startReanalysis, updateSettings, USERNAME_PATTERN,
+  type Account, type AccountRemovalResult, type AnalysisProfile, type AppSettings, type Player,
+  type ProfileKey, type Provider, type ReanalysisMode, type SettingEstimate, type SettingsUpdate,
 } from '../api/client'
 import QueryError from '../components/QueryError'
 import InfoTip from '../components/InfoTip'
 import SegmentedControl from '../components/SegmentedControl'
 import DisclosureArrow from '../components/DisclosureArrow'
 import { setStoredImport } from '../lib/storage'
-import { useImportRunning, useStoredPlayer } from '../lib/usePlayerData'
-import { providerName } from '../lib/provider'
-import { formatDateTime } from '../lib/format'
+import { useImportRunning, usePlayer, useStoredPlayer } from '../lib/usePlayerData'
+import { playerProviders, providerName, providersName, PROVIDERS, toProvider } from '../lib/provider'
+import { refreshAfterAccountChange } from '../lib/refresh'
+import { formatDateTime, plural } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
 
 const DEPTH_MIN = 8
@@ -743,11 +745,36 @@ function Workers({ data }: { data: AppSettings }) {
 
 function Games({ data }: { data: AppSettings }) {
   const player = useStoredPlayer()
+  // The player record has the accounts; the stored player names the sources
+  // while it loads.
+  const record = usePlayer(player?.id).data
+  const accounts = record?.accounts ?? []
+  const providers = record ? playerProviders(record) : player ? playerProviders(player) : []
   return (
     <Card title="Games">
       {player ? (
         <>
-          <ImportButtons playerId={player.id} username={player.username} source={providerName(player.provider)} />
+          {record && <Accounts player={record} />}
+          <ImportButtons
+            playerId={player.id}
+            source={providersName(providers)}
+            checks={accounts.length > 1 ? (
+              <>
+                Chess Review checks{' '}
+                {accounts.map((a, i) => (
+                  <span key={a.id}>
+                    {i > 0 && ' and '}{providerName(a.provider)} for new games of <strong>{a.username}</strong>
+                  </span>
+                ))}{' '}
+                each time it starts.
+              </>
+            ) : (
+              <>
+                Chess Review checks {providersName(providers)} for new games of <strong>{player.username}</strong> each time it
+                starts.
+              </>
+            )}
+          />
           <Reanalyze playerId={player.id} data={data} />
         </>
       ) : (
@@ -759,7 +786,370 @@ function Games({ data }: { data: AppSettings }) {
   )
 }
 
-function ImportButtons({ playerId, username, source }: { playerId: string; username: string; source: string }) {
+// The player's accounts: one per source at most. A second account (the other
+// site) is linked here, so every statistic counts the games of both; an
+// account linked by mistake is removed here, with its games.
+function Accounts({ player }: { player: Player }) {
+  const queryClient = useQueryClient()
+  const headingRef = useRef<HTMLParagraphElement>(null)
+  // What the last link or removal did (shown under the list).
+  const [done, setDone] = useState<{ text: ReactNode; error?: boolean } | null>(null)
+  const missing = PROVIDERS.filter((p) => !player.accounts.some((a) => toProvider(a.provider) === p))
+
+  const onRemoved = (r: AccountRemovalResult) => {
+    void refreshAfterAccountChange(queryClient, r.player)
+    const site = providerName(r.account.provider)
+    setDone({
+      text: (
+        <>
+          Removed the {site} account {r.account.username}
+          {r.games > 0 ? ` and its ${plural(r.games, 'game')}` : ''}.{' '}
+          {r.backup_path
+            ? <>The database as it was before is saved as <code className="[overflow-wrap:anywhere]">{r.backup_path}</code>.</>
+            : null}
+        </>
+      ),
+    })
+    // The row is gone: the focus goes to the list's heading.
+    headingRef.current?.focus()
+  }
+
+  return (
+    <div className="pb-3 mb-3 border-b" style={{ borderColor: 'var(--border)' }}>
+      <p ref={headingRef} tabIndex={-1} id="accounts-heading"
+        className="text-sm font-medium focus:outline-none" style={{ color: 'var(--text-primary)' }}>
+        {player.accounts.length > 1 ? 'Accounts' : 'Account'}
+      </p>
+      <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+        {player.accounts.length > 1
+          ? 'Every statistic counts the games of both accounts. Ratings are shown per site: the two sites’ ratings are different scales.'
+          : 'Play on chess.com and on Lichess? Link your other account so every statistic counts the games of both.'}
+      </p>
+      <ul className="mt-2 space-y-1.5" aria-labelledby="accounts-heading">
+        {player.accounts.map((a) => (
+          <AccountRow
+            key={a.id}
+            playerId={player.id}
+            account={a}
+            removable={player.accounts.length > 1}
+            onRemoved={onRemoved}
+            onStart={() => setDone(null)}
+          />
+        ))}
+      </ul>
+      {missing.length > 0 && (
+        <LinkAccount
+          player={player}
+          provider={missing[0]}
+          onStart={() => setDone(null)}
+          onDone={(text, error) => {
+            setDone({ text, error })
+            // The form is gone once the account is linked: the focus goes
+            // to the list's heading.
+            headingRef.current?.focus()
+          }}
+        />
+      )}
+      <p role="status" className="text-xs mt-1"
+        style={{ color: done?.error ? 'var(--text-danger)' : 'var(--text-secondary)' }}>
+        {done?.text}
+      </p>
+    </div>
+  )
+}
+
+function AccountRow({ playerId, account, removable, onRemoved, onStart }: {
+  playerId: string
+  account: Account
+  /** False for the player's only account (a player needs one). */
+  removable: boolean
+  onRemoved: (result: AccountRemovalResult) => void
+  onStart: () => void
+}) {
+  const [confirming, setConfirming] = useState(false)
+  const [removing, setRemoving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const panelId = useId()
+  const site = providerName(account.provider)
+  // What removing it would delete, asked when the confirmation opens (and
+  // again each time: counts and whether a job runs change).
+  const preview = useQuery({
+    queryKey: ['accountRemoval', playerId, account.id],
+    queryFn: () => getAccountRemoval(playerId, account.id),
+    enabled: confirming,
+    staleTime: 0,
+    gcTime: 0,
+  })
+
+  const close = () => {
+    setConfirming(false)
+    setError(null)
+    // Back to the button that opened it.
+    requestAnimationFrame(() => buttonRef.current?.focus())
+  }
+
+  // The confirmation takes the focus when it opens; Escape closes it.
+  useEffect(() => {
+    if (confirming) panelRef.current?.focus()
+  }, [confirming])
+
+  const remove = () => {
+    setRemoving(true)
+    setError(null)
+    removeAccount(playerId, account.id)
+      .then((result) => {
+        setConfirming(false)
+        onRemoved(result)
+      })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Could not remove the account.'))
+      .finally(() => setRemoving(false))
+  }
+
+  const p = preview.data
+  return (
+    <li className="rounded border p-2" style={{ borderColor: 'var(--border)' }}>
+      <div className="flex items-start justify-between gap-x-3 gap-y-1 flex-wrap">
+        <div className="min-w-0 text-sm">
+          <span className="font-medium" style={{ color: 'var(--text-primary)' }}>{site}</span>{' '}
+          <span className="[overflow-wrap:anywhere]" style={{ color: 'var(--text-primary)' }}>{account.username}</span>
+          <span className="block text-xs" style={{ color: 'var(--text-muted)' }}>
+            {plural(account.games, 'game')} ·{' '}
+            {account.last_imported_at
+              ? `last import ${formatDateTime(account.last_imported_at)}`
+              : 'not imported yet'}
+          </span>
+        </div>
+        {removable && (
+          <button
+            ref={buttonRef}
+            type="button"
+            onClick={() => { onStart(); setConfirming(true) }}
+            disabled={confirming}
+            aria-expanded={confirming}
+            aria-controls={confirming ? panelId : undefined}
+            aria-label={`Remove the ${site} account ${account.username}`}
+            className={outlineButton}
+          >
+            Remove…
+          </button>
+        )}
+      </div>
+      {confirming && (
+        <div
+          ref={panelRef}
+          id={panelId}
+          tabIndex={-1}
+          role="group"
+          aria-label={`Remove the ${site} account ${account.username}`}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !removing) {
+              e.stopPropagation()
+              close()
+            }
+          }}
+          className="mt-2 rounded border p-2 text-xs focus:outline-none focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+          style={{ borderColor: 'var(--danger)' }}
+        >
+          {preview.isLoading ? (
+            <p style={{ color: 'var(--text-secondary)' }}>Counting what would be deleted…</p>
+          ) : preview.isError ? (
+            <p style={{ color: 'var(--text-danger)' }}>
+              Could not count what would be deleted: {preview.error.message}
+            </p>
+          ) : p ? (
+            <>
+              <p style={{ color: 'var(--text-primary)' }}>
+                Remove the {site} account <strong>{account.username}</strong> from this player? This
+                deletes from Chess Review:
+              </p>
+              <ul className="list-disc pl-5 mt-1 space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
+                <li>
+                  {plural(p.games, `game from ${site}`, `games from ${site}`)}
+                  {p.analyzed_games > 0 ? ` (${num(p.analyzed_games)} analyzed)` : ''}
+                </li>
+                <li>{p.games_with_notes > 0 ? `your notes on ${plural(p.games_with_notes, 'of these games', 'of these games')}` : 'no notes (none of these games has one)'}</li>
+                <li>{p.bookmarked_games > 0 ? `${plural(p.bookmarked_games, 'bookmark')}` : 'no bookmarks'}</li>
+                <li>
+                  {p.practice_attempts > 0 ? `${plural(p.practice_attempts, 'practice attempt')} on positions from these games` : 'no practice attempts'}
+                  {p.daily_items > 0 ? `, and ${plural(p.daily_items, 'position')} of your daily practice sets` : ''}
+                </li>
+              </ul>
+              <p className="mt-1" style={{ color: 'var(--text-secondary)' }}>
+                Your games from the other site, with their notes, bookmarks and practice history,
+                stay. Before anything is deleted, Chess Review saves a copy of its database next to
+                it. Nothing changes on {site} itself.
+              </p>
+              {!p.can_remove && p.reason && (
+                <p className="mt-1" style={{ color: 'var(--warning)' }}>
+                  <span aria-hidden>⚠ </span>{p.reason}
+                </p>
+              )}
+            </>
+          ) : null}
+          {error && (
+            <p role="alert" className="mt-1" style={{ color: 'var(--text-danger)' }}>{error}</p>
+          )}
+          <div className="mt-1.5 flex gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={remove}
+              disabled={!p || !p.can_remove || removing}
+              className="px-2 py-1 border rounded disabled:opacity-40 transition-colors"
+              style={{ borderColor: 'var(--danger)', color: 'var(--text-danger)' }}
+            >
+              {removing ? 'Removing…' : `Remove ${site} account`}
+            </button>
+            <button type="button" onClick={close} disabled={removing} className={outlineButton}>
+              Keep it
+            </button>
+          </div>
+        </div>
+      )}
+    </li>
+  )
+}
+
+// Link the player's account at the source it has none at yet, then import its
+// games. Same username rules and messages as the import page.
+function LinkAccount({ player, provider, onStart, onDone }: {
+  player: Player
+  provider: Provider
+  onStart: () => void
+  onDone: (text: ReactNode, error?: boolean) => void
+}) {
+  const queryClient = useQueryClient()
+  const id = useId()
+  const site = providerName(provider)
+  const [username, setUsername] = useState('')
+  const [pending, setPending] = useState(false)
+  // A problem with the name (shape, unknown at the source, linked already).
+  const [fieldError, setFieldError] = useState<string | null>(null)
+  // The source could not be reached to check the name: the user may go on.
+  const [unverified, setUnverified] = useState<string | null>(null)
+  const [otherError, setOtherError] = useState<string | null>(null)
+
+  const clearMessages = () => {
+    setFieldError(null)
+    setUnverified(null)
+    setOtherError(null)
+  }
+
+  const submit = async (allowUnverified = false) => {
+    const name = username.trim()
+    clearMessages()
+    if (!name) return
+    if (!USERNAME_PATTERN.test(name)) {
+      setFieldError(`A ${site} username has only letters, digits, '_' and '-' (no spaces).`)
+      return
+    }
+    onStart()
+    setPending(true)
+    let linked: Player
+    try {
+      linked = await linkAccount(player.id, provider, name, { allowUnverified })
+    } catch (e) {
+      setPending(false)
+      if (isApiError(e, 422) || isApiError(e, 409)) setFieldError(e.message)
+      else if (isApiError(e, 502)) setUnverified(e.message)
+      else setOtherError(e instanceof Error ? e.message : `Could not link the ${site} account.`)
+      return
+    }
+    setUsername('')
+    void refreshAfterAccountChange(queryClient, linked)
+    // Linking imports nothing by itself: start the import now.
+    try {
+      const { job_id, started } = await startImport(player.id)
+      setStoredImport({ playerId: player.id, jobId: job_id })
+      if (started) {
+        onDone(<>Linked the {site} account {name}. Its games are being imported; the panel at the top right shows the progress.</>)
+      } else {
+        // A running import fetches the new account too while it is still
+        // downloading; a job that only analyzes stored games does not (the
+        // next import does). See tasks.py::_import_games.
+        const job = await getImportStatus(player.id).catch(() => null)
+        onDone(job && (job.kind === 'recovery' || job.kind === 'reanalysis')
+          ? <>Linked the {site} account {name}. A job that analyzes stored games is running; its games are imported when you check for new games after it has finished, or at the next start.</>
+          : <>Linked the {site} account {name}. An import is running: it fetches these games too if it is still downloading. If they are missing when it has finished, use Check for new games now.</>)
+      }
+    } catch (e) {
+      onDone(
+        <>Linked the {site} account {name}, but its import could not start: {e instanceof Error ? e.message : 'unknown error'} Use Check for new games now below.</>,
+        true,
+      )
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const errorId = `${id}-error`
+  return (
+    <div className="mt-3">
+      <label htmlFor={id} className="text-sm block" style={{ color: 'var(--text-secondary)' }}>
+        Link your {site} account
+      </label>
+      <div className="mt-1 flex gap-2 flex-wrap">
+        <input
+          id={id}
+          type="text"
+          value={username}
+          placeholder={`${site} username`}
+          autoComplete="off"
+          aria-invalid={fieldError ? true : undefined}
+          aria-describedby={fieldError ? errorId : undefined}
+          disabled={pending}
+          onChange={(e) => {
+            setUsername(e.target.value)
+            clearMessages()
+          }}
+          onKeyDown={(e) => { if (e.key === 'Enter') void submit() }}
+          className={`px-2 py-1 text-sm rounded-md border flex-1 min-w-0 basis-40 max-w-72 focus:outline-none ${
+            fieldError ? 'border-red-500' : 'focus:border-indigo-500'
+          }`}
+          style={{ ...inputStyle, borderColor: fieldError ? undefined : 'var(--border)' }}
+        />
+        <button
+          type="button"
+          onClick={() => void submit()}
+          disabled={!username.trim() || pending}
+          className={primaryButton}
+        >
+          {pending ? `Checking ${site}…` : 'Link and import'}
+        </button>
+      </div>
+      {fieldError && (
+        <p id={errorId} role="alert" className="text-xs mt-1 text-red-400">{fieldError}</p>
+      )}
+      {unverified && (
+        <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+          <p className="text-amber-400">⚠ {unverified}</p>
+          <p className="mt-1" style={{ color: 'var(--text-secondary)' }}>
+            The username could not be checked on {site}. You can continue
+            anyway; if it doesn&apos;t exist, the import will say so.
+          </p>
+          <button type="button" onClick={() => void submit(true)} disabled={pending}
+            className={`mt-2 ${outlineButton}`}>
+            Continue anyway
+          </button>
+        </div>
+      )}
+      {otherError && <p role="alert" className="text-xs mt-1 text-red-400">{otherError}</p>}
+      <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+        Its games are imported right after linking. Opening names that the two sites word
+        differently stay separate rows on the Openings page.
+      </p>
+    </div>
+  )
+}
+
+function ImportButtons({ playerId, source, checks }: {
+  playerId: string
+  /** "chess.com", or "chess.com and Lichess". */
+  source: string
+  /** The sentence on what is checked for new games, and whose. */
+  checks: ReactNode
+}) {
   const [state, setState] = useState<'idle' | 'starting' | 'started' | 'running'>('idle')
   const [error, setError] = useState<string | null>(null)
   const [confirmFull, setConfirmFull] = useState(false)
@@ -784,8 +1174,7 @@ function ImportButtons({ playerId, username, source }: { playerId: string; usern
   return (
     <div className="pb-3">
       <p className="text-sm mb-2" style={{ color: 'var(--text-secondary)' }}>
-        Chess Review checks {source} for new games of <strong>{username}</strong> each time it
-        starts. <em>Check for new games</em> fetches only the months since the last import;{' '}
+        {checks} <em>Check for new games</em> fetches only the months since the last import;{' '}
         <em>Force import</em> reads the whole history again and is only needed when games are
         missing.
       </p>
