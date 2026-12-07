@@ -103,13 +103,13 @@ def _error_page(message: str) -> str:
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Chess Review</title>
 <style>
-  body {{ background:#1a1a2e; color:#e5e7eb; font-family:system-ui,sans-serif;
+  body {{ background:#0c0c17; color:#e5e7eb; font-family:system-ui,sans-serif;
          display:flex; align-items:center; justify-content:center; height:100vh; margin:0; }}
-  .card {{ background:#16162a; border:1px solid #374151; border-radius:8px;
+  .card {{ background:#19192e; border:1px solid #374151; border-radius:8px;
           padding:24px 28px; max-width:560px; }}
   h1 {{ font-size:18px; margin:0 0 8px; color:#f87171; }}
   p {{ font-size:14px; line-height:1.5; color:#9ca3af; margin:8px 0; }}
-  code {{ background:#0f0f1f; padding:2px 6px; border-radius:4px; color:#e5e7eb;
+  code {{ background:#0c0c17; padding:2px 6px; border-radius:4px; color:#e5e7eb;
           word-break:break-all; user-select:all; }}
 </style></head>
 <body><div class="card">

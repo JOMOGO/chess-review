@@ -358,7 +358,7 @@ export default function ImportToast() {
       // never so tall that it reaches the update notice at the bottom right.
       className="w-full sm:fixed sm:top-16 sm:right-[var(--page-gutter)] sm:w-80 sm:z-50
                  sm:max-h-[calc(100dvh-13rem)] sm:overflow-y-auto
-                 bg-[#16162a] border border-gray-700 rounded-lg shadow-xl p-3 space-y-2 [overflow-wrap:anywhere]"
+                 bg-card border border-gray-700 rounded-lg shadow-xl p-3 space-y-2 [overflow-wrap:anywhere]"
     >
       {/* Engine status */}
       <div className="flex items-center justify-between">

@@ -212,7 +212,7 @@ function Outcomes({ data, playerId, range, timeClass }: SectionProps) {
                     <li key={r.reason}>
                       <Link
                         to={listHref(playerId, r.reason, o.result, range, timeClass)}
-                        className="block rounded px-1 -mx-1 hover:bg-gray-700/50"
+                        className="block rounded px-1 -mx-1 hover:bg-raised"
                         title={`Show these ${r.count} games in the game list`}
                       >
                         <div className="flex justify-between text-xs">

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Cards stand out from the page in the dark theme.** The page background is darker and the cards a little lighter, so every card, panel and list row is clearly set off from the page at a glance; blocks inside a card (such as the analysis profiles in Settings), the current row and a row under the mouse are lighter again, and tooltips now take that lighter tone too, so one over a card no longer blends into it. The same calm indigo-navy as before; the grey hint text and the red of the "blunder pattern" label are a shade lighter so they stay easy to read on the lighter blocks. The light theme is unchanged.
+
 ## [2.5.0] - 2026-12-07
 
 ### Added

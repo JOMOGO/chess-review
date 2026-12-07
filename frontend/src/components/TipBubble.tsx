@@ -81,7 +81,7 @@ export default function TipBubble({
         maxWidth: `calc(100vw - ${2 * MARGIN}px)`,
         visibility: 'hidden',
         color: 'var(--text-primary)',
-        background: 'var(--bg-card)',
+        background: 'var(--tooltip-bg)',
         borderColor: 'var(--border)',
       }}
     >

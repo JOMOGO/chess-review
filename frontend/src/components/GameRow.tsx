@@ -54,7 +54,7 @@ export default function GameRow({
         to={to}
         state={{ from }}
         title={title}
-        className="block rounded px-2 py-1.5 text-xs flex items-center justify-between hover:bg-gray-700/50"
+        className="block rounded px-2 py-1.5 text-xs flex items-center justify-between hover:bg-raised"
         style={{ color: 'var(--text-secondary)' }}
       >
         <span className="truncate min-w-0">

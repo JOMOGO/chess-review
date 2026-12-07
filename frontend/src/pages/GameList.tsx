@@ -696,7 +696,7 @@ function MultiSelect({
               role="checkbox"
               aria-checked={selected.includes(opt.value)}
               onClick={() => toggle(opt.value)}
-              className="w-full px-3 py-2 text-sm text-left flex items-center gap-2 hover:bg-gray-700/50"
+              className="w-full px-3 py-2 text-sm text-left flex items-center gap-2 hover:bg-raised"
               style={{
                 color: selected.includes(opt.value)
                   ? 'var(--text-primary)'

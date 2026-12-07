@@ -681,7 +681,7 @@ export default function GameReview() {
       {/* Game meta header — back button is inline so we don't burn a whole
           row on a single 36px link. Width capped on lg+ (see topBarW). */}
       <div
-        className={`bg-[#16162a] border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm ${capped}`}
+        className={`bg-card border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm ${capped}`}
       >
         {backTo ? (
           <Link
@@ -774,7 +774,7 @@ export default function GameReview() {
             style={{ color: saved.ok ? 'var(--success)' : 'var(--text-danger)' }}>
             <span>{saved.text}</span>
             <button type="button" onClick={() => setSaved(null)} aria-label="Dismiss"
-              className="px-1 rounded hover:bg-gray-700/50" style={{ color: 'var(--text-muted)' }}>
+              className="px-1 rounded hover:bg-raised" style={{ color: 'var(--text-muted)' }}>
               ×
             </button>
           </p>
@@ -1028,7 +1028,7 @@ export default function GameReview() {
           />
 
           {/* Accuracy & classification summary */}
-          <div className="bg-[#16162a] border border-gray-700 rounded-lg p-4">
+          <div className="bg-card border border-gray-700 rounded-lg p-4">
             <div className="text-center mb-3">
               {userAccuracy != null ? (
                 <>
@@ -1093,7 +1093,7 @@ export default function GameReview() {
           {/* Current move info — mainline only (the variation bar covers the
               explored line). */}
           {!variation && currentMove && (
-            <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
+            <div className="bg-card border border-gray-700 rounded-lg p-3">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-white">
                   {Math.ceil(currentMove.ply / 2)}{currentMove.ply % 2 === 1 ? '.' : '...'} {currentMove.san}
@@ -1120,7 +1120,7 @@ export default function GameReview() {
           {/* The game analysis' best move and main line from the current
               mainline position, and what was played instead. */}
           {!variation && bestSan && nextMove && (
-            <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
+            <div className="bg-card border border-gray-700 rounded-lg p-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <span
@@ -1169,7 +1169,7 @@ export default function GameReview() {
               maximum height with its own scrollbar, so a long game doesn't
               make the page endless. Clicking a move returns to the mainline
               at that ply. */}
-          <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3 overflow-y-auto flex-1 min-h-0 max-h-[60vh] lg:max-h-none">
+          <div className="bg-card border border-gray-700 rounded-lg p-3 overflow-y-auto flex-1 min-h-0 max-h-[60vh] lg:max-h-none">
             <div className="grid grid-cols-[32px_1fr_1fr] gap-y-0.5 text-sm">
               {game.moves.reduce<Array<{ num: number; white?: typeof game.moves[0]; black?: typeof game.moves[0] }>>(
                 (acc, move) => {
@@ -1230,7 +1230,7 @@ function GameNotes({ gameId, playerId, initial }: { gameId: string; playerId: st
   else if (text !== savedText) statusText = 'Unsaved changes'
 
   return (
-    <div className="bg-[#16162a] border border-gray-700 rounded-lg p-3">
+    <div className="bg-card border border-gray-700 rounded-lg p-3">
       <label htmlFor={`notes-${gameId}`} className="text-[11px] uppercase tracking-wide block mb-1"
         style={{ color: 'var(--text-muted)' }}>
         Your note
@@ -1270,7 +1270,7 @@ function NavBtn({ onClick, label, title, disabled = false }: {
       title={title}
       aria-label={title}
       disabled={disabled}
-      className="w-7 h-7 rounded flex items-center justify-center bg-[#16162a] border border-gray-600 hover:bg-gray-700 text-xs transition-colors disabled:opacity-40 disabled:hover:bg-[#16162a]"
+      className="w-7 h-7 rounded flex items-center justify-center bg-card border border-gray-600 hover:bg-gray-700 text-xs transition-colors disabled:opacity-40 disabled:hover:bg-card"
       style={{ color: 'var(--text-primary)' }}
     >
       {label}
@@ -1286,7 +1286,7 @@ function PlayerStrip({ name, rating, color, isUser, toMove }: {
   toMove: boolean
 }) {
   return (
-    <div className="flex items-center gap-2 px-3 py-2 bg-[#16162a] border border-gray-700 rounded">
+    <div className="flex items-center gap-2 px-3 py-2 bg-card border border-gray-700 rounded">
       <span
         className="inline-block rounded-sm border"
         style={{
@@ -1353,7 +1353,7 @@ function VariationBar({ variation, onJump, onReturn }: {
               key={j}
               onClick={() => onJump(j + 1)}
               aria-current={active ? 'step' : undefined}
-              className={`px-1 rounded transition-colors ${active ? 'bg-indigo-600/30' : 'hover:bg-gray-700/50'}`}
+              className={`px-1 rounded transition-colors ${active ? 'bg-indigo-600/30' : 'hover:bg-raised'}`}
               style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             >
               {(isWhite || j === 0) && (
@@ -1458,7 +1458,7 @@ function EnginePanel({
               type="button"
               key={l.rank}
               onClick={() => l.best_move_uci && onPlay(l.best_move_uci)}
-              className={`w-full flex items-center gap-2 text-left px-2 py-1 rounded transition-colors hover:bg-gray-700/50 ${i === 0 ? 'bg-gray-700/30' : ''}`}
+              className={`w-full flex items-center gap-2 text-left px-2 py-1 rounded transition-colors hover:bg-raised ${i === 0 ? 'bg-gray-700/30' : ''}`}
               title="Play this move into your variation"
             >
               <span
@@ -1503,7 +1503,7 @@ function MoveCell({ move, isActive, onClick }: {
   const color = move.is_user_move && move.classification ? classColor(move.classification) : undefined
   return (
     <button onClick={onClick}
-      className={`text-left px-1.5 py-0.5 rounded cursor-pointer text-sm ${isActive ? 'bg-indigo-600/30' : 'hover:bg-gray-700/50'}`}
+      className={`text-left px-1.5 py-0.5 rounded cursor-pointer text-sm ${isActive ? 'bg-indigo-600/30' : 'hover:bg-raised'}`}
       style={{ color: color || 'var(--text-primary)' }}>
       {move.is_user_move && move.classification && move.classification !== 'best' && move.classification !== 'good' && (
         <span className="text-[10px] mr-0.5">{CLASS_ICONS[move.classification]}</span>

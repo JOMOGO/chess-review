@@ -2406,7 +2406,7 @@ function TallyRow({ r, open, onToggle }: { r: TallyRowData; open: boolean; onTog
       aria-expanded={open}
       aria-controls={open ? 'practice-over-time' : undefined}
       aria-label={`${label}: ${plural(r.t.attempts, 'attempt')}, ${shareText(r.t.share)} right at once. ${open ? 'Hide' : 'Show'} it over time`}
-      className={`w-full flex justify-between gap-2 px-1.5 py-0.5 rounded text-left transition-colors ${open ? '' : 'hover:bg-[var(--bg-hover)]'} ${FOCUS}`}
+      className={`w-full flex justify-between gap-2 px-1.5 py-0.5 rounded text-left transition-colors ${open ? '' : 'hover:bg-raised'} ${FOCUS}`}
       style={{
         background: open ? 'var(--bg-hover)' : undefined,
         boxShadow: open ? 'inset 3px 0 0 var(--accent-bg)' : undefined,

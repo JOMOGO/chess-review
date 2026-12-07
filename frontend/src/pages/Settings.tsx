@@ -347,7 +347,7 @@ function AnalysisQuality({ data }: { data: AppSettings }) {
             className="rounded-md border p-2.5"
             style={{
               borderColor: p.key === selected ? 'var(--accent-bg)' : 'var(--border)',
-              background: 'var(--bg-primary)',
+              background: 'var(--bg-block)',
             }}
           >
             <div className="flex items-center gap-2 flex-wrap">
@@ -380,7 +380,7 @@ function AnalysisQuality({ data }: { data: AppSettings }) {
           </li>
         ))}
         {selected === 'custom' && (
-          <li className="rounded-md border p-2.5" style={{ borderColor: 'var(--accent-bg)', background: 'var(--bg-primary)' }}>
+          <li className="rounded-md border p-2.5" style={{ borderColor: 'var(--accent-bg)', background: 'var(--bg-block)' }}>
             <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Custom</span>
             <span className="text-[11px] ml-2" style={{ color: 'var(--text-secondary)' }}>(selected)</span>
             <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>

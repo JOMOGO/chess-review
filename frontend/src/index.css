@@ -10,23 +10,46 @@
 }
 
 /*
- * Theme colours. Text colours are chosen for at least 4.5:1 contrast on the
- * cards (--bg-card), the page background and the hover background of their
- * theme (WCAG formula; the worked-out ratios are in the round-3 notes).
+ * The surfaces as Tailwind colours: `bg-page`, `bg-card`, `bg-raised` (and
+ * `hover:bg-raised`, `border-card`, ...). `inline`, so each utility uses the
+ * theme variable itself and follows the theme (frontend/CLAUDE.md, "Look and
+ * accessibility").
+ */
+@theme inline {
+  --color-page: var(--bg-primary);
+  --color-card: var(--bg-card);
+  --color-raised: var(--bg-hover);
+}
+
+/*
+ * Theme colours. The surfaces form one ladder: the page (--bg-primary) is the
+ * darkest in the dark theme, a card (--bg-card) clearly lighter, and a block
+ * or a hovered / current row inside a card (--bg-hover, `bg-raised`) lighter
+ * again. Text colours are chosen for at least 4.5:1 contrast on all three
+ * surfaces of their theme (WCAG formula). In the dark theme the lightest
+ * backgrounds set the limits: a badge tinted with its own colour
+ * (lib/palette.ts tint()) on a card (a 20% classification tint) and in a
+ * raised block (a 13% recommendation-kind tint), and --text-muted on the
+ * raised surface. Lighter cards or raised blocks need those rechecked.
  * Colours that belong to a key (classification, motif, recommendation kind)
  * are read through lib/palette.ts.
  */
 :root {
-  --bg-primary: #1a1a2e;
-  --bg-card: #16162a;
-  --bg-hover: #1e1e3a;
+  --bg-primary: #0c0c17;
+  --bg-card: #19192e;
+  --bg-hover: #20203a;
+  /* A block inside a card that is not a row (the analysis profiles in
+     Settings): the raised tone here, the page tone in the light theme. */
+  --bg-block: var(--bg-hover);
   --border: #374151;
   --text-primary: #ffffff;
   --text-secondary: #9ca3af;
-  --text-muted: #838a99;
+  --text-muted: #868d9c;
   --chart-grid: #374151;
   --chart-axis: #9ca3af;
-  --tooltip-bg: #16162a;
+  /* Tooltips (charts and TipBubble) sit on the raised tone, so one over a
+     card still stands apart from it, with the border around it. */
+  --tooltip-bg: var(--bg-hover);
   --tooltip-border: #374151;
 
   /* Keyboard focus ring drawn by our own controls (3:1 on the page). */
@@ -130,7 +153,9 @@
   --kind-endgame_pattern: #a3e635;
   --kind-anti_repertoire: #c084fc;
   --kind-tactic_blindspot: #5eead4;
-  --kind-blunder_pattern: #fb5f7a;
+  /* A shade lighter than the red it was, for 4.5:1 on its tint in a raised
+     block (the recommendation catalogue). */
+  --kind-blunder_pattern: #fc647e;
   --kind-time_of_day: #22d3ee;
   --kind-tilt: #fb7185;
   /* Same pair as --motif-pin (checked at 4.5:1 there). */
@@ -142,6 +167,7 @@
   --bg-primary: #f5f6fa;
   --bg-card: #ffffff;
   --bg-hover: #f3f4f6;
+  --bg-block: #f5f6fa;
   --border: #e5e7eb;
   --text-primary: #111827;
   --text-secondary: #4b5563;
@@ -321,14 +347,8 @@ summary.disclosure::-webkit-details-marker {
 }
 
 /* --- Light mode: rewrite hardcoded dark Tailwind tokens to the light palette --- */
-/* Backgrounds */
-[data-theme="light"] .bg-\[\#16162a\],
-[data-theme="light"] .bg-\[\#1e1e3a\] {
-  background: var(--bg-card) !important;
-}
-[data-theme="light"] .bg-\[\#1a1a2e\] {
-  background: var(--bg-primary) !important;
-}
+/* Surfaces need no rule here: bg-page, bg-card and bg-raised follow the
+   theme variables. */
 
 /* Borders */
 [data-theme="light"] .border-gray-700,

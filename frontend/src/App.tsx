@@ -176,8 +176,8 @@ function App() {
   const widthState = useMemo(() => ({ width: pageWidth, setWidth: setPageWidth }), [pageWidth])
   const frame = pageFrameClass(pageWidth)
   const navFrame = pageFrameClass('wide')
-  const bg = theme === 'dark' ? 'bg-[#1a1a2e]' : 'bg-gray-100'
-  const navBg = theme === 'dark' ? 'bg-[#16162a] border-gray-700' : 'bg-white border-gray-200'
+  const bg = theme === 'dark' ? 'bg-page' : 'bg-gray-100'
+  const navBg = theme === 'dark' ? 'bg-card border-gray-700' : 'bg-white border-gray-200'
 
   return (
     <PageWidthContext.Provider value={widthState}>
@@ -260,7 +260,7 @@ function NavMenu({ version, ready }: { version: string | undefined; ready: boole
     }
   }, [open])
 
-  const item = 'block px-3 py-2 rounded-md text-sm hover:bg-gray-700/50'
+  const item = 'block px-3 py-2 rounded-md text-sm hover:bg-raised'
   return (
     <div className="md:hidden">
       <button
