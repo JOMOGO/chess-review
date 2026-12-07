@@ -95,7 +95,7 @@ Nothing real is touched:
   show what is not a page's default: an expanded row, an open block, a
   tooltip, a variation on the board, a hint, a solved puzzle, the typed
   move field (open, and with an error), a started Today's 10 and its
-  summary. The frame page carries out each page's
+  summary, a practice group over time. The frame page carries out each page's
   ``steps`` (see ``STEPS_HELP``) before the picture; the report lists every
   step and whether it worked, and a shot whose steps did not finish is
   rejected. These steps write to the database copy (a started set stays
@@ -314,6 +314,16 @@ PAGES: tuple[Page, ...] = (
              {"click": "main button", "text": ["Start today's"], "optional": True, "after": 1500},
              *({"click": "main button", "text": ["Skip"], "optional": True, "after": 700},)
              * 10,
+         )),
+    # A practice group over time: the first motif of "Your progress" opened
+    # from its row, and a phase opened by its address with the numbers per
+    # period shown.
+    Page("state-practice-group", "/players/{player}/practice?mode=today", "Practice", steps=(
+        {"click": "main aside button[aria-expanded='false']", "text": ["attempt"], "after": 1500},
+    )),
+    Page("state-practice-group-phase",
+         "/players/{player}/practice?mode=today&progress=phase:middlegame", "Practice", steps=(
+             {"click": "main summary", "text": ["The numbers per"], "after": 800},
          )),
 )
 

@@ -303,6 +303,14 @@ export function getPracticeProgress(playerId: string) {
   return request<PracticeProgress>(`/players/${playerId}/practice/progress`);
 }
 
+// One motif or phase over time (backend analytics/practice_trend.py). The
+// range and tempo of the page don't apply.
+export function getPracticeGroupProgress(playerId: string, kind: PracticeGroupKind, key: string) {
+  return request<PracticeGroupProgress>(
+    `/players/${playerId}/practice/progress/${kind}/${encodeURIComponent(key)}`,
+  );
+}
+
 // Is `move` (UCI) a right answer in the position before your move at `ply`?
 // Nothing is stored. 422 when the move is not legal there.
 export function checkPracticeMove(gameId: string, ply: number, move: string) {
@@ -971,6 +979,62 @@ export interface PracticeProgress extends PracticeTally {
   solved: number;
   by_motif: (PracticeTally & { motif: string })[];
   by_phase: (PracticeTally & { phase: string })[];
+}
+
+export type PracticeGroupKind = 'motif' | 'phase';
+
+/** One calendar week or month (local time; `start` is its first day). */
+export interface PracticeGroupPeriod {
+  start: string;
+  /** Attempts in the group and how many were right with the first move. */
+  attempts: number;
+  correct: number;
+  share: number | null;
+  /** Analysed games played in the period. */
+  games: number;
+  /** A phase: your graded moves in it; null for a motif. */
+  moves: number | null;
+  /** Your mistakes, blunders and misses in the phase, or tagged with the motif. */
+  errors: number;
+  /** Errors per 100 moves (phase) or per 100 games (motif); null without any. */
+  rate: number | null;
+}
+
+export interface PracticeGroupSide {
+  start: string;
+  end: string;
+  games: number;
+  moves: number | null;
+  errors: number;
+  rate: number | null;
+}
+
+export interface PracticeGroupProgress {
+  kind: PracticeGroupKind;
+  key: string;
+  practised: boolean;
+  rate_of: 'moves' | 'games';
+  per: number;
+  /** Fewer analysed games than this on either side: no direction. */
+  min_games: number;
+  first_attempt_at: string | null;
+  /** The period holding the first attempt in the group. */
+  first_period: string | null;
+  unit: 'week' | 'month' | null;
+  periods: PracticeGroupPeriod[];
+  practice: { attempts: number; correct: number; share: number | null; positions: number };
+  comparison: {
+    since_days: number;
+    lookback_days: number;
+    min_lookback_days: number;
+    /** Before starts at your first analysed game (less history than the look-back). */
+    from_first_game: boolean;
+    before: PracticeGroupSide;
+    since: PracticeGroupSide;
+    enough: boolean;
+    direction: 'lower' | 'higher' | 'same' | null;
+    same_within: number;
+  } | null;
 }
 
 /** correct: right with the first move; solved: on a later try or after the

@@ -29,9 +29,12 @@ import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLink
 import { MOTIFS, isMotif, motifLabel } from '../lib/motifs'
 import MotifName, { MotifExplanation } from '../components/MotifName'
 import { boardColor, motifColor, tint } from '../lib/palette'
-import { formatDate, formatDueIn, formatUserEval, timeClassLabel } from '../lib/format'
+import { formatDate, formatDueIn, formatUserEval, plural, timeClassLabel } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
 import { makeMove, parseTypedMove, uciMove } from '../lib/chessMoves'
+import { useMotifHostTip } from '../lib/useMotifHostTip'
+import { groupTitle, type PracticeGroup } from '../lib/practiceGroups'
+import PracticeOverTime from './PracticeOverTime'
 
 // Practice: your own errors as puzzles. The rules (which positions, the
 // repetition schedule, when a move counts as right) are in the backend's
@@ -175,6 +178,18 @@ const isPhaseFocus = (f: { kind: string; key: string } | string | null): boolean
 // looking back at an earlier position only shows it.
 
 const SHOWN_PARAM = 'puzzle'
+const PROGRESS_PARAM = 'progress'
+
+/** The group in ?progress= ("motif:fork", "phase:endgame"); unknown values are ignored. */
+function parseGroup(value: string | null): PracticeGroup | null {
+  if (!value) return null
+  const [kind, key] = value.split(':', 2)
+  if (kind === 'motif' && isMotif(key)) return { kind, key }
+  if (kind === 'phase' && isPhase(key)) return { kind, key }
+  return null
+}
+
+const groupRowId = (g: PracticeGroup) => `practice-group-${g.kind}-${g.key}`
 
 /** What a puzzle looks like: in progress (`solving`) or finished. */
 interface PuzzleState {
@@ -282,6 +297,8 @@ export default function Practice() {
   const colorParam = params.get('color')
   // The colour only narrows an opening (you can meet an opening from both sides).
   const color = opening && (colorParam === 'white' || colorParam === 'black') ? colorParam : undefined
+  // The practice group whose progress over time is open (?progress=motif:fork).
+  const group = parseGroup(params.get(PROGRESS_PARAM))
   const modeParam = params.get('mode')
   const mode: Mode = modeParam === 'today' || modeParam === 'free'
     ? modeParam
@@ -296,6 +313,25 @@ export default function Practice() {
       else next.delete(key)
     }
     setParams(next, { replace: true })
+  }
+
+  // Opening or closing a group touches nothing else (not the puzzle in view).
+  const [focusGroup, setFocusGroup] = useState(false)
+  const setGroup = (g: PracticeGroup | null) => {
+    setFocusGroup(g != null)
+    setParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (g) next.set(PROGRESS_PARAM, `${g.kind}:${g.key}`)
+      else next.delete(PROGRESS_PARAM)
+      return next
+    }, { replace: true })
+  }
+  const toggleGroup = (g: PracticeGroup) =>
+    setGroup(group && group.kind === g.kind && group.key === g.key ? null : g)
+  const closeGroup = () => {
+    const row = group ? document.getElementById(groupRowId(group)) : null
+    setGroup(null)
+    row?.focus()
   }
 
   // A new batch for the same filters remounts the session (see loadMore).
@@ -353,7 +389,7 @@ export default function Practice() {
           <div className="min-w-0">
             <DailyPractice playerId={playerId} announce={setAnnouncement} />
           </div>
-          <ProgressPanel playerId={playerId} queue={undefined} />
+          <ProgressPanel playerId={playerId} queue={undefined} openGroup={group} onToggleGroup={toggleGroup} />
         </div>
       ) : (
         <>
@@ -447,9 +483,19 @@ export default function Practice() {
                 />
               )}
             </div>
-            <ProgressPanel playerId={playerId} queue={queue} />
+            <ProgressPanel playerId={playerId} queue={queue} openGroup={group} onToggleGroup={toggleGroup} />
           </div>
         </>
+      )}
+
+      {group && (
+        <PracticeOverTime
+          key={`${group.kind}:${group.key}`}
+          playerId={playerId}
+          group={group}
+          focusOnOpen={focusGroup}
+          onClose={closeGroup}
+        />
       )}
     </div>
   )
@@ -2221,7 +2267,17 @@ function AfterPuzzle({
   )
 }
 
-function ProgressPanel({ playerId, queue }: { playerId: string; queue: PracticeQueue | undefined }) {
+function ProgressPanel({
+  playerId,
+  queue,
+  openGroup,
+  onToggleGroup,
+}: {
+  playerId: string
+  queue: PracticeQueue | undefined
+  openGroup: PracticeGroup | null
+  onToggleGroup: (g: PracticeGroup) => void
+}) {
   const query = useQuery({
     queryKey: ['practiceProgress', playerId],
     queryFn: () => getPracticeProgress(playerId),
@@ -2265,18 +2321,25 @@ function ProgressPanel({ playerId, queue }: { playerId: string; queue: PracticeQ
           </dl>
           <TallyList
             title="By motif"
+            openGroup={openGroup}
+            onToggle={onToggleGroup}
             rows={p.by_motif.map((r) => ({
-              key: r.motif,
-              label: motifLabel(r.motif),
-              name: <MotifName motif={r.motif} />,
+              group: { kind: 'motif', key: r.motif },
               color: motifColor(r.motif),
               t: r,
             }))}
           />
           <TallyList
             title="By phase"
-            rows={p.by_phase.map((r) => ({ key: r.phase, label: PHASE_LABEL[r.phase] ?? r.phase, t: r }))}
+            openGroup={openGroup}
+            onToggle={onToggleGroup}
+            rows={p.by_phase.map((r) => ({ group: { kind: 'phase', key: r.phase }, t: r }))}
           />
+          {(p.by_motif.length > 0 || p.by_phase.length > 0) && (
+            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              Open a motif or phase to see it over time, in practice and in your games.
+            </p>
+          )}
         </>
       ) : null}
     </aside>
@@ -2292,32 +2355,78 @@ function Stat({ label, value }: { label: string; value: string }) {
   )
 }
 
+interface TallyRowData {
+  group: PracticeGroup
+  color?: string
+  t: PracticeTally
+}
+
 function TallyList({
   title,
   rows,
+  openGroup,
+  onToggle,
 }: {
   title: string
-  /** `name`, when given, is shown instead of `label` (a motif name with its explanation). */
-  rows: { key: string; label: string; name?: ReactNode; color?: string; t: PracticeTally }[]
+  rows: TallyRowData[]
+  openGroup: PracticeGroup | null
+  onToggle: (g: PracticeGroup) => void
 }) {
   if (rows.length === 0) return null
   return (
     <div>
       <p className="text-xs uppercase tracking-wide mb-1" style={{ color: 'var(--text-muted)' }}>{title}</p>
-      <ul className="space-y-0.5">
+      <ul className="space-y-0.5 -mx-1.5">
         {rows.map((r) => (
-          <li key={r.key} className="flex justify-between gap-2">
-            {/* p-1 -m-1: room inside the truncation for the focus ring of a motif name. */}
-            <span className="truncate p-1 -m-1" style={{ color: r.color ?? 'var(--text-primary)' }}>{r.name ?? r.label}</span>
-            <span className="whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
-              {r.t.attempts} attempt{r.t.attempts === 1 ? '' : 's'}
-              <b className="ml-2 inline-block w-10 text-right" style={{ color: 'var(--text-primary)' }}>
-                {shareText(r.t.share)}
-              </b>
-            </span>
+          <li key={r.group.key}>
+            <TallyRow
+              r={r}
+              open={!!openGroup && openGroup.kind === r.group.kind && openGroup.key === r.group.key}
+              onToggle={() => onToggle(r.group)}
+            />
           </li>
         ))}
       </ul>
     </div>
+  )
+}
+
+// A row of the tally opens the group over time. The whole row is the
+// button, so a motif's explanation comes from useMotifHostTip (hover or
+// keyboard focus), not from a control inside the button.
+function TallyRow({ r, open, onToggle }: { r: TallyRowData; open: boolean; onToggle: () => void }) {
+  const motifs = r.group.kind === 'motif' ? [r.group.key] : []
+  const { hostProps, anchorRef, nodes } = useMotifHostTip(motifs, { hoverHost: true })
+  const label = groupTitle(r.group)
+  return (
+    <button
+      type="button"
+      id={groupRowId(r.group)}
+      onClick={onToggle}
+      aria-expanded={open}
+      aria-controls={open ? 'practice-over-time' : undefined}
+      aria-label={`${label}: ${plural(r.t.attempts, 'attempt')}, ${shareText(r.t.share)} right at once. ${open ? 'Hide' : 'Show'} it over time`}
+      className={`w-full flex justify-between gap-2 px-1.5 py-0.5 rounded text-left transition-colors ${open ? '' : 'hover:bg-[var(--bg-hover)]'} ${FOCUS}`}
+      style={{
+        background: open ? 'var(--bg-hover)' : undefined,
+        boxShadow: open ? 'inset 3px 0 0 var(--accent-bg)' : undefined,
+      }}
+      {...hostProps}
+    >
+      <span
+        ref={anchorRef}
+        className={`truncate min-w-0 ${nodes ? 'underline decoration-dotted underline-offset-2' : ''}`}
+        style={{ color: r.color ?? 'var(--text-primary)' }}
+      >
+        {label}
+      </span>
+      <span className="whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
+        {r.t.attempts} attempt{r.t.attempts === 1 ? '' : 's'}
+        <b className="ml-2 inline-block w-10 text-right" style={{ color: 'var(--text-primary)' }}>
+          {shareText(r.t.share)}
+        </b>
+      </span>
+      {nodes}
+    </button>
   )
 }

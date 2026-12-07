@@ -50,6 +50,9 @@ The move you intend to play in each position, per colour (`repertoire_moves`, mi
 ### Missed wins and hung pieces stored per game ✓
 The missed-wins and hung-piece recommendations no longer read every move and build a board per blunder on each request: the user's first won position per game (`won_positions`) and the material a blunder or miss left hanging (`game_moves.hung_piece_loss`) are stored where the game is classified, and migration 22 fills them for analysed games. The recommendations say exactly what they said before.
 
+### Practice progress over time ✓
+On the Practice page a motif or phase of *Your progress* opens over time: the attempts at it per calendar week or month (right with the first move, and the others), beside how often that error happened in your analysed games per period (for a phase your mistakes, blunders and misses in it per 100 of your moves in it; for a motif your errors tagged with it per 100 games, as the analysis marks no chances you took), with a mark at the period of the first attempt. Below that the rate in games played before and since the first attempt: "before" covers as many days as have passed since, at least four weeks, from the first analysed game at the earliest. It describes, it does not test: with fewer than 20 games on either side it shows only the counts, and it never says that practice caused a change. Groups follow the current analysis of the practised move (read at request time, nothing new stored).
+
 ### Seeing the pages before a release ✓
 `scripts/screenshots.py` photographs every page at any set of widths, in both themes and in states other than the default, on a copy of a database. `CHESS_REVIEW_DATA_DIR` moves all app data for a trial run. A test with a real browser cache checks that the new interface shows after an update.
 
@@ -69,7 +72,10 @@ The missed-wins and hung-piece recommendations no longer read every move and bui
 - Icons in the navigation; loading placeholders in the shape of the content.
 
 ### Practice and progress
-- Progress over time: whether a weakness shrinks after practising it.
+- Keep a practised move's motif and phase with the attempt (a migration), so a re-classification no longer moves an attempt out of its group or shifts a group's first attempt: today two of the owner's attempts are on moves since regraded as inaccuracies (their motifs are gone), and a move of a daily set is still a blunder but has lost its motif. A reset game (`_reset_games`) has no phase and no motifs until it is analysed again, so its attempts are in no group meanwhile.
+- Openings as a practice group over time.
+- A motif rate with a real denominator: the positions where the motif was there for you, found or missed (the analysis only marks the missed ones).
+- A recommendation based on progress.
 
 ### Repertoire, left open
 - Importing and exporting a repertoire as PGN.

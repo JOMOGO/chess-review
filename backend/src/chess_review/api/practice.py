@@ -1,6 +1,7 @@
 """Practice endpoints: the next positions to practise, a check of a move,
-recording a finished attempt, the progress so far, and the daily set
-("Today's 10": read, start, record an outcome).
+recording a finished attempt, the progress so far (and one motif or phase
+over time), and the daily set ("Today's 10": read, start, record an
+outcome).
 
 The rules (which positions, the repetition schedule, when a move counts as
 right) are in ``analytics/practice.py``. Nothing here is cached: an attempt
@@ -20,12 +21,14 @@ from chess_review.analysis.motifs import ALL_MOTIFS
 from chess_review.analytics import practice_daily
 from chess_review.analytics.common import TimeClass
 from chess_review.analytics.practice import (
+    PHASES,
     Filters,
     find_practice_move,
     judge_move,
     practice_progress,
     practice_queue,
 )
+from chess_review.analytics.practice_trend import GroupKind, group_over_time
 from chess_review.api.deps import require_player
 from chess_review.api.insights import Range, _resolve_since
 from chess_review.db import get_session
@@ -93,6 +96,27 @@ async def get_practice_progress(
     """Positions practised, attempts and the share right with the first
     move, overall and per motif and phase."""
     return await practice_progress(session, player_id)
+
+
+@router.get(
+    "/players/{player_id}/practice/progress/{kind}/{key}",
+    dependencies=[Depends(require_player)],
+)
+async def get_practice_group_progress(
+    player_id: uuid.UUID,
+    kind: GroupKind,
+    key: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """One motif or phase over time: practice per period, the rate of that
+    error in your games per period, and before against since the first
+    attempt in it (``analytics/practice_trend.py``). Every analysed game and
+    every attempt counts: the page's range and tempo don't apply. 422 for
+    an unknown motif or phase."""
+    known = PHASES if kind == "phase" else ALL_MOTIFS
+    if key not in known:
+        raise HTTPException(status_code=422, detail=f"Unknown {kind}.")
+    return await group_over_time(session, player_id, kind, key)
 
 
 @router.post("/practice/check")
