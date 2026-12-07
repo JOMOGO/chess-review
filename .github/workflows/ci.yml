@@ -56,3 +56,33 @@ jobs:
       - name: Frontend build (type check + bundle)
         working-directory: frontend
         run: npm run build
+
+  # Trial: does `build.py --smoke` (start the packaged app against an empty
+  # database and check that it serves the interface) work on a runner?
+  smoke-trial:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend with dev + build extras
+        run: pip install -e "backend[dev,build]"
+
+      # Without Inno Setup build.py stops after the one-dir build and the
+      # smoke test; no installer is made.
+      - name: Build one-dir app and smoke-test it
+        run: python build.py --skip-checks --smoke
