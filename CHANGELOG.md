@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-08
+
+How the app looks: clearer cards in the dark theme, one main button, icons in the navigation, and pages that no longer jump while they load. What the app shows and computes is unchanged.
+
 ### Changed
 - **Cards stand out from the page in the dark theme.** The page background is darker and the cards a little lighter, so every card, panel and list row is clearly set off from the page at a glance; blocks inside a card (such as the analysis profiles in Settings), the current row and a row under the mouse are lighter again, and tooltips now take that lighter tone too, so one over a card no longer blends into it. The same calm indigo-navy as before; the grey hint text and the red of the "blunder pattern" label are a shade lighter so they stay easy to read on the lighter blocks. The light theme is unchanged.
 - **One look for the main button of a screen.** The main action (*Import & Analyze*, *Start today's 10*, *Next* in practice, *Save*, *Re-analyze my games*, *Update now*, *Return to game*, *Back to the dashboard*) is now the same indigo button everywhere: one size, one corner, one weight, darker under the mouse, with a clear ring when reached with the keyboard. Each screen or panel has at most one; the buttons beside it share its height, so a row lines up. A button that can't be used yet turns grey with its text still readable, instead of a faded indigo that was hard to read. In *Settings → Games*, *Link and import* is now an outlined button, so *Re-analyze my games* is the card's one main action. In an explored variation on the game page, the move number of the current move is easier to read.
