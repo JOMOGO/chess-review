@@ -147,48 +147,12 @@ export default function OpeningTree({
     </div>
   )
 
-  if (query.isLoading) {
-    return (
-      <>
-        <div className="filter-row mb-3 text-sm">
-          <SkeletonText className="w-56" />
-          {controls}
-        </div>
-        <LoadingRegion label="Loading…">
-          {/* With one colour in view the tree has the repertoire's help
-              text above it and a star button beside the player's rows. */}
-          {colorFilter !== 'all' && (
-            <div className="text-xs mb-2 max-w-4xl">
-              <SkeletonText className="w-full" />
-              <SkeletonText className="w-full" />
-              <SkeletonText className="w-1/2" />
-            </div>
-          )}
-          <div className="space-y-1">
-            {TREE_PLACEHOLDER_DEPTHS.map((depth, i) => (
-              <div key={i} className={depth > 0 ? 'pl-3 sm:pl-5' : ''}>
-                <div className="flex gap-1">
-                  <div className="@container min-w-0 flex-1">
-                    <SkeletonCard className={`${TREE_ROW_CLASS} rounded`}>
-                      <span className="[grid-area:caret]" />
-                      <SkeletonText className="[grid-area:san] w-14" />
-                      <SkeletonText className="[grid-area:games] text-sm w-16" />
-                      <SkeletonText className="[grid-area:cpl] text-sm w-12" />
-                      <span className="[grid-area:wdl] min-w-0"><Skeleton className="h-2" /></span>
-                      <SkeletonText className="[grid-area:score] text-sm w-9 justify-self-end" />
-                    </SkeletonCard>
-                  </div>
-                  {colorFilter !== 'all' && <span className="w-9 shrink-0" />}
-                </div>
-              </div>
-            ))}
-          </div>
-        </LoadingRegion>
-      </>
-    )
-  }
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
+  // While the tree loads the view renders the same elements around it (the
+  // controls keep a focus, the help text stays put); only the counts and the
+  // tree itself have placeholders.
+  const loading = query.isLoading
   // Total games visible at root = sum of visits across top-level branches.
   // This is how many of your games made it into the tree at the current
   // threshold — handy to compare against your total analyzed-games count.
@@ -197,6 +161,7 @@ export default function OpeningTree({
   return (
     <>
       <div className="filter-row mb-3 text-sm">
+        {loading ? <SkeletonText className="w-56" /> : (
         <span className="min-w-0" style={{ color: 'var(--text-secondary)' }}>
           {nodes.length} first {nodes.length === 1 ? 'move' : 'moves'} · {reachable} games shown
           {colorFilter !== 'all' && (
@@ -205,10 +170,13 @@ export default function OpeningTree({
             </span>
           )}
         </span>
+        )}
         {controls}
       </div>
 
-      {marks && nodes.length > 0 && (
+      {/* The help text needs no data: while loading it is there already when
+          one colour is in view (the repertoire's marks come with it). */}
+      {(loading ? colorFilter !== 'all' : marks && nodes.length > 0) && (
         <p className="text-xs mb-2 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
           Build your repertoire here: the star button beside each of your moves marks it as the move
           you intend to play in that position. One move per position: marking another replaces it,
@@ -222,7 +190,41 @@ export default function OpeningTree({
         <p role="alert" className="text-sm mb-2" style={{ color: 'var(--text-danger)' }}>{markError}</p>
       )}
 
-      {nodes.length === 0 ? (
+      {loading ? (
+        // The first moves with their children right under them (the top
+        // level opens by default), as the real tree: no gap within a branch,
+        // 4 px between branches; a star button's width beside the rows when
+        // one colour is in view.
+        <LoadingRegion label="Loading…" className="space-y-1">
+          {TREE_PLACEHOLDER_BRANCHES.map((children, i) => (
+            <div key={i}>
+              {[0, ...Array.from({ length: children }, () => 1)].map((depth, j) => (
+                <div key={j} className={depth > 0 ? 'pl-3 sm:pl-5' : ''}>
+                  <div className="flex gap-1">
+                    <div className="@container min-w-0 flex-1">
+                      <SkeletonCard className={`${TREE_ROW_CLASS} rounded`}>
+                        <span className="[grid-area:caret]" />
+                        <SkeletonText className="[grid-area:san] w-14" />
+                        <SkeletonText className="[grid-area:games] text-sm w-16" />
+                        {/* A CPL only on the player's own moves (White's at
+                            even depth, Black's at odd), as in the tree: on a
+                            narrow row the opponent's rows have only the bar
+                            on their second line, so they are lower. */}
+                        {(colorFilter === 'white' ? depth % 2 === 0 : colorFilter === 'black' && depth % 2 === 1)
+                          ? <SkeletonText className="[grid-area:cpl] text-sm w-12" />
+                          : <span className="[grid-area:cpl]" />}
+                        <span className="[grid-area:wdl] min-w-0"><Skeleton className="h-2" /></span>
+                        <SkeletonText className="[grid-area:score] text-sm w-9 justify-self-end" />
+                      </SkeletonCard>
+                    </div>
+                    {colorFilter !== 'all' && <span className="w-9 shrink-0" />}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ))}
+        </LoadingRegion>
+      ) : nodes.length === 0 ? (
         <AnalysisEmpty playerId={playerId}>
           No opening data in this range and tempo at min ≥ {minVisits} games. Try
           lowering the threshold or picking a wider range.
@@ -291,9 +293,9 @@ const TREE_ROW_CLASS = [
   '@3xl:gap-x-3 @3xl:grid-cols-[1rem_1fr_5rem_6rem_11rem_3rem]',
 ].join(' ')
 
-// The tree while it loads: a few first moves, the first ones opened (as the
-// top level opens by default), as the depth of each placeholder row.
-const TREE_PLACEHOLDER_DEPTHS = [0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0]
+// The tree while it loads: two first moves, each opened (the top level opens
+// by default) with this many replies under it.
+const TREE_PLACEHOLDER_BRANCHES = [6, 3]
 
 function cplColorClass(avg: number, hasCpl: boolean): string {
   if (!hasCpl) return ''

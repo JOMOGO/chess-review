@@ -105,21 +105,26 @@ Nothing real is touched:
 * Loading pages (``loading-...``, with ``--loading``, which photographs only
   them, or by name in ``--only``) show a page while its data is still on its
   way: the loading placeholders (``frontend/src/components/Skeleton.tsx``).
-  Each has a ``hold``: a pattern of API paths (GET) that never get an
-  answer. Every page once with all its data held (``HOLD_ALL``: everything
-  but the health and update checks), and the loads inside a page (an opened
-  bucket or opening row, the worst moves, the thinking times, the rating
-  line, a practice group) with only that query held, opened by a step where
-  needed. The hold works in the browser, not on the network: in a run with
-  loading pages the server wrapper puts ``HOLD_SCRIPT`` into the app's
-  ``index.html``, which reads the pattern the launch page stored and wraps
-  ``fetch`` (a held request gets a promise that never settles). A response
-  held on the network would stall Edge's virtual time budget, which waits
-  for pending requests. The script also switches off the placeholders'
-  150 ms delay and their pulse, so the picture is stable. For a loading page
-  the per-shot check is turned around: the placeholders must be on the page
-  (``SKELETON``), and their hidden "Loading..." text is expected. On every
-  other page a placeholder counts as "still loading".
+  Each has a ``hold``: a pattern of API paths (GET) that get no answer.
+  Every page once with all its data held (``HOLD_ALL``: everything but the
+  health and update checks), and the loads inside a page (an opened bucket
+  or opening row, the worst moves, the thinking times, the rating line, a
+  practice group) with only that query held, opened by a step where needed.
+  The hold is done in the browser: in a run with loading pages the server
+  wrapper puts ``HOLD_SCRIPT`` into the app's ``index.html``, which reads
+  the pattern the launch page stored and wraps ``fetch``; a held request
+  gets a promise that stays pending (no request goes to the server) until a
+  ``release`` step lets it through. The script also switches off the
+  placeholders' 150 ms delay and their pulse, so the picture is stable. For
+  a loading page the per-shot check is turned around: the placeholders must
+  be on the page (``SKELETON``), and their hidden "Loading..." text is
+  expected. On every other page a placeholder counts as "still loading".
+* ``loading-keep-...`` pages (with ``--loading``) check that what a page
+  shows while it loads stays the same element when the data comes: a step
+  focuses a filter or a control (or opens a ``<details>``), a ``release``
+  step lets the held data through, and ``expect_focus`` / ``expect_open``
+  fail the shot if the focus moved away or the block closed (the control
+  was mounted anew). Their picture shows the loaded page.
 * ``report.txt`` lists the navigation bar's height per theme and width
   (pages size the board to the window height, so it must not change by
   accident).
@@ -224,6 +229,12 @@ class Page:
         --loading or when --only names it."""
         return self.slug.startswith("loading-")
 
+    @property
+    def shows_placeholders(self) -> bool:
+        """A loading page whose picture shows the placeholders (one that
+        releases its held requests in a step shows the loaded page)."""
+        return self.loading and not any(s.get("release") for s in self.steps)
+
 
 # Every API request but the health check (which the app needs to get past its
 # start-up screen) and the update check: the page and everything on it loads.
@@ -231,6 +242,29 @@ HOLD_ALL = r"^/api/(?!health$|update-check$)"
 # The game list of a bucket or an opening (opened by a step), and the other
 # queries inside a page that is answered.
 HOLD_GAMES = r"^/api/players/[^/]+/games$"
+# A range pill of RangeTempoFilters, in the filters a page shows while loading.
+RANGE_PILL = {"css": "main .filter-row button", "text": ["Last week"]}
+
+
+def keep_state(slug: str, path: str, marker: str, hold: str, target: dict[str, Any],
+               change: bool = False, details: bool = False) -> Page:
+    """A loading page that checks that a control shown while the page loads
+    is the same element once the data has come (not mounted anew, which
+    loses the keyboard focus or an open <details>): focus the control (and
+    press it with `change`, which starts a new held query), or open the
+    <details> (`details`), then release the held requests and check."""
+    if details:
+        steps: list[dict[str, Any]] = [
+            {"click": target["css"], "text": target["text"]},
+            {"release": True, "after": 2000},
+            {"expect_open": "main details", "text": target["text"]},
+        ]
+    else:
+        steps = [{"focus": target["css"], "text": target["text"]}]
+        if change:
+            steps.append({"click": target["css"], "text": target["text"], "after": 800})
+        steps += [{"release": True, "after": 2000}, {"expect_focus": True}]
+    return Page(slug, path, marker, hold=hold, steps=tuple(steps))
 
 
 # Every route of frontend/src/App.tsx. A new page is one line here.
@@ -422,6 +456,43 @@ PAGES: tuple[Page, ...] = (
     Page("loading-practice-group",
          "/players/{player}/practice?mode=today&progress=phase:middlegame", "Practice",
          hold=r"^/api/players/[^/]+/practice/progress/[^/]+/[^/]+$"),
+    # The controls a page shows while it loads stay the same elements when the
+    # data comes: the keyboard focus stays on them, an opened block stays open.
+    # The picture shows the loaded page; the steps say whether it held.
+    keep_state("loading-keep-dashboard", "/players/{player}", "{username}",
+               r"^/api/players/[^/]+$", RANGE_PILL),
+    keep_state("loading-keep-openings-list", "/players/{player}/openings?view=list", "Openings",
+               r"^/api/players/[^/]+/insights/opening-stats$",
+               {"css": "main [aria-label='Min games per branch'] button", "text": ["5"]},
+               change=True),
+    keep_state("loading-keep-openings-tree", "/players/{player}/openings?view=tree", "Openings",
+               r"^/api/players/[^/]+/insights/opening-tree$",
+               {"css": "main [aria-label='Min games per branch'] button", "text": ["5"]},
+               change=True),
+    keep_state("loading-keep-phases", "/players/{player}/phases", "Phase Performance",
+               r"^/api/players/[^/]+/insights/phase-performance$", RANGE_PILL),
+    keep_state("loading-keep-time-pressure", "/players/{player}/time", "Time Pressure",
+               r"^/api/players/[^/]+/insights/time-pressure$", RANGE_PILL),
+    keep_state("loading-keep-accuracy", "/players/{player}/accuracy", "Accuracy Trend",
+               r"^/api/players/[^/]+/insights/accuracy-trend$", RANGE_PILL),
+    keep_state("loading-keep-ratings", "/players/{player}/ratings", "Performance by Rating",
+               r"^/api/players/[^/]+/insights/rating-performance$", RANGE_PILL),
+    keep_state("loading-keep-recommendations", "/players/{player}/recommendations",
+               "What should you train?", r"^/api/players/[^/]+/insights/recommendations$", RANGE_PILL),
+    keep_state("loading-keep-recommendations-details", "/players/{player}/recommendations",
+               "What should you train?", r"^/api/players/[^/]+/insights/recommendations$",
+               {"css": "main details > summary", "text": ["How does this work"]}, details=True),
+    keep_state("loading-keep-tactics", "/players/{player}/tactics", "Tactical Patterns",
+               r"^/api/players/[^/]+/insights/motifs$", RANGE_PILL),
+    keep_state("loading-keep-endgames", "/players/{player}/endgames", "Endgame Conversion",
+               r"^/api/players/[^/]+/insights/endgames$", RANGE_PILL),
+    keep_state("loading-keep-game-endings", "/players/{player}/endings", "Game Endings",
+               r"^/api/players/[^/]+/insights/game-endings$", RANGE_PILL),
+    keep_state("loading-keep-games", "/players/{player}/games", "Games",
+               r"^/api/players/[^/]+/games$",
+               {"css": "main button", "text": ["Bookmarked"]}),
+    keep_state("loading-keep-practice-free", "/players/{player}/practice?mode=free", "Practice",
+               r"^/api/players/[^/]+/practice$", RANGE_PILL),
 )
 
 STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
@@ -430,6 +501,11 @@ STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
   {"focus": CSS, ...}: focus it instead (opens a tooltip);
   {"type": CSS, "value": "..", "submit": bool, ...}: type the value into that input (and
       submit its form, as Enter does);
+  {"release": true}: (loading pages) let the held requests through, as if the
+      data arrived now (default wait afterwards 1500 ms);
+  {"expect_focus": true}: the element of the last focus step still has the focus
+      (the same element, still in the page); fails the shot otherwise;
+  {"expect_open": CSS, "text": [..]}: that <details> is open; fails the shot otherwise;
   {"click_move": true}: click pieces until one shows legal targets (GameReview's
       click-to-move marks, also on the repertoire's board), then the first target:
       opens a variation, or plays a move on the repertoire's board;
@@ -512,11 +588,11 @@ def _launch_page(query: str) -> tuple[int, bytes]:
 
 # Loading pages: put into the app's index.html (only in a run with loading
 # pages) before the app's own script. When the launch page stored a pattern
-# under HOLD_KEY, every GET of a matching /api path gets a promise that never
-# settles: the page stays in its loading state, without a pending network
-# request (Edge's virtual time budget waits for those, so a held response
-# would stall the shot). The placeholders' delay and pulse are switched off,
-# so they are on screen, standing still, when the picture is taken.
+# under HOLD_KEY, every GET of a matching /api path gets a promise that stays
+# pending (the request is not sent) until window.__screenshotRelease() (the
+# "release" step) sends the held requests: the page stays in its loading
+# state until then. The placeholders' delay and pulse are switched off, so
+# they are on screen, standing still, when the picture is taken.
 HOLD_KEY = "chess_review_screenshot_hold"
 HOLD_SCRIPT = """<script>
 (function () {
@@ -524,14 +600,27 @@ HOLD_SCRIPT = """<script>
   if (!hold) return;
   var re = new RegExp(hold);
   var fetch0 = window.fetch;
+  var held = [];
+  var released = false;
   window.fetch = function (input, init) {
     var url = typeof input === 'string' ? input : (input && input.url) || String(input);
     var u = new URL(url, location.href);
     var method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-    if (method === 'GET' && u.origin === location.origin && re.test(u.pathname)) {
-      return new Promise(function () {});
+    if (!released && method === 'GET' && u.origin === location.origin && re.test(u.pathname)) {
+      return new Promise(function (resolve, reject) {
+        held.push({ input: input, init: init, resolve: resolve, reject: reject });
+      });
     }
     return fetch0.apply(this, arguments);
+  };
+  // The "release" step: the held requests go out now, and later ones are
+  // no longer held (the data "arrives").
+  window.__screenshotRelease = function () {
+    released = true;
+    var h = held;
+    held = [];
+    h.forEach(function (x) { fetch0(x.input, x.init).then(x.resolve, x.reject); });
+    return h.length;
   };
   var style = document.createElement('style');
   style.textContent = '.skeleton-region, .skeleton { animation: none !important; }';
@@ -613,6 +702,7 @@ function visible(el) { return !!el && el.getClientRects().length > 0; }
 function runSteps(d, w) {
   probe = { state: 'running', steps: [] };
   var i = 0;
+  var lastFocused = null;
   function log(name, ok, info) { probe.steps.push({ step: name, ok: ok, info: info || '' }); }
   function textOf(el) { return (el.textContent || '').replace(/\s+/g, ' ').trim(); }
   function find(s) {
@@ -663,6 +753,35 @@ function runSteps(d, w) {
       + (s.text ? ' "' + s.text.join('|') + '"' : '');
     if (s.wait) { setTimeout(run, s.wait); return; }
     if (s.click_move) { clickMove(function () { setTimeout(run, s.after || 500); }); return; }
+    if (s.release) {
+      // Loading pages: let the held requests through (HOLD_SCRIPT).
+      var n = w.__screenshotRelease ? w.__screenshotRelease() : -1;
+      log('release the held requests', n >= 0, n + ' released');
+      if (n < 0) { probe.state = 'failed'; return; }
+      setTimeout(run, s.after || 1500);
+      return;
+    }
+    if (s.expect_focus) {
+      // The element focused by the last focus step still has the focus: the
+      // same element, still in the page (not replaced by a new one).
+      var ae = d.activeElement;
+      var okf = !!lastFocused && lastFocused.isConnected && ae === lastFocused;
+      log('focus kept on ' + (lastFocused ? textOf(lastFocused).slice(0, 30) : '(nothing focused)'), okf,
+          'active: ' + (ae ? ae.tagName.toLowerCase() + ' "' + textOf(ae).slice(0, 30) + '"' : 'none'));
+      if (!okf) { probe.state = 'failed'; return; }
+      setTimeout(run, 0);
+      return;
+    }
+    if (s.expect_open) {
+      var det = Array.prototype.slice.call(d.querySelectorAll(s.expect_open)).filter(function (el) {
+        return !s.text || s.text.some(function (x) { return textOf(el).indexOf(x) >= 0; });
+      })[0];
+      var oko = !!det && det.open === true;
+      log('still open: ' + s.expect_open, oko, det ? (det.open ? 'open' : 'closed') : 'not found');
+      if (!oko) { probe.state = 'failed'; return; }
+      setTimeout(run, 0);
+      return;
+    }
     var waited = 0;
     (function look() {
       var els = find(s);
@@ -674,7 +793,7 @@ function runSteps(d, w) {
       }
       var targets = s.all ? els : [s.last ? els[els.length - 1] : els[0]];
       targets.forEach(function (el) {
-        if (s.focus) { el.focus(); }
+        if (s.focus) { el.focus(); lastFocused = el; }
         else if (s.type) {
           // Through the native setter and an input event, so React sees it;
           // then the field's form is submitted as Enter would.
@@ -748,8 +867,11 @@ function snap() {
       r.height = h;
     }
     r.overflow = offenders(d, w);
+    // Steps start once the page has content; a loading page (LOADING) may
+    // show only its header and placeholders, which counts as content there.
     if (PROBE && !probe && r.href.indexOf('/__screenshots/') !== 0
-        && d.querySelector('nav') && main && main.textContent.length > 200) {
+        && d.querySelector('nav') && main
+        && (main.textContent.length > 200 || (LOADING && main.querySelector('.skeleton-region')))) {
       setTimeout(function () {
         if (PROBE === 'menu') runMenuProbe(d, w); else runSteps(d, w);
       }, 1500);
@@ -779,6 +901,7 @@ def _frame_page(query: str) -> tuple[int, bytes]:
     except ValueError:
         return 400, b"bad frame request"
     config = (f"var W = {width}, H = {height}, FULL = {'true' if q.get('full') == '1' else 'false'}, "
+              f"LOADING = {'true' if q.get('loading') == '1' else 'false'}, "
               f"PROBE = {json.dumps(q.get('probe', ''))}, "
               f"STEPS = {json.dumps(steps).replace('<', chr(92) + 'u003c')};")
     page = (
@@ -1273,7 +1396,7 @@ def take(edge: Path, profile: Path, shot: Shot, url: str, raw_png: Path,
                 shot.problems.append(f"Edge said: {result.stderr.strip()[-400:]!r}")
         else:
             shot.problems = check_dom(snap["html"], shot.theme, marker, username,
-                                      loading=shot.page.loading)
+                                      loading=shot.page.shows_placeholders)
             if str(snap.get("href", "")).startswith("/__screenshots/"):
                 shot.problems.append("the launch page did not hand over to the app")
             if snap.get("innerWidth") != shot.width:
@@ -1614,6 +1737,7 @@ def main(argv: list[str]) -> int:
                             "w": width, "h": height, "full": "1" if is_full else "0",
                             "probe": page.probe or ("steps" if page.steps else ""),
                             "steps": json.dumps(list(page.steps)), "launch": launch,
+                            "loading": "1" if page.loading else "0",
                         })
                         name = f"{index:02d}-{page.slug}-{theme}-{width}{suffix}.png"
                         shot = Shot(file=name, page=page, theme=theme, width=width,

@@ -114,7 +114,18 @@ export default function PlayerDashboard() {
     </div>
   )
 
-  if (playerQuery.isLoading) return <DashboardSkeleton filters={filters} />
+  // While the player loads: the same root <div> with the filters as its
+  // second child, as in the page below, so they stay the same elements when
+  // the player comes (a focused filter keeps the focus).
+  if (playerQuery.isLoading) {
+    return (
+      <div>
+        <SkeletonText className="text-3xl font-bold w-64 mb-6" />
+        {filters}
+        <DashboardSkeleton />
+      </div>
+    )
+  }
 
   if (playerGone) {
     return (
@@ -459,45 +470,65 @@ function RecentGamesSkeleton() {
   )
 }
 
-/** The dashboard while the player loads: the name, the figures, the training
- * and practice cards, the cards to the other pages and the recent games.
- * The range and tempo filters need no data and are the real ones. */
-function DashboardSkeleton({ filters }: { filters: ReactNode }) {
+/** The dashboard under its filters while the player loads: the figures, the
+ * training and practice cards, the cards to the other pages and the recent
+ * games. */
+function DashboardSkeleton() {
   return (
-    <div>
-      <SkeletonText className="text-3xl font-bold w-64 mb-6" />
-      {filters}
       <LoadingRegion label="Loading...">
         <div className={SUMMARY_GRID}>
           {[0, 1, 2, 3].map((i) => (
-            // The Score card has a line under its number, and the row takes its height.
-            <StatCardSkeleton key={i} label="text-xs leading-6" value="text-2xl font-bold mt-0.5" sub="text-xs mt-0.5" />
+            // The Score card (the third) has a line under its number; its
+            // row takes that height (all four from md, the second row of
+            // two below).
+            <StatCardSkeleton key={i} label="text-xs leading-6" value="text-2xl font-bold mt-0.5"
+              sub={i === 2 ? 'text-xs mt-0.5' : undefined} />
           ))}
         </div>
-        {[0, 1].map((i) => (
-          <SkeletonCard key={i} className="p-4 mb-3">
-            <div className="flex items-center gap-3">
-              <Skeleton className="size-6 shrink-0" />
-              <div className="flex-1 min-w-0">
-                <SkeletonText className="w-48" />
-                <SkeletonText className="text-sm w-72 max-w-full" />
-              </div>
+        {/* What should you train? */}
+        <SkeletonCard className="p-4 mb-3 flex items-center gap-3">
+          <Skeleton className="size-6 shrink-0" />
+          <div className="flex-1 min-w-0">
+            <SkeletonText className="w-48" />
+            <SkeletonText className="text-sm w-72 max-w-full" />
+          </div>
+        </SkeletonCard>
+        {/* The practice card, in PracticeCard's layout: title, line and
+            status, its button and link (wrapping below the text on a narrow
+            window), and the compact streak (the week of small day marks)
+            under a line. */}
+        <SkeletonCard className="p-4 mb-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            <Skeleton className="size-6 shrink-0" />
+            <div className="flex-1 min-w-[14rem]">
+              <SkeletonText className="w-52" />
+              <SkeletonText className="text-sm w-80 max-w-full" />
+              {/* Its line takes two lines on a narrow window. */}
+              <SkeletonText className="text-sm w-40 sm:hidden" />
+              <SkeletonText className="text-xs w-44 mt-1" />
             </div>
-            {/* The practice card: its streak under a line. */}
-            {i === 1 && (
-              <div className="mt-3 pt-3 border-t" style={{ borderColor: 'var(--border)' }}>
-                <SkeletonText className="text-sm w-80 max-w-full" />
-                <SkeletonText className="text-xs w-56 mt-1" />
-              </div>
-            )}
-          </SkeletonCard>
-        ))}
+            <div className="flex items-center gap-3 flex-wrap">
+              <Skeleton className="h-[34px] w-36 rounded-md" />
+              <SkeletonText className="text-sm w-24" />
+            </div>
+          </div>
+          <div className="mt-3 pt-3 border-t text-sm" style={{ borderColor: 'var(--border)' }}>
+            <div className="flex items-center gap-x-3 gap-y-1 flex-wrap">
+              <SkeletonText className="w-28" />
+              <SkeletonText className="w-20" />
+              <Skeleton className="h-[31px] w-44" />
+            </div>
+            <SkeletonText className="text-xs w-56 mt-1" />
+          </div>
+        </SkeletonCard>
         <div className={NAV_GRID}>
           {Array.from({ length: 9 }, (_, i) => (
             <SkeletonCard key={i} className="min-w-0 p-3 sm:p-4">
               <Skeleton className="size-6 mb-1" />
               <SkeletonText className="w-24" />
               <SkeletonText className="text-sm w-36" />
+              {/* Tactics and Endgames: their line wraps in two columns. */}
+              {(i === 6 || i === 7) && <SkeletonText className="text-sm w-20 sm:hidden" />}
             </SkeletonCard>
           ))}
         </div>
@@ -506,7 +537,6 @@ function DashboardSkeleton({ filters }: { filters: ReactNode }) {
           {Array.from({ length: RECENT_GAMES }, (_, i) => <GameRowSkeleton key={i} />)}
         </div>
       </LoadingRegion>
-    </div>
   )
 }
 

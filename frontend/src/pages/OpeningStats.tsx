@@ -319,21 +319,6 @@ export default function OpeningStats({
     </div>
   )
 
-  if (query.isLoading) {
-    // The chart at its height for CHART_TOP_N openings (rows of 40 px while
-    // its labels wrap on a narrow window, 32 px from md), and a few rows.
-    return (
-      <>
-        {controls}
-        <LoadingRegion label="Loading…">
-          <ChartSkeleton className="mb-6 h-[520px] md:h-[424px]" />
-          <div className="space-y-1.5">
-            {Array.from({ length: 8 }, (_, i) => <OpeningRowSkeleton key={i} />)}
-          </div>
-        </LoadingRegion>
-      </>
-    )
-  }
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
 
@@ -361,9 +346,21 @@ export default function OpeningStats({
       (providers?.length ?? 0) > 1
       || sorted.some((o) => Object.keys(o.opponent_rating_by_provider ?? {}).length > 1)
     }>
+      {/* Rendered once, before the body: the same elements while the data
+          loads and after (a focused control keeps the focus). */}
       {controls}
 
-      {sorted.length === 0 ? (
+      {query.isLoading ? (
+        // The chart at its height for CHART_TOP_N openings (rows of 40 px
+        // while its labels wrap on a narrow window, 32 px from md), and a
+        // few rows.
+        <LoadingRegion label="Loading…">
+          <ChartSkeleton className="mb-6 h-[520px] md:h-[424px]" />
+          <div className="space-y-1.5">
+            {Array.from({ length: 8 }, (_, i) => <OpeningRowSkeleton key={i} />)}
+          </div>
+        </LoadingRegion>
+      ) : sorted.length === 0 ? (
         <AnalysisEmpty playerId={playerId}>
           {minGames > 1
             ? `No openings with at least ${minGames} analyzed games in this range and tempo. Try lowering the threshold.`

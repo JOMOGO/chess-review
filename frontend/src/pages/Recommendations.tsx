@@ -103,12 +103,29 @@ export default function Recommendations() {
     </>
   )
 
-  if (query.isLoading) {
-    // The baseline's figures and a few cards; the explanation of how it
-    // works needs no data and is there at once.
+  if (query.isError)
     return (
-      <div>
-        {header}
+      <QueryError
+        message="Couldn't load recommendations."
+        error={query.error}
+        onRetry={() => query.refetch()}
+      />
+    )
+
+  // No data yet while the recommendations are computed. One render for both:
+  // the header, the filters and the explanation of how it works are the same
+  // elements before and after (an opened explanation stays open, a focused
+  // filter keeps the focus); the baseline and the list have placeholders.
+  const data = query.data
+  const recs = data?.recommendations ?? []
+  const tentative = data?.tentative ?? []
+  const baseline = data?.baseline
+
+  return (
+    <div>
+      {header}
+
+      {!baseline ? (
         <LoadingRegion label="Computing…">
           <SkeletonCard className={BASELINE_CARD}>
             {[0, 1, 2, 3].map((i) => (
@@ -119,31 +136,7 @@ export default function Recommendations() {
             ))}
           </SkeletonCard>
         </LoadingRegion>
-        <Catalogue />
-        <div aria-hidden className="skeleton-region space-y-2">
-          {[0, 1, 2, 3, 4].map((i) => <RecommendationCardSkeleton key={i} />)}
-        </div>
-      </div>
-    )
-  }
-  if (query.isError)
-    return (
-      <QueryError
-        message="Couldn't load recommendations."
-        error={query.error}
-        onRetry={() => query.refetch()}
-      />
-    )
-
-  const data = query.data!
-  const recs = data.recommendations
-  const tentative = data.tentative ?? []
-  const baseline = data.baseline
-
-  return (
-    <div>
-      {header}
-
+      ) : (
       <div
         className={`${BASELINE_CARD} border`}
         style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
@@ -158,8 +151,9 @@ export default function Recommendations() {
           value={`${(baseline.blunder_rate * 100).toFixed(1)}%`}
         />
       </div>
+      )}
 
-      {baseline.games === 0 ? (
+      {baseline && (baseline.games === 0 ? (
         // Nothing to rank: say why (nothing imported/analysed yet, or just
         // nothing in this range/tempo) instead of "nothing broken".
         <div className="mb-4">
@@ -168,13 +162,17 @@ export default function Recommendations() {
             rank yet. Pick a wider range or another tempo.
           </AnalysisEmpty>
         </div>
-      ) : data.message && (
+      ) : data?.message && (
         <p className="mb-4" style={{ color: 'var(--text-muted)' }}>{data.message}</p>
-      )}
+      ))}
 
       <Catalogue />
 
-      {recs.length === 0 && baseline.games === 0 ? null : recs.length === 0 ? (
+      {!baseline ? (
+        <div aria-hidden className="skeleton-region space-y-2">
+          {[0, 1, 2, 3, 4].map((i) => <RecommendationCardSkeleton key={i} />)}
+        </div>
+      ) : recs.length === 0 && baseline.games === 0 ? null : recs.length === 0 ? (
         <div
           className="rounded-lg p-6 border text-center"
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
