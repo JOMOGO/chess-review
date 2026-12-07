@@ -9,7 +9,7 @@ Read the one for the area you are about to change before you change it.
 
 ## What this is
 
-A single-user **Windows desktop application** that imports a chess.com or Lichess player's full game history, analyzes every position with Stockfish 19, and surfaces cross-game weaknesses: recommendations, openings, phases, time pressure, tactics, endgames, how games end, and a practice mode on the player's own mistakes.
+A single-user **Windows desktop application** that imports a player's full game history from chess.com, Lichess or both (one player can combine an account at each), analyzes every position with Stockfish 19, and surfaces cross-game weaknesses: recommendations, openings with a repertoire, phases, time pressure, tactics, endgames, how games end, and a practice mode on the player's own mistakes.
 
 - Backend: FastAPI + SQLite (`aiosqlite`, SQLAlchemy 2) + an in-process task queue + a pool of Stockfish processes. Python 3.12+.
 - Frontend: React 19 + Vite + Tailwind 4 + TanStack Query, served by the backend and shown in a `pywebview` (WebView2) window.
