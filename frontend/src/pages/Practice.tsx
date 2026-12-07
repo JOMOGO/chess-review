@@ -23,6 +23,9 @@ import AnalysisEmpty from '../components/AnalysisEmpty'
 import ClassificationBadge from '../components/ClassificationBadge'
 import DisclosureArrow from '../components/DisclosureArrow'
 import StreakBlock from '../components/StreakBlock'
+import {
+  BoardSkeleton, LoadingRegion, Skeleton, SkeletonCard, SkeletonText,
+} from '../components/Skeleton'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, practiceHref, useFromHere } from '../lib/gameLinks'
@@ -94,6 +97,91 @@ const BOARD_COLUMN_STYLE: CSSProperties = { width: 'round(down, min(100%, 80vh),
 const UNDER_BOARD = 144
 // The board never gets smaller than this from the window's height (px).
 const MIN_BOARD_FIT = 256
+
+// Board and panel of a puzzle:
+// - below md stacked, the board on the column's width (at most 80vh);
+// - from md side by side, an exception to "side by side from lg": stacked
+//   at 768 the panel with the moves to make would sit below the fold. The
+//   panel takes at least 18rem, the board the rest, at most what fits in
+//   the window (--board-fit, useBoardFit);
+// - lg and xl: the board column is 520 px (at most 80vh), as before 2.4;
+// - from 2xl the board grows to what fits in the window (never smaller
+//   than the 520 px of xl), leaving the panel at least 23rem.
+const PUZZLE_GRID = 'grid grid-cols-1 md:grid-cols-[minmax(0,min(100%_-_19rem,var(--board-fit,80vh)))_minmax(0,1fr)] lg:grid-cols-[minmax(0,min(520px,80vh))_minmax(0,1fr)] 2xl:grid-cols-[minmax(0,min(max(520px,var(--board-fit,80vh)),100%_-_24rem))_minmax(0,1fr)] gap-4 items-start'
+// The board's column (with the buttons and the key under it): the grid
+// column, at most 80% of the window height, centred while stacked.
+const BOARD_COLUMN = 'min-w-0 w-full max-w-[80vh] mx-auto md:mx-0'
+
+/**
+ * How big a puzzle's board may be so that it, with the buttons and the key
+ * under it, fits in the window below where it starts on the page (used from
+ * md to lg and from 2xl on; see PUZZLE_GRID). Measured from the page top, so
+ * scrolling doesn't change it; again when the window or anything on the page
+ * changes size (a filter row wrapping, a note above the puzzle). Returns the
+ * ref for the grid and its style (--board-fit).
+ */
+function useBoardFit() {
+  const gridRef = useRef<HTMLDivElement>(null)
+  const [boardFit, setBoardFit] = useState<number | null>(null)
+  useLayoutEffect(() => {
+    const el = gridRef.current
+    if (!el) return
+    const recompute = () => {
+      const top = el.getBoundingClientRect().top + window.scrollY
+      const fit = Math.max(MIN_BOARD_FIT, Math.floor((window.innerHeight - top - UNDER_BOARD) / 8) * 8)
+      setBoardFit((prev) => (prev === fit ? prev : fit))
+    }
+    recompute()
+    const ro = new ResizeObserver(recompute)
+    ro.observe(el)
+    ro.observe(document.body)
+    window.addEventListener('resize', recompute)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', recompute)
+    }
+  }, [])
+  const style = boardFit != null ? { '--board-fit': `${boardFit}px` } as CSSProperties : undefined
+  return { gridRef, style }
+}
+
+/** A puzzle while its positions load: the board's square at the size the
+ * board will have (the same grid and measurement) and the panel beside it,
+ * under the line that counts the positions. */
+function PuzzleSkeleton() {
+  const { gridRef, style } = useBoardFit()
+  return (
+    <LoadingRegion label="Loading...">
+      <SkeletonText className="text-xs w-44 mb-2" />
+      <div ref={gridRef} className={PUZZLE_GRID} style={style}>
+        <div className={BOARD_COLUMN} style={BOARD_COLUMN_STYLE}>
+          <BoardSkeleton className="w-full aspect-square" />
+        </div>
+        <SkeletonCard className="p-4 space-y-3">
+          <div className="space-y-1">
+            <SkeletonText className="font-semibold w-48" />
+            <SkeletonText className="text-xs w-36" />
+            <SkeletonText className="text-xs w-full max-w-xs" />
+            <SkeletonText className="text-xs w-40" />
+          </div>
+          <SkeletonText className="text-sm w-48" />
+          <SkeletonText className="text-lg font-semibold w-40" />
+          <SkeletonText className="text-xs w-20" />
+          <div>
+            <SkeletonText className="text-xs w-full max-w-xs" />
+            <SkeletonText className="text-xs w-24" />
+          </div>
+          <div className="flex gap-2">
+            <Skeleton className="h-[34px] w-16 rounded-md" />
+            <Skeleton className="h-[34px] w-28 rounded-md" />
+          </div>
+          <SkeletonText className="text-xs w-24" />
+          <SkeletonText className="text-xs w-full max-w-xs" />
+        </SkeletonCard>
+      </div>
+    </LoadingRegion>
+  )
+}
 
 function isPhase(value: string | null): value is Phase {
   return !!value && (PHASES as readonly string[]).includes(value)
@@ -461,7 +549,7 @@ export default function Practice() {
           <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
             <div className="min-w-0">
               {queueQuery.isLoading ? (
-                <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+                <PuzzleSkeleton />
               ) : !queue ? (
                 queueQuery.isError ? (
                   <QueryError
@@ -541,7 +629,33 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
     onSuccess: (data) => queryClient.setQueryData(['practiceDaily', playerId], data),
   })
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+  if (query.isLoading) {
+    // Whether today's set is started is not known yet: the heading, the
+    // streak and a card, as the page shows before and after a set.
+    return (
+      <LoadingRegion label="Loading...">
+        <SkeletonText className="text-lg font-semibold w-28 mb-3" />
+        <SkeletonCard className="p-4 mb-4 h-[154px]">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <SkeletonText className="text-3xl font-bold w-44" />
+              <SkeletonText className="text-sm w-24" />
+            </div>
+            <div className="hidden sm:flex gap-1">
+              {[0, 1, 2, 3, 4, 5, 6].map((i) => <Skeleton key={i} className="size-7 rounded-full" />)}
+            </div>
+          </div>
+          <SkeletonText className="text-sm w-72 max-w-full mt-3" />
+        </SkeletonCard>
+        <SkeletonCard className="p-4 space-y-3">
+          <SkeletonText className="font-semibold w-40" />
+          <SkeletonText className="text-sm w-full max-w-xl" />
+          <SkeletonText className="text-sm w-2/3" />
+          <Skeleton className="h-[34px] w-40 rounded-md" />
+        </SkeletonCard>
+      </LoadingRegion>
+    )
+  }
   // A failed background refetch keeps the set on screen (and the puzzle in it).
   if (!query.data) {
     return query.isError ? (
@@ -1333,31 +1447,8 @@ function Puzzle({
   const returnFocusRef = useRef<HTMLElement | null>(null)
   const moveFieldId = useId()
 
-  // How big the board may be so that it, with the buttons and the key under
-  // it, fits in the window below where it starts on the page (used from md to
-  // lg and from 2xl on; see the grid below). Measured from the page top, so
-  // scrolling doesn't change it; again when the window or anything on the
-  // page changes size (a filter row wrapping, a note above the puzzle).
-  const gridRef = useRef<HTMLDivElement>(null)
-  const [boardFit, setBoardFit] = useState<number | null>(null)
-  useLayoutEffect(() => {
-    const el = gridRef.current
-    if (!el) return
-    const recompute = () => {
-      const top = el.getBoundingClientRect().top + window.scrollY
-      const fit = Math.max(MIN_BOARD_FIT, Math.floor((window.innerHeight - top - UNDER_BOARD) / 8) * 8)
-      setBoardFit((prev) => (prev === fit ? prev : fit))
-    }
-    recompute()
-    const ro = new ResizeObserver(recompute)
-    ro.observe(el)
-    ro.observe(document.body)
-    window.addEventListener('resize', recompute)
-    return () => {
-      ro.disconnect()
-      window.removeEventListener('resize', recompute)
-    }
-  }, [])
+  // How big the board may be (--board-fit on the grid below).
+  const { gridRef, style: gridStyle } = useBoardFit()
 
   const done = status === 'solved' || status === 'revealed'
   // Moves can be played: your own puzzle, not over, no move being checked.
@@ -1738,26 +1829,13 @@ function Puzzle({
   )
 
   return (
-    // Board and panel:
-    // - below md stacked, the board on the column's width (at most 80vh);
-    // - from md side by side, an exception to "side by side from lg": stacked
-    //   at 768 the panel with the moves to make would sit below the fold. The
-    //   panel takes at least 18rem, the board the rest, at most what fits in
-    //   the window (--board-fit, measured above);
-    // - lg and xl: the board column is 520 px (at most 80vh), as before 2.4;
-    // - from 2xl the board grows to what fits in the window (never smaller
-    //   than the 520 px of xl), leaving the
-    //   panel at least 23rem.
-    <div
-      ref={gridRef}
-      className="grid grid-cols-1 md:grid-cols-[minmax(0,min(100%_-_19rem,var(--board-fit,80vh)))_minmax(0,1fr)] lg:grid-cols-[minmax(0,min(520px,80vh))_minmax(0,1fr)] 2xl:grid-cols-[minmax(0,min(max(520px,var(--board-fit,80vh)),100%_-_24rem))_minmax(0,1fr)] gap-4 items-start"
-      style={boardFit != null ? { '--board-fit': `${boardFit}px` } as CSSProperties : undefined}
-    >
+    // Board and panel (PUZZLE_GRID).
+    <div ref={gridRef} className={PUZZLE_GRID} style={gridStyle}>
       {/* The board's width (and with it the buttons and the key under it):
           the column, at most 80% of the window height, rounded down to a
           multiple of 8 px so the board's 8 squares don't fall on sub-pixel
           boundaries (hairline gaps). Without round() the classes apply. */}
-      <div className="min-w-0 w-full max-w-[80vh] mx-auto md:mx-0" style={BOARD_COLUMN_STYLE}>
+      <div className={BOARD_COLUMN} style={BOARD_COLUMN_STYLE}>
         <div className="w-full aspect-square">
           <Chessboard options={{
             position: boardFen,
@@ -2294,7 +2372,33 @@ function ProgressPanel({
       )}
 
       {query.isLoading ? (
-        <p style={{ color: 'var(--text-muted)' }}>Loading...</p>
+        <LoadingRegion label="Loading..." className="space-y-3">
+          <div className="grid grid-cols-3 gap-2">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="flex flex-col items-center">
+                <SkeletonText className="text-xs w-14" />
+                <SkeletonText className="text-lg font-bold w-10" />
+              </div>
+            ))}
+          </div>
+          {[5, 3].map((rows, i) => (
+            <div key={i}>
+              <SkeletonText className="text-xs w-20 mb-1" />
+              <div className="space-y-0.5">
+                {Array.from({ length: rows }, (_, j) => (
+                  <div key={j} className="flex justify-between gap-3 py-0.5">
+                    <SkeletonText className="w-32" />
+                    <SkeletonText className="w-24" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+          <div className="text-xs">
+            <SkeletonText className="w-full" />
+            <SkeletonText className="w-24" />
+          </div>
+        </LoadingRegion>
       ) : query.isError ? (
         <div className="-mx-3 -mb-3">
           <QueryError compact message="Couldn't load your progress." error={query.error} onRetry={() => query.refetch()} />

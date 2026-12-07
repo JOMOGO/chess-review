@@ -1,8 +1,9 @@
 import { useState, useRef, useEffect, useMemo, useId, type ReactNode } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import BackButton from '../components/BackButton'
-import GameRow from '../components/GameRow'
+import GameRow, { GameRowSkeleton } from '../components/GameRow'
 import SourceLink from '../components/SourceLink'
+import { LoadingRegion, Skeleton, SkeletonText } from '../components/Skeleton'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import {
   listGames, TERMINATIONS, type GameListParams, type Provider, type Termination, type TimeRange,
@@ -37,6 +38,10 @@ const RESULTS = [
 ]
 
 const PAGE_SIZE = 25
+// Two columns of games from 1920 px (read row by row).
+const GAME_LIST_GRID = 'grid grid-cols-1 gap-1.5 3xl:grid-cols-2'
+// Placeholder rows while the first page of games loads.
+const LIST_PLACEHOLDERS = 10
 
 type Sort = NonNullable<GameListParams['sort']>
 type Order = NonNullable<GameListParams['order']>
@@ -445,7 +450,17 @@ export default function GameList() {
       </div>
 
       {query.isLoading && !query.isPlaceholderData && (
-        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        <LoadingRegion label="Loading...">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-3 text-sm">
+            <SkeletonText className="w-56" />
+            <Skeleton className="h-[26px] w-44" />
+          </div>
+          <div className={GAME_LIST_GRID}>
+            {Array.from({ length: LIST_PLACEHOLDERS }, (_, i) => (
+              <GameRowSkeleton key={i} large external metaLines={2} />
+            ))}
+          </div>
+        </LoadingRegion>
       )}
 
       {query.isError && (
@@ -485,8 +500,7 @@ export default function GameList() {
             />
           </div>
 
-          {/* Two columns of games from 1920 px (read row by row). */}
-          <div className="grid grid-cols-1 gap-1.5 3xl:grid-cols-2">
+          <div className={GAME_LIST_GRID}>
             {games.map((g) => {
               const oppRating = g.user_color === 'white' ? g.black_rating : g.white_rating
               const myRating = g.user_color === 'white' ? g.white_rating : g.black_rating

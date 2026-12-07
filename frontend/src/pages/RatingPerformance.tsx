@@ -28,6 +28,23 @@ import { gameHref, useFromHere } from '../lib/gameLinks'
 import FilterGroup from '../components/FilterGroup'
 import { usePageWidth } from '../lib/pageWidth'
 import { useMinWidth } from '../lib/useMinWidth'
+import { GameRowSkeleton } from '../components/GameRow'
+import {
+  ChartSkeleton, LoadingRegion, Skeleton, SkeletonCard, SkeletonText,
+} from '../components/Skeleton'
+
+const BUCKET_CHART_HEIGHT = 'h-[350px] 2xl:h-[400px]'
+// Auto-fill columns: two at 400 px, five at 1280 (so five buckets share one
+// row), up to seven at 1800. `items-start`: an opened bucket grows on its own
+// instead of stretching its neighbours.
+const BUCKET_GRID = 'card-grid card-grid-fit gap-3 items-start [--card-min:10rem] md:[--card-min:14rem]'
+// The games of an opened bucket, under its figures.
+const BUCKET_GAMES_BOX = 'px-3 pb-3 border-t pt-2 space-y-1'
+// The rating line: three figures above the chart; from 2xl in a column
+// beside it. Below sm each figure is one slim row.
+const RATING_LINE_GRID = 'grid grid-cols-1 gap-y-4 gap-x-3 2xl:grid-cols-[18rem_minmax(0,1fr)] 2xl:items-start'
+const RATING_STATS_GRID = 'grid grid-cols-1 sm:grid-cols-3 2xl:grid-cols-1 gap-2 sm:gap-3'
+const RATING_CHART_HEIGHT = 'h-[320px] 2xl:h-[340px]'
 
 export default function RatingPerformance() {
   const { id } = useParams<{ id: string }>()
@@ -67,29 +84,9 @@ export default function RatingPerformance() {
 
   const data = query.data ?? []
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
-
-  // The buckets per source, in the order the backend sends them (chess.com
-  // first). chess.com's and Lichess's ratings are different scales, so each
-  // source gets its own chart and cards; a one-source player sees one block
-  // without a heading, as before.
-  const blocks: { provider: Provider; rows: RatingBucket[] }[] = []
-  for (const d of data) {
-    const p = toProvider(d.provider)
-    const block = blocks.find((b) => b.provider === p)
-    if (block) block.rows.push(d)
-    else blocks.push({ provider: p, rows: [d] })
-  }
-  const severalSources = (playerProviders?.length ?? 0) > 1 || blocks.length > 1
-  // Without ?provider= (an older link), the bucket opens in the first source
-  // that has it.
-  const bucketProvider = openProvider
-    ?? blocks.find((b) => b.rows.some((r) => r.bucket === openBucket))?.provider
-    ?? null
-
-  return (
-    <div>
+  // The page's top, also while its data loads.
+  const header = (severalSources: boolean) => (
+    <>
       <BackButton to={'/players/' + id} label="Dashboard" />
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         ♜ Performance by Rating
@@ -116,6 +113,63 @@ export default function RatingPerformance() {
           <InfoTip>{CPL_EXPLANATION}</InfoTip>
         </span>
       </div>
+    </>
+  )
+
+  if (query.isLoading) {
+    // Until the buckets come, the sources come from the player record.
+    const several = (playerProviders?.length ?? 0) > 1
+    return (
+      <div>
+        {header(several)}
+        <LoadingRegion label="Loading...">
+          <ChartSkeleton className={`${BUCKET_CHART_HEIGHT} mb-6`} />
+          <div className={BUCKET_GRID}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <SkeletonCard key={i} className="p-3">
+                <SkeletonText className="text-xs leading-6 w-20" />
+                <SkeletonText className="text-xl font-bold w-12" />
+                <div className="text-xs mt-1 space-y-0.5">
+                  <SkeletonText className="w-28" />
+                  <SkeletonText className="w-20" />
+                </div>
+              </SkeletonCard>
+            ))}
+          </div>
+        </LoadingRegion>
+        <RatingOverTime
+          playerId={id!}
+          range={range}
+          timeClass={timeClass}
+          severalSources={several}
+          preferredProvider={openProvider}
+        />
+      </div>
+    )
+  }
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
+
+  // The buckets per source, in the order the backend sends them (chess.com
+  // first). chess.com's and Lichess's ratings are different scales, so each
+  // source gets its own chart and cards; a one-source player sees one block
+  // without a heading, as before.
+  const blocks: { provider: Provider; rows: RatingBucket[] }[] = []
+  for (const d of data) {
+    const p = toProvider(d.provider)
+    const block = blocks.find((b) => b.provider === p)
+    if (block) block.rows.push(d)
+    else blocks.push({ provider: p, rows: [d] })
+  }
+  const severalSources = (playerProviders?.length ?? 0) > 1 || blocks.length > 1
+  // Without ?provider= (an older link), the bucket opens in the first source
+  // that has it.
+  const bucketProvider = openProvider
+    ?? blocks.find((b) => b.rows.some((r) => r.bucket === openBucket))?.provider
+    ?? null
+
+  return (
+    <div>
+      {header(severalSources)}
 
       {data.length === 0 ? (
         <AnalysisEmpty playerId={id!}>
@@ -195,7 +249,7 @@ function BucketBlock({
             </h2>
           )}
           <div
-            className="rounded-lg p-4 mb-6 border h-[350px] 2xl:h-[400px]"
+            className={`rounded-lg p-4 mb-6 border ${BUCKET_CHART_HEIGHT}`}
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
           >
             <ResponsiveContainer width="100%" height="100%">
@@ -262,7 +316,7 @@ function BucketBlock({
               buckets share one row), up to seven at 1800. `items-start`:
               an opened bucket grows on its own instead of stretching its
               neighbours. */}
-          <div className="card-grid card-grid-fit gap-3 items-start [--card-min:10rem] md:[--card-min:14rem]">
+          <div className={BUCKET_GRID}>
             {data.map((d) => {
               const isOpen = openBucket === d.bucket
               return (
@@ -399,7 +453,23 @@ function RatingOverTime({
     return (
       <section className="mt-10">
         {heading}
-        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        <LoadingRegion label="Loading...">
+          {/* The choice of series (shown when there is more than one). */}
+          <Skeleton className="h-[26px] w-72 max-w-full mt-1 mb-3" />
+          <SkeletonText className="text-sm w-72 mb-3" />
+          <div className={RATING_LINE_GRID}>
+            <div className={RATING_STATS_GRID}>
+              {[0, 1, 2].map((i) => (
+                <SkeletonCard key={i} className={STAT_CARD_CLASS}>
+                  <SkeletonText className="text-sm w-24" />
+                  <SkeletonText className="text-2xl font-bold w-16" />
+                  <SkeletonText className="text-xs w-36 sm:mt-0.5" />
+                </SkeletonCard>
+              ))}
+            </div>
+            <ChartSkeleton className={`min-w-0 ${RATING_CHART_HEIGHT}`} />
+          </div>
+        </LoadingRegion>
       </section>
     )
   }
@@ -472,8 +542,8 @@ function RatingOverTime({
           </p>
           {/* The three figures above the line; from 2xl in a column beside
               it. Below sm each figure is one slim row. */}
-          <div className="grid grid-cols-1 gap-y-4 gap-x-3 2xl:grid-cols-[18rem_minmax(0,1fr)] 2xl:items-start">
-            <div className="grid grid-cols-1 sm:grid-cols-3 2xl:grid-cols-1 gap-2 sm:gap-3">
+          <div className={RATING_LINE_GRID}>
+            <div className={RATING_STATS_GRID}>
               <RatingStat label={`Highest${site}`} point={series.highest} from={from} />
               <RatingStat label={`Lowest${site}`} point={series.lowest} from={from} />
               <div
@@ -498,7 +568,7 @@ function RatingOverTime({
               </div>
             </div>
             <div
-              className="rounded-lg p-4 border min-w-0 h-[320px] 2xl:h-[340px]"
+              className={`rounded-lg p-4 border min-w-0 ${RATING_CHART_HEIGHT}`}
               style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
             >
               <ResponsiveContainer width="100%" height="100%">
@@ -600,9 +670,9 @@ function BucketGames({
 
   if (q.isLoading) {
     return (
-      <div className="px-3 pb-3 text-xs" style={{ color: 'var(--text-muted)' }}>
-        Loading…
-      </div>
+      <LoadingRegion label="Loading…" className={BUCKET_GAMES_BOX} style={{ borderColor: 'var(--border)' }}>
+        {[0, 1, 2].map((i) => <GameRowSkeleton key={i} variant="compact" />)}
+      </LoadingRegion>
     )
   }
   if (q.isError) {
@@ -627,7 +697,7 @@ function BucketGames({
 
   return (
     <div
-      className="px-3 pb-3 border-t pt-2 space-y-1 max-h-64 overflow-y-auto"
+      className={`${BUCKET_GAMES_BOX} max-h-64 overflow-y-auto`}
       style={{ borderColor: 'var(--border)' }}
     >
       {games.map((g) => {

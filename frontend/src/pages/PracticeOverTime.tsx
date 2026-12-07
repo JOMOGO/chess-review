@@ -10,6 +10,7 @@ import {
 import QueryError from '../components/QueryError'
 import DisclosureArrow from '../components/DisclosureArrow'
 import MotifName from '../components/MotifName'
+import { ChartAreaSkeleton, LoadingRegion, SkeletonText } from '../components/Skeleton'
 import { groupInSentence, groupTitle, type PracticeGroup } from '../lib/practiceGroups'
 import { tint } from '../lib/palette'
 import { formatAxisDate, formatDate, parseTimestamp, plural } from '../lib/format'
@@ -57,6 +58,10 @@ function perText(d: PracticeGroupProgress): string {
 function periodLabel(start: string, unit: 'week' | 'month'): string {
   return formatAxisDate(parseTimestamp(start).getTime(), unit === 'week' ? 'day' : 'month')
 }
+
+// The two charts (in practice, in your games): side by side from lg.
+const CHARTS_GRID = 'grid grid-cols-1 lg:grid-cols-2 gap-4'
+const CHART_HEIGHT = 'h-[200px] sm:h-[220px] 2xl:h-[260px]'
 
 function daysText(n: number): string {
   return n === 0 ? 'less than a day' : plural(n, 'day')
@@ -118,7 +123,19 @@ export default function PracticeOverTime({
       </div>
 
       {query.isLoading ? (
-        <p style={{ color: 'var(--text-muted)' }}>Loading...</p>
+        <LoadingRegion label="Loading..." className="space-y-4">
+          <SkeletonText className="w-full max-w-2xl" />
+          <div className={CHARTS_GRID}>
+            {[0, 1].map((i) => (
+              <div key={i} className="min-w-0 rounded-lg border p-3" style={{ borderColor: 'var(--border)' }}>
+                <SkeletonText className="font-semibold w-28" />
+                <SkeletonText className="text-xs w-full max-w-sm mb-2" />
+                <ChartAreaSkeleton className={CHART_HEIGHT} />
+                <SkeletonText className="text-xs w-48 mt-1" />
+              </div>
+            ))}
+          </div>
+        </LoadingRegion>
       ) : query.isError ? (
         <QueryError compact message="Couldn't load this over time." error={query.error} onRetry={() => query.refetch()} />
       ) : d && !d.practised ? (
@@ -157,7 +174,7 @@ function GroupView({ playerId, group, d }: { playerId: string; group: PracticeGr
         </p>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className={CHARTS_GRID}>
         <ChartCard
           title="In practice"
           caption={`Attempts per ${unit}. The lower part of a bar was right with the first move.`}
@@ -369,7 +386,7 @@ function ChartCard({
     <div className="min-w-0 rounded-lg border p-3" style={{ borderColor: 'var(--border)' }}>
       <h3 className="font-semibold" style={{ color: 'var(--text-primary)' }}>{title}</h3>
       <p className="text-xs mb-2" style={{ color: 'var(--text-secondary)' }}>{caption}</p>
-      <div role="img" aria-label={label} className="h-[200px] sm:h-[220px] 2xl:h-[260px]">
+      <div role="img" aria-label={label} className={CHART_HEIGHT}>
         <ResponsiveContainer width="100%" height="100%">
           {children}
         </ResponsiveContainer>

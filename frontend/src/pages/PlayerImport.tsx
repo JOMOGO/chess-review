@@ -14,6 +14,7 @@ import { formatDate } from '../lib/format'
 import { BackIcon } from '../lib/icons'
 import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
+import { LoadingRegion, SkeletonCard, SkeletonText } from '../components/Skeleton'
 
 // Set by the dashboard when the stored player turned out to be gone from
 // the database (it then clears the stored player and comes here). The
@@ -217,12 +218,24 @@ export default function PlayerImport() {
 // active player and shows its dashboard; it does not start an import
 // (the check for new games when the app opens, or Force import on the
 // Settings page, does that).
+const KNOWN_PLAYERS_BOX = 'mt-10 w-full max-w-md'
+
 function KnownPlayers({ currentId }: { currentId: string | undefined }) {
   const query = useQuery({ queryKey: ['players'], queryFn: listPlayers })
 
   if (query.isLoading) {
     return (
-      <p className="mt-10 text-xs" style={{ color: 'var(--text-muted)' }}>Loading players…</p>
+      <LoadingRegion label="Loading players…" className={KNOWN_PLAYERS_BOX}>
+        <SkeletonText className="text-xs w-32 mb-2" />
+        <div className="space-y-1.5">
+          {[0, 1].map((i) => (
+            <SkeletonCard key={i} className="px-3 py-2">
+              <SkeletonText className="text-sm w-48" />
+              <SkeletonText className="text-xs w-60 mt-0.5" />
+            </SkeletonCard>
+          ))}
+        </div>
+      </LoadingRegion>
     )
   }
   if (query.isError) {
@@ -241,7 +254,7 @@ function KnownPlayers({ currentId }: { currentId: string | undefined }) {
   if (players.length === 0) return null
 
   return (
-    <section className="mt-10 w-full max-w-md" aria-labelledby="known-players-heading">
+    <section className={KNOWN_PLAYERS_BOX} aria-labelledby="known-players-heading">
       <h2
         id="known-players-heading"
         className="text-xs uppercase tracking-wide mb-2"

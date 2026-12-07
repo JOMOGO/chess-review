@@ -14,6 +14,7 @@ import SegmentedControl from '../components/SegmentedControl'
 import FilterGroup from '../components/FilterGroup'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
+import { LoadingRegion, Skeleton, SkeletonCard, SkeletonText } from '../components/Skeleton'
 import { withScope } from '../lib/gameLinks'
 
 const MIN_VISITS_OPTIONS = [1, 2, 5, 10] as const
@@ -129,7 +130,63 @@ export default function OpeningTree({
     [nodes, selectedKey],
   )
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
+  // The view's controls need no data: they are there while it loads too.
+  const controls = (
+    <div className="filter-row sm:ml-auto">
+      <FilterGroup label="You play">
+        <ColorToggle value={colorFilter} onChange={setColorFilter} />
+      </FilterGroup>
+      <FilterGroup label="Min games per branch">
+        <SegmentedControl
+          label="Min games per branch"
+          value={minVisits}
+          onChange={setMinVisits}
+          options={MIN_VISITS_OPTIONS.map((n) => ({ value: n, label: n }))}
+        />
+      </FilterGroup>
+    </div>
+  )
+
+  if (query.isLoading) {
+    return (
+      <>
+        <div className="filter-row mb-3 text-sm">
+          <SkeletonText className="w-56" />
+          {controls}
+        </div>
+        <LoadingRegion label="Loading…">
+          {/* With one colour in view the tree has the repertoire's help
+              text above it and a star button beside the player's rows. */}
+          {colorFilter !== 'all' && (
+            <div className="text-xs mb-2 max-w-4xl">
+              <SkeletonText className="w-full" />
+              <SkeletonText className="w-full" />
+              <SkeletonText className="w-1/2" />
+            </div>
+          )}
+          <div className="space-y-1">
+            {TREE_PLACEHOLDER_DEPTHS.map((depth, i) => (
+              <div key={i} className={depth > 0 ? 'pl-3 sm:pl-5' : ''}>
+                <div className="flex gap-1">
+                  <div className="@container min-w-0 flex-1">
+                    <SkeletonCard className={`${TREE_ROW_CLASS} rounded`}>
+                      <span className="[grid-area:caret]" />
+                      <SkeletonText className="[grid-area:san] w-14" />
+                      <SkeletonText className="[grid-area:games] text-sm w-16" />
+                      <SkeletonText className="[grid-area:cpl] text-sm w-12" />
+                      <span className="[grid-area:wdl] min-w-0"><Skeleton className="h-2" /></span>
+                      <SkeletonText className="[grid-area:score] text-sm w-9 justify-self-end" />
+                    </SkeletonCard>
+                  </div>
+                  {colorFilter !== 'all' && <span className="w-9 shrink-0" />}
+                </div>
+              </div>
+            ))}
+          </div>
+        </LoadingRegion>
+      </>
+    )
+  }
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
   // Total games visible at root = sum of visits across top-level branches.
@@ -148,19 +205,7 @@ export default function OpeningTree({
             </span>
           )}
         </span>
-        <div className="filter-row sm:ml-auto">
-          <FilterGroup label="You play">
-            <ColorToggle value={colorFilter} onChange={setColorFilter} />
-          </FilterGroup>
-          <FilterGroup label="Min games per branch">
-            <SegmentedControl
-              label="Min games per branch"
-              value={minVisits}
-              onChange={setMinVisits}
-              options={MIN_VISITS_OPTIONS.map((n) => ({ value: n, label: n }))}
-            />
-          </FilterGroup>
-        </div>
+        {controls}
       </div>
 
       {marks && nodes.length > 0 && (
@@ -245,6 +290,10 @@ const TREE_ROW_CLASS = [
   "@min-[22.5rem]:[grid-template-areas:'caret_san_games_cpl_wdl_score']",
   '@3xl:gap-x-3 @3xl:grid-cols-[1rem_1fr_5rem_6rem_11rem_3rem]',
 ].join(' ')
+
+// The tree while it loads: a few first moves, the first ones opened (as the
+// top level opens by default), as the depth of each placeholder row.
+const TREE_PLACEHOLDER_DEPTHS = [0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0]
 
 function cplColorClass(avg: number, hasCpl: boolean): string {
   if (!hasCpl) return ''

@@ -20,6 +20,9 @@ import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
 import { formatClock, formatSpent, plural, timeClassLabel } from '../lib/format'
 import FilterGroup from '../components/FilterGroup'
+import {
+  ChartSkeleton, LoadingRegion, Skeleton, SkeletonCard, SkeletonText,
+} from '../components/Skeleton'
 import { usePageWidth } from '../lib/pageWidth'
 
 export default function TimePressure() {
@@ -53,7 +56,75 @@ export default function TimePressure() {
     enabled: !!id,
   })
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+  // The page's top, also while its data loads. Without a choice of the user
+  // the tempo is the backend's pick, unknown until the data comes: a
+  // placeholder of the menu's size until then.
+  const header = (timeClass: ClockedTimeClass | null) => (
+    <>
+      <BackButton to={'/players/' + id} label="Dashboard" />
+      <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
+        Time Pressure
+      </h1>
+      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
+        How your play degrades as the clock runs down, bucketed by the share of
+        your starting time you had left when you moved (so 10% is 6 seconds in
+        a 1-minute game and 90 seconds in a 15-minute game).
+      </p>
+
+      <div className="filter-row mb-5">
+        <RangeTempoFilters range={range} onRangeChange={setRange} />
+        <FilterGroup label="Tempo" htmlFor={timeClass ? 'tp-tempo' : undefined}>
+          {timeClass ? (
+            <select
+              id="tp-tempo"
+              value={timeClass}
+              onChange={(e) => setTimeClass(e.target.value as ClockedTimeClass)}
+              className="px-2 py-1 text-xs rounded-md border"
+              style={{
+                background: 'var(--bg-card)',
+                borderColor: 'var(--border)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {CLOCKED_TIME_CLASSES.map((tc) => (
+                <option key={tc} value={tc}>{timeClassLabel(tc)}</option>
+              ))}
+            </select>
+          ) : (
+            <Skeleton className="w-20 h-[26px] rounded-md" />
+          )}
+        </FilterGroup>
+        <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
+          What is CPL?
+          <InfoTip>{CPL_EXPLANATION}</InfoTip>
+        </span>
+      </div>
+    </>
+  )
+
+  if (query.isLoading) {
+    return (
+      <div>
+        {header(chosen)}
+        <LoadingRegion label="Loading...">
+          <SkeletonText className="text-xs w-full max-w-2xl mb-4" />
+          <div className={BUCKET_ROW}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <SkeletonCard key={i} className={`${BUCKET_CARD} flex flex-col items-center`}>
+                <SkeletonText className="text-xs w-16" />
+                <SkeletonText className="text-xl font-bold w-10" />
+                <SkeletonText className="text-xs w-28" />
+              </SkeletonCard>
+            ))}
+          </div>
+          <div className={`${MOVE_TIME_GRID} 2xl:grid-cols-2`}>
+            <ChartSkeleton className={`min-w-0 ${CLOCK_CHART_HEIGHT}`} />
+            <div className="min-w-0"><ThinkingTimeSkeleton /></div>
+          </div>
+        </LoadingRegion>
+      </div>
+    )
+  }
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
   // The tempo shown: the user's choice, or the one the backend picked.
@@ -72,40 +143,7 @@ export default function TimePressure() {
 
   return (
     <div>
-      <BackButton to={'/players/' + id} label="Dashboard" />
-      <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
-        Time Pressure
-      </h1>
-      <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
-        How your play degrades as the clock runs down, bucketed by the share of
-        your starting time you had left when you moved (so 10% is 6 seconds in
-        a 1-minute game and 90 seconds in a 15-minute game).
-      </p>
-
-      <div className="filter-row mb-5">
-        <RangeTempoFilters range={range} onRangeChange={setRange} />
-        <FilterGroup label="Tempo" htmlFor="tp-tempo">
-          <select
-            id="tp-tempo"
-            value={timeClass}
-            onChange={(e) => setTimeClass(e.target.value as ClockedTimeClass)}
-            className="px-2 py-1 text-xs rounded-md border"
-            style={{
-              background: 'var(--bg-card)',
-              borderColor: 'var(--border)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            {CLOCKED_TIME_CLASSES.map((tc) => (
-              <option key={tc} value={tc}>{timeClassLabel(tc)}</option>
-            ))}
-          </select>
-        </FilterGroup>
-        <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
-          What is CPL?
-          <InfoTip>{CPL_EXPLANATION}</InfoTip>
-        </span>
-      </div>
+      {header(timeClass)}
 
       <p className="text-xs mb-4 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
         {plural(query.data?.games ?? 0, 'game')}
@@ -134,11 +172,11 @@ export default function TimePressure() {
         // The clock buckets (only the non-empty ones come back): two per
         // row below md, an odd last one taking the whole row; from md all
         // in one row.
-        <div className="flex flex-wrap gap-3 mb-8">
+        <div className={BUCKET_ROW}>
           {data.map((d) => (
             <div
               key={d.bucket}
-              className="grow basis-[calc(50%_-_0.375rem)] md:basis-0 min-w-0 rounded-lg p-3 text-center border"
+              className={`${BUCKET_CARD} text-center border`}
               style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
               title={d.label}
             >
@@ -160,7 +198,7 @@ export default function TimePressure() {
         range={range}
         chart={data.length === 0 ? null : (
           <div
-            className="rounded-lg p-4 border min-w-0 h-[350px]"
+            className={`rounded-lg p-4 border min-w-0 ${CLOCK_CHART_HEIGHT}`}
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
           >
             <ResponsiveContainer width="100%" height="100%">
@@ -207,6 +245,38 @@ export default function TimePressure() {
   )
 }
 
+// The clock buckets (only the non-empty ones come back): two per row below
+// md, an odd last one taking the whole row; from md all in one row.
+const BUCKET_ROW = 'flex flex-wrap gap-3 mb-8'
+const BUCKET_CARD = 'grow basis-[calc(50%_-_0.375rem)] md:basis-0 min-w-0 rounded-lg p-3'
+const CLOCK_CHART_HEIGHT = 'h-[350px]'
+// The clock chart and the thinking-time table; side by side from 2xl.
+const MOVE_TIME_GRID = 'grid grid-cols-1 gap-x-6 gap-y-10 items-start'
+
+/** "Thinking time and errors" while it loads: heading, line and the table. */
+function ThinkingTimeSkeleton() {
+  return (
+    <div>
+      <SkeletonText className="text-lg font-semibold w-56 mb-1" />
+      <SkeletonText className="text-sm w-full max-w-md mb-3" />
+      <SkeletonCard className="mb-3">
+        <div className="px-3 py-2 text-xs flex justify-between gap-6">
+          <SkeletonText className="w-40" />
+          <SkeletonText className="w-48" />
+        </div>
+        {[0, 1, 2, 3, 4].map((i) => (
+          <div key={i} className="border-t px-3 py-2 text-sm flex justify-between gap-6"
+            style={{ borderColor: 'var(--border)' }}>
+            <SkeletonText className="w-44" />
+            <SkeletonText className="w-56" />
+          </div>
+        ))}
+      </SkeletonCard>
+      <SkeletonText className="text-xs w-full max-w-lg mb-4" />
+    </div>
+  )
+}
+
 const PHASE_LABEL: Record<string, string> = {
   opening: 'Opening',
   middlegame: 'Middlegame',
@@ -245,7 +315,11 @@ function MoveTimeSections({
     : null
   let thinking: ReactNode
   if (query.isLoading) {
-    thinking = <p style={{ color: 'var(--text-secondary)' }}>Loading thinking times...</p>
+    thinking = (
+      <LoadingRegion label="Loading thinking times...">
+        <ThinkingTimeSkeleton />
+      </LoadingRegion>
+    )
   } else if (query.isError) {
     thinking = (
       <QueryError
@@ -269,7 +343,7 @@ function MoveTimeSections({
   return (
     <>
       <div
-        className={`grid grid-cols-1 gap-x-6 gap-y-10 items-start ${chart == null ? 'mt-10' : ''} ${
+        className={`${MOVE_TIME_GRID} ${chart == null ? 'mt-10' : ''} ${
           sideBySide ? '2xl:grid-cols-2' : ''}`}
       >
         {chart}

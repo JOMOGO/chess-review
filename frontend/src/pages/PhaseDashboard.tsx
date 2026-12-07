@@ -7,7 +7,8 @@ import {
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
-import ExampleCard from '../components/ExampleCard'
+import ExampleCard, { ExampleCardSkeleton } from '../components/ExampleCard'
+import { LoadingRegion, SkeletonCard, SkeletonText } from '../components/Skeleton'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import { CPL_EXPLANATION } from '../lib/explanations'
@@ -63,13 +64,9 @@ export default function PhaseDashboard() {
     enabled: !!id,
   })
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
-
-  const data = query.data ?? []
-
-  return (
-    <div>
+  // The page's top, also while its data loads.
+  const header = (
+    <>
       <BackButton to={'/players/' + id} label="Dashboard" />
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Phase Performance
@@ -91,6 +88,26 @@ export default function PhaseDashboard() {
           <InfoTip>{CPL_EXPLANATION}</InfoTip>
         </span>
       </div>
+    </>
+  )
+
+  if (query.isLoading) {
+    return (
+      <div>
+        {header}
+        <LoadingRegion label="Loading..." className={PHASE_GRID}>
+          {['opening', 'middlegame', 'endgame'].map((p) => <PhaseColumnSkeleton key={p} />)}
+        </LoadingRegion>
+      </div>
+    )
+  }
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
+
+  const data = query.data ?? []
+
+  return (
+    <div>
+      {header}
 
       {data.length === 0 ? (
         <AnalysisEmpty playerId={id!}>
@@ -98,9 +115,7 @@ export default function PhaseDashboard() {
           another tempo.
         </AnalysisEmpty>
       ) : (
-        // One phase per row below lg (at 768 three columns were too narrow
-        // for a move and its opening); three side by side from lg.
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-start">
+        <div className={PHASE_GRID}>
           {data.map((d) => (
             <PhaseColumn
               key={d.phase}
@@ -112,6 +127,59 @@ export default function PhaseDashboard() {
         </div>
       )}
     </div>
+  )
+}
+
+// One phase per row below lg (at 768 three columns were too narrow for a
+// move and its opening); three side by side from lg.
+const PHASE_GRID = 'grid grid-cols-1 lg:grid-cols-3 gap-3 items-start'
+const PHASE_CARD = 'rounded-lg border p-4 flex flex-col gap-3'
+// Two columns of moves when the phase has a full row to itself (a container
+// query: one column inside the three-column layout).
+const WORST_MOVES_GRID = 'grid grid-cols-1 gap-1.5 @2xl:grid-cols-2'
+// Placeholder rows for the worst moves while they load (of EXAMPLES_PER_PHASE).
+const WORST_MOVES_PLACEHOLDERS = 8
+
+function WorstMovesSkeleton() {
+  return (
+    <LoadingRegion label="Loading..." className={WORST_MOVES_GRID}>
+      {Array.from({ length: WORST_MOVES_PLACEHOLDERS }, (_, i) => (
+        <ExampleCardSkeleton key={i} variant="compact" />
+      ))}
+    </LoadingRegion>
+  )
+}
+
+/** A phase's card while the page loads: title, the three figures, the error
+ * rates and the worst moves. */
+function PhaseColumnSkeleton() {
+  return (
+    <SkeletonCard className={PHASE_CARD}>
+      <div className="flex items-center gap-1.5">
+        <SkeletonText className="text-lg w-28" />
+        <SkeletonText className="text-xs w-16 ml-auto" />
+      </div>
+      <div className="flex items-baseline gap-4">
+        {[0, 1, 2].map((i) => (
+          <div key={i} className="flex flex-col">
+            <SkeletonText className="text-[10px] w-8" />
+            <SkeletonText className="text-lg leading-tight w-14" />
+          </div>
+        ))}
+      </div>
+      <SkeletonText className="text-xs w-56" />
+      <div className="@container border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+        <div className="flex items-center justify-between mb-2">
+          <SkeletonText className="text-xs w-20" />
+          <SkeletonText className="text-xs w-24" />
+        </div>
+        <div className={WORST_MOVES_GRID}>
+          {Array.from({ length: WORST_MOVES_PLACEHOLDERS }, (_, i) => (
+            <ExampleCardSkeleton key={i} variant="compact" />
+          ))}
+        </div>
+      </div>
+    </SkeletonCard>
   )
 }
 
@@ -135,7 +203,7 @@ function PhaseColumn({
 
   return (
     <div
-      className="rounded-lg border p-4 flex flex-col gap-3"
+      className={PHASE_CARD}
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
       {/* Phase title */}
@@ -198,7 +266,7 @@ function PhaseColumn({
           </Link>
         </div>
         {examplesQuery.isLoading ? (
-          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+          <WorstMovesSkeleton />
         ) : examplesQuery.isError ? (
           <QueryError
             compact
@@ -211,9 +279,7 @@ function PhaseColumn({
             No mistakes worse than inaccuracy in this range.
           </p>
         ) : (
-          // Two columns of moves when the phase has a full row to itself
-          // (a container query: one column inside the three-column layout).
-          <div className="grid grid-cols-1 gap-1.5 @2xl:grid-cols-2">
+          <div className={WORST_MOVES_GRID}>
             {examples.map((ex) => (
               <ExampleCard
                 key={ex.move_id}

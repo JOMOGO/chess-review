@@ -11,6 +11,7 @@ import FilterGroup from '../components/FilterGroup'
 import QueryError from '../components/QueryError'
 import ResultBadge from '../components/ResultBadge'
 import SegmentedControl from '../components/SegmentedControl'
+import { LoadingRegion, Skeleton, SkeletonCard, SkeletonText } from '../components/Skeleton'
 import { fenKey } from '../lib/chessMoves'
 import { formatDate, plural } from '../lib/format'
 import { gameHref, useFromHere } from '../lib/gameLinks'
@@ -171,7 +172,7 @@ export default function Repertoire({
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)] 2xl:grid-cols-[minmax(0,1fr)_minmax(0,26rem)] gap-4 items-start">
         <div className="min-w-0 space-y-4">
           {query.isLoading ? (
-            <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
+            <RepertoireSkeleton />
           ) : query.isError ? (
             <QueryError error={query.error} onRetry={() => query.refetch()} />
           ) : entries.length === 0 ? (
@@ -246,6 +247,37 @@ export default function Repertoire({
         </section>
       </div>
     </div>
+  )
+}
+
+/** The repertoire while it loads: the summary, the heading of your lines and
+ * a few of its rows (the board beside it needs no data). */
+function RepertoireSkeleton() {
+  const depths = [0, 1, 2, 2, 1, 0, 1]
+  return (
+    <LoadingRegion label="Loading…" className="space-y-4">
+      <SkeletonCard className="rounded p-3 text-sm">
+        <SkeletonText className="w-80 max-w-full" />
+        <div className="mt-1 space-y-0.5">
+          <SkeletonText className="w-56" />
+          <SkeletonText className="w-48" />
+        </div>
+      </SkeletonCard>
+      <div>
+        <SkeletonText className="text-base font-semibold w-44 mb-2" />
+        <div className="space-y-1">
+          {depths.map((depth, i) => (
+            <div key={i} style={{ paddingLeft: depth * 16 }}>
+              <SkeletonCard className="rounded px-3 py-2 text-sm flex items-center gap-x-3">
+                <SkeletonText className="w-16" />
+                <SkeletonText className="text-xs w-48" />
+                <Skeleton className="ml-auto h-[26px] w-28 rounded" />
+              </SkeletonCard>
+            </div>
+          ))}
+        </div>
+      </div>
+    </LoadingRegion>
   )
 }
 

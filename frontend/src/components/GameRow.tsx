@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { colorIcon, formatDate } from '../lib/format'
 import ResultBadge from './ResultBadge'
+import { Skeleton, SkeletonText } from './Skeleton'
 
 /**
  * One game in a list, as a link to its review.
@@ -122,5 +123,71 @@ export default function GameRow({
     >
       {card}
     </Link>
+  )
+}
+
+/**
+ * A GameRow while it loads: the same box, lines and container queries, with
+ * placeholders for the text (put it in a LoadingRegion). `external` mirrors a
+ * row with a link beside it; `metaLines` 2 for a `meta` that takes two lines
+ * in a narrow card (the game list: the opening on a line of its own below
+ * 36rem of card width).
+ */
+export function GameRowSkeleton({
+  variant = 'card',
+  large = false,
+  external = false,
+  metaLines = 1,
+}: {
+  variant?: 'card' | 'compact'
+  large?: boolean
+  external?: boolean
+  metaLines?: 1 | 2
+}) {
+  if (variant === 'compact') {
+    return (
+      <div aria-hidden className="rounded px-2 py-1.5 text-xs flex items-center justify-between gap-3">
+        <SkeletonText className="w-44" />
+        <SkeletonText className="w-24 shrink-0" />
+      </div>
+    )
+  }
+  const card = (
+    <>
+      <div className="flex justify-between items-center gap-x-3">
+        <div className={`flex items-center gap-2 min-w-0 flex-1 ${large ? 'h-7' : 'h-6'}`}>
+          <Skeleton className={`shrink-0 rounded-full ${large ? 'size-[18px]' : 'size-4'}`} />
+          <SkeletonText className="text-sm w-64" />
+        </div>
+        <SkeletonText className="text-sm w-14 shrink-0" />
+      </div>
+      <div
+        className={`flex flex-col gap-0.5 @md:flex-row @md:justify-between @md:gap-3 text-xs mt-1 ${large ? 'ml-7' : 'ml-6'}`}
+      >
+        <div className="min-w-0 flex-1">
+          <SkeletonText className="w-56" />
+          {metaLines === 2 && <SkeletonText className="w-44 @xl:hidden" />}
+        </div>
+        <SkeletonText className="w-16 shrink-0" />
+      </div>
+    </>
+  )
+  const cardStyle = { background: 'var(--bg-card)', borderColor: 'var(--border)' }
+  if (external) {
+    return (
+      <div aria-hidden className="@container rounded-lg border" style={cardStyle}>
+        <div className="flex flex-col @md:flex-row @md:items-end">
+          <div className="flex-1 min-w-0 p-3 pb-1 @md:pb-3">{card}</div>
+          <div className="flex-shrink-0 self-end px-3 pb-3 @md:pl-0 text-xs">
+            <SkeletonText className="w-24" />
+          </div>
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div aria-hidden className="@container rounded-lg p-3 border" style={cardStyle}>
+      {card}
+    </div>
   )
 }

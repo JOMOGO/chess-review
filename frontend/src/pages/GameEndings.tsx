@@ -14,6 +14,7 @@ import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import ResultBadge from '../components/ResultBadge'
+import { LoadingRegion, Skeleton, SkeletonCard, SkeletonText } from '../components/Skeleton'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { usePlayerProviders } from '../lib/usePlayerData'
@@ -52,12 +53,10 @@ export default function GameEndings() {
     enabled: !!id,
   })
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
-  const data = query.data!
-
-  return (
-    <div>
+  // The page's top, also while its data loads (the definitions need the
+  // thresholds from the data: a placeholder for their "i" until then).
+  const header = (definitions: ReactNode) => (
+    <>
       <BackButton to={'/players/' + id} label="Dashboard" />
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Game Endings
@@ -77,11 +76,30 @@ export default function GameEndings() {
         />
         <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           How are positions judged?
-          <InfoTip wide align="right" side="bottom">
-            <Definitions data={data} />
-          </InfoTip>
+          {definitions ?? <Skeleton className="size-4 rounded-full" />}
         </span>
       </div>
+    </>
+  )
+
+  if (query.isLoading) {
+    return (
+      <div>
+        {header(null)}
+        <GameEndingsSkeleton />
+      </div>
+    )
+  }
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
+  const data = query.data!
+
+  return (
+    <div>
+      {header(
+        <InfoTip wide align="right" side="bottom">
+          <Definitions data={data} />
+        </InfoTip>,
+      )}
 
       {data.games === 0 ? (
         <AnalysisEmpty playerId={id!}>
@@ -96,9 +114,7 @@ export default function GameEndings() {
             further down need an eval, so they only look at analysed games.
           </p>
           <Outcomes data={data} playerId={id!} range={range} timeClass={timeClass} />
-          {/* From 2xl: lost on time on the left, the two shorter endings
-              stacked on the right; below that one column, as before. */}
-          <div className="2xl:grid 2xl:grid-cols-2 2xl:gap-x-6 2xl:items-start">
+          <div className={ENDINGS_COLUMNS}>
             <TimeLosses data={data} playerId={id!} range={range} timeClass={timeClass} />
             <div className="min-w-0">
               <ResignedHoldable data={data} playerId={id!} range={range} timeClass={timeClass} />
@@ -108,6 +124,63 @@ export default function GameEndings() {
         </>
       )}
     </div>
+  )
+}
+
+// From 2xl: lost on time on the left, the two shorter endings stacked on the
+// right; below that one column, as before.
+const ENDINGS_COLUMNS = '2xl:grid 2xl:grid-cols-2 2xl:gap-x-6 2xl:items-start'
+const OUTCOME_GRID = 'grid grid-cols-1 md:grid-cols-3 gap-3'
+
+/** The page while its data loads: the summary line, the three outcome cards
+ * and the three endings, each a title and its card. */
+function GameEndingsSkeleton() {
+  const section = (lines: number) => (
+    <div className="mb-8">
+      <SkeletonText className="text-lg font-semibold w-64 mb-2" />
+      <SkeletonCard className="p-4 mb-3">
+        {Array.from({ length: lines }, (_, i) => (
+          <SkeletonText key={i} className={`text-sm max-w-3xl ${i === lines - 1 ? 'w-1/2' : 'w-full'}`} />
+        ))}
+        <SkeletonText className="text-sm w-60 mt-3" />
+      </SkeletonCard>
+    </div>
+  )
+  return (
+    <LoadingRegion label="Loading...">
+      <SkeletonText className="text-xs w-full max-w-xl mb-4" />
+      <section className="mb-8">
+        <SkeletonText className="text-lg font-semibold w-52 mb-2" />
+        <div className={OUTCOME_GRID}>
+          {[0, 1, 2].map((i) => (
+            <SkeletonCard key={i} className="p-4">
+              <div className="flex items-baseline justify-between mb-2">
+                <SkeletonText className="w-16" />
+                <SkeletonText className="text-sm w-20" />
+              </div>
+              <div className="space-y-1.5">
+                {[0, 1, 2, 3].map((j) => (
+                  <div key={j}>
+                    <div className="flex justify-between gap-3 text-xs">
+                      <SkeletonText className="w-24" />
+                      <SkeletonText className="w-16" />
+                    </div>
+                    <Skeleton className="h-1.5 mt-0.5" />
+                  </div>
+                ))}
+              </div>
+            </SkeletonCard>
+          ))}
+        </div>
+      </section>
+      <div className={ENDINGS_COLUMNS}>
+        {section(3)}
+        <div className="min-w-0">
+          {section(2)}
+          {section(2)}
+        </div>
+      </div>
+    </LoadingRegion>
   )
 }
 
@@ -191,7 +264,7 @@ function Outcomes({ data, playerId, range, timeClass }: SectionProps) {
   return (
     <section className="mb-8">
       <SectionTitle>How your games ended</SectionTitle>
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      <div className={OUTCOME_GRID}>
         {data.outcomes.map((o) => (
           <Card key={o.result}>
             <div className="flex items-baseline justify-between mb-2">

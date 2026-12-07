@@ -2,7 +2,7 @@
 
     python scripts/screenshots.py <database.db> [--out DIR] [--player NAME]
         [--widths 400,768,1280,1920,2560] [--themes dark] [--only SLUGS]
-        [--engine working|missing] [--mock-job] [--mock-update] [--states]
+        [--engine working|missing] [--mock-job] [--mock-update] [--states] [--loading]
 
 Starts the backend with the built frontend (``frontend/dist``; run ``npm run
 build`` first) on a free port, photographs every page with headless
@@ -102,6 +102,28 @@ Nothing real is touched:
   started for the following widths, a repertoire move played on the board
   stays in the copy's repertoire), never to the original.
 
+* Loading pages (``loading-...``, with ``--loading``, which photographs only
+  them, or by name in ``--only``) show a page while its data is still on its
+  way: the loading placeholders (``frontend/src/components/Skeleton.tsx``).
+  Each has a ``hold``: a pattern of API paths (GET) that never get an
+  answer. Every page once with all its data held (``HOLD_ALL``: everything
+  but the health and update checks), and the loads inside a page (an opened
+  bucket or opening row, the worst moves, the thinking times, the rating
+  line, a practice group) with only that query held, opened by a step where
+  needed. The hold works in the browser, not on the network: in a run with
+  loading pages the server wrapper puts ``HOLD_SCRIPT`` into the app's
+  ``index.html``, which reads the pattern the launch page stored and wraps
+  ``fetch`` (a held request gets a promise that never settles). A response
+  held on the network would stall Edge's virtual time budget, which waits
+  for pending requests. The script also switches off the placeholders'
+  150 ms delay and their pulse, so the picture is stable. For a loading page
+  the per-shot check is turned around: the placeholders must be on the page
+  (``SKELETON``), and their hidden "Loading..." text is expected. On every
+  other page a placeholder counts as "still loading".
+* ``report.txt`` lists the navigation bar's height per theme and width
+  (pages size the board to the window height, so it must not change by
+  accident).
+
 Not photographed: ``/`` (redirects to the dashboard of the stored player)
 and ``/players/:id/opening-stats`` (an old address that redirects to the
 openings list).
@@ -185,12 +207,30 @@ class Page:
     # block, a started set. Such a page is a "state" and is only
     # photographed with --states or when --only names it.
     steps: tuple[dict[str, Any], ...] = ()
+    # A loading page (``loading-...``): a regular expression for the paths of
+    # API requests (GET) that never get an answer in the browser, so the page
+    # shows its loading placeholders when the picture is taken.
+    hold: str = ""
 
     @property
     def state(self) -> bool:
         """A state page (``state-...``): photographed only with --states or
         when --only names it."""
         return self.slug.startswith("state-")
+
+    @property
+    def loading(self) -> bool:
+        """A loading page (``loading-...``): photographed only with
+        --loading or when --only names it."""
+        return self.slug.startswith("loading-")
+
+
+# Every API request but the health check (which the app needs to get past its
+# start-up screen) and the update check: the page and everything on it loads.
+HOLD_ALL = r"^/api/(?!health$|update-check$)"
+# The game list of a bucket or an opening (opened by a step), and the other
+# queries inside a page that is answered.
+HOLD_GAMES = r"^/api/players/[^/]+/games$"
 
 
 # Every route of frontend/src/App.tsx. A new page is one line here.
@@ -325,6 +365,63 @@ PAGES: tuple[Page, ...] = (
          "/players/{player}/practice?mode=today&progress=phase:middlegame", "Practice", steps=(
              {"click": "main summary", "text": ["The numbers per"], "after": 800},
          )),
+    # Loading states (--loading): the page while its data has not come yet,
+    # with its placeholders (components/Skeleton.tsx). Every page first with
+    # all its data held (HOLD_ALL; the marker is the player in the navigation
+    # bar, which comes from localStorage), then the loads inside a page that
+    # is there: only that query held, opened by a step where it needs one.
+    Page("loading-dashboard", "/players/{player}", "{username}", hold=HOLD_ALL),
+    Page("loading-games", "/players/{player}/games", "Games", hold=HOLD_ALL),
+    Page("loading-game", "/games/{game}?ply=first-error", "{username}", window_from=1024,
+         needs_game=True, fold=True, hold=HOLD_ALL),
+    Page("loading-openings-list", "/players/{player}/openings?view=list", "Openings",
+         hold=HOLD_ALL),
+    Page("loading-openings-tree", "/players/{player}/openings?view=tree", "Openings",
+         hold=HOLD_ALL),
+    Page("loading-openings-repertoire", "/players/{player}/openings?view=repertoire",
+         "Openings", hold=HOLD_ALL),
+    Page("loading-phases", "/players/{player}/phases", "Phase Performance", hold=HOLD_ALL),
+    Page("loading-time-pressure", "/players/{player}/time", "Time Pressure", hold=HOLD_ALL),
+    Page("loading-accuracy", "/players/{player}/accuracy", "Accuracy Trend", hold=HOLD_ALL),
+    Page("loading-ratings", "/players/{player}/ratings", "Performance by Rating",
+         hold=HOLD_ALL),
+    Page("loading-recommendations", "/players/{player}/recommendations",
+         "What should you train?", hold=HOLD_ALL),
+    Page("loading-tactics", "/players/{player}/tactics", "Tactical Patterns", hold=HOLD_ALL),
+    Page("loading-endgames", "/players/{player}/endgames", "Endgame Conversion",
+         hold=HOLD_ALL),
+    Page("loading-game-endings", "/players/{player}/endings", "Game Endings", hold=HOLD_ALL),
+    Page("loading-practice-today", "/players/{player}/practice?mode=today", "Practice",
+         fold=True, hold=HOLD_ALL),
+    Page("loading-practice-free", "/players/{player}/practice?mode=free", "Practice",
+         fold=True, hold=HOLD_ALL),
+    Page("loading-settings", "/settings", "Settings", hold=HOLD_ALL),
+    Page("loading-import", "/import", "Analyze your chess.com or Lichess games",
+         window_from=0, hold=HOLD_ALL),
+    Page("loading-dashboard-games", "/players/{player}", "{username}", hold=HOLD_GAMES),
+    Page("loading-phases-examples", "/players/{player}/phases", "Phase Performance",
+         hold=r"^/api/players/[^/]+/insights/phase-performance/[^/]+$"),
+    Page("loading-time-thinking", "/players/{player}/time", "Time Pressure",
+         hold=r"^/api/players/[^/]+/insights/move-times$"),
+    Page("loading-ratings-history", "/players/{player}/ratings", "Performance by Rating",
+         hold=r"^/api/players/[^/]+/insights/rating-history$"),
+    Page("loading-ratings-bucket", "/players/{player}/ratings", "Performance by Rating",
+         hold=HOLD_GAMES, steps=({"click": "main button[aria-expanded='false']"},)),
+    Page("loading-openings-row", "/players/{player}/openings?view=list", "Openings",
+         hold=HOLD_GAMES, steps=({"click": "main button[aria-expanded='false']"},)),
+    Page("loading-tactics-motif", "/players/{player}/tactics?motif=fork", "Tactical Patterns",
+         hold=r"^/api/players/[^/]+/insights/motifs/[^/]+$"),
+    Page("loading-tactics-punishment", "/players/{player}/tactics", "Tactical Patterns",
+         hold=r"^/api/players/[^/]+/insights/punishment$"),
+    Page("loading-endgames-bucket", "/players/{player}/endgames", "Endgame Conversion",
+         hold=r"^/api/players/[^/]+/insights/endgames/[^/]+$", steps=(
+             {"click": "main button[aria-pressed='false']", "text": [" vs "]},
+         )),
+    Page("loading-practice-progress", "/players/{player}/practice?mode=today", "Practice",
+         hold=r"^/api/players/[^/]+/practice/progress$"),
+    Page("loading-practice-group",
+         "/players/{player}/practice?mode=today&progress=phase:middlegame", "Practice",
+         hold=r"^/api/players/[^/]+/practice/progress/[^/]+/[^/]+$"),
 )
 
 STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
@@ -346,6 +443,8 @@ NOT_READY = (
     re.compile(r"Starting…|Updating the database…|Downloading Stockfish…|"
                r"Starting Stockfish…|Updating Stockfish…|still starting up"),
 )
+# The region of loading placeholders (components/Skeleton.tsx, LoadingRegion).
+SKELETON = re.compile(r"class=\"[^\"]*\bskeleton-region\b")
 # Error states (ErrorBoundary, QueryError).
 ERRORS = re.compile(
     r"This page ran into a problem|Something went wrong loading|Could not load this list"
@@ -379,6 +478,7 @@ def _launch_page(query: str) -> tuple[int, bytes]:
                    "provider": q.get("provider", "")},
         "job": ({"playerId": q.get("id", ""), "jobId": MOCK_JOB_ID}
                 if q.get("job") == "1" else None),
+        "hold": q.get("hold", ""),
     }
     data = json.dumps(config).replace("<", "\\u003c")
     # The keys are the app's own (lib/storage.ts, lib/theme.tsx). If they
@@ -397,6 +497,9 @@ def _launch_page(query: str) -> tuple[int, bytes]:
         "  localStorage.removeItem('chess_review_import');\n"
         "}\n"
         "sessionStorage.setItem('chess_review_auto_import_done', '1');\n"
+        # For a loading page: the requests HOLD_SCRIPT keeps unanswered.
+        f"if (c.hold) sessionStorage.setItem('{HOLD_KEY}', c.hold);\n"
+        f"else sessionStorage.removeItem('{HOLD_KEY}');\n"
         # After the load event, so the launch page itself has finished
         # loading before it is replaced.
         "addEventListener('load', function () {\n"
@@ -405,6 +508,44 @@ def _launch_page(query: str) -> tuple[int, bytes]:
         "</script></head><body>launching</body></html>"
     )
     return 200, page.encode("utf-8")
+
+
+# Loading pages: put into the app's index.html (only in a run with loading
+# pages) before the app's own script. When the launch page stored a pattern
+# under HOLD_KEY, every GET of a matching /api path gets a promise that never
+# settles: the page stays in its loading state, without a pending network
+# request (Edge's virtual time budget waits for those, so a held response
+# would stall the shot). The placeholders' delay and pulse are switched off,
+# so they are on screen, standing still, when the picture is taken.
+HOLD_KEY = "chess_review_screenshot_hold"
+HOLD_SCRIPT = """<script>
+(function () {
+  var hold = sessionStorage.getItem('%s');
+  if (!hold) return;
+  var re = new RegExp(hold);
+  var fetch0 = window.fetch;
+  window.fetch = function (input, init) {
+    var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    var u = new URL(url, location.href);
+    var method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+    if (method === 'GET' && u.origin === location.origin && re.test(u.pathname)) {
+      return new Promise(function () {});
+    }
+    return fetch0.apply(this, arguments);
+  };
+  var style = document.createElement('style');
+  style.textContent = '.skeleton-region, .skeleton { animation: none !important; }';
+  document.head.appendChild(style);
+})();
+</script>""" % HOLD_KEY
+
+
+def inject_hold_script(body: bytes) -> bytes:
+    """index.html with HOLD_SCRIPT at the start of <head>."""
+    m = re.search(rb"<head[^>]*>", body, re.I)
+    if not m:
+        return body
+    return body[:m.end()] + HOLD_SCRIPT.encode("utf-8") + body[m.end():]
 
 
 # The frame page's script. W, H: the frame in CSS px; FULL: grow the frame
@@ -597,6 +738,8 @@ function snap() {
     r.innerHeight = w.innerHeight;
     r.scrollWidth = d.documentElement.scrollWidth;
     r.clientWidth = d.documentElement.clientWidth;
+    var nav = d.querySelector('nav');
+    if (nav) r.navHeight = Math.round(nav.getBoundingClientRect().height * 100) / 100;
     var main = d.querySelector('main');
     if (FULL && main) {
       var bottom = Math.ceil(main.getBoundingClientRect().bottom + w.scrollY);
@@ -699,8 +842,23 @@ def serve(port: int, blocked_log: Path, options: dict[str, Any]) -> None:
                                 (b"cache-control", b"no-store")]})
         await send({"type": "http.response.body", "body": body})
 
+    def fix_json(fix: Any) -> Any:
+        def apply(body: bytes, start: dict[str, Any]) -> bytes:
+            if start.get("status") == 200:
+                try:
+                    return json.dumps(fix(json.loads(body))).encode()
+                except ValueError:
+                    pass
+            return body
+        return apply
+
+    def fix_html(body: bytes, start: dict[str, Any]) -> bytes:
+        ctype = dict(start.get("headers", [])).get(b"content-type", b"")
+        return inject_hold_script(body) if b"text/html" in ctype.lower() else body
+
     async def rewritten(scope: Any, receive: Any, send: Any, fix: Any) -> None:
-        """Pass the request to the app and change its JSON answer."""
+        """Pass the request to the app and change its answer with
+        ``fix(body, response_start)``."""
         start: dict[str, Any] = {}
         chunks: list[bytes] = []
 
@@ -714,14 +872,9 @@ def serve(port: int, blocked_log: Path, options: dict[str, Any]) -> None:
             chunks.append(message.get("body", b""))
             if message.get("more_body"):
                 return
-            body = b"".join(chunks)
-            if start.get("status") == 200:
-                try:
-                    body = json.dumps(fix(json.loads(body))).encode()
-                except ValueError:
-                    pass
+            body = fix(b"".join(chunks), start)
             headers = [(k, v) for k, v in start.get("headers", [])
-                       if k.lower() != b"content-length"]
+                       if k.lower() not in (b"content-length", b"etag", b"last-modified")]
             headers.append((b"content-length", str(len(body)).encode()))
             await send({**start, "headers": headers})
             await send({"type": "http.response.body", "body": body})
@@ -759,10 +912,15 @@ def serve(port: int, blocked_log: Path, options: dict[str, Any]) -> None:
                     await respond(send, 200, body, "application/json")
                     return
                 if options.get("engine") == "working" and path == "/api/health":
-                    await rewritten(scope, receive, send, _fix_health)
+                    await rewritten(scope, receive, send, fix_json(_fix_health))
                     return
                 if options.get("engine") == "working" and path == "/api/settings":
-                    await rewritten(scope, receive, send, _fix_settings)
+                    await rewritten(scope, receive, send, fix_json(_fix_settings))
+                    return
+                # The app's page (index.html for every route): with the hold
+                # script, when the run has loading pages.
+                if options.get("hold") and not path.startswith(("/api/", "/assets/")):
+                    await rewritten(scope, receive, send, fix_html)
                     return
         await app(scope, receive, send)
 
@@ -914,8 +1072,10 @@ def read_snapshot(dump: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def check_dom(dom: str, theme: str, marker: str, username: str) -> list[str]:
-    """Why this page is not a good picture of the page; empty when it is."""
+def check_dom(dom: str, theme: str, marker: str, username: str,
+              loading: bool = False) -> list[str]:
+    """Why this page is not a good picture of the page; empty when it is.
+    A loading page (``loading``) must show its placeholders instead."""
     problems = []
     if "<html" not in dom.lower():
         return ["Edge returned no page"]
@@ -927,10 +1087,21 @@ def check_dom(dom: str, theme: str, marker: str, username: str) -> list[str]:
         problems.append(f"marker text {marker!r} not on the page")
     if username not in text:
         problems.append("the player is not in the navigation bar")
-    for pattern in NOT_READY:
-        found = pattern.search(text)
-        if found:
-            problems.append(f"still loading ({found.group(0)!r})")
+    # The placeholders' region (components/Skeleton.tsx, LoadingRegion).
+    placeholders = SKELETON.search(dom) is not None
+    if loading:
+        if not placeholders:
+            problems.append("no loading placeholders on the page")
+        found_startup = NOT_READY[1].search(text)
+        if found_startup:
+            problems.append(f"still starting ({found_startup.group(0)!r})")
+    else:
+        for pattern in NOT_READY:
+            found = pattern.search(text)
+            if found:
+                problems.append(f"still loading ({found.group(0)!r})")
+        if placeholders and not any("still loading" in p for p in problems):
+            problems.append("still loading (a loading placeholder is on the page)")
     found_error = ERRORS.search(text)
     if found_error:
         problems.append(f"error message on the page ({found_error.group(0)!r})")
@@ -996,6 +1167,9 @@ class Shot:
     notes: list[str] = field(default_factory=list)
     overflow: str = ""
     probe: str = ""
+    # Height of the navigation bar in CSS px (pages measure the board
+    # against the window height, so it must not change by accident).
+    nav_height: float | None = None
 
 
 @dataclass
@@ -1098,7 +1272,8 @@ def take(edge: Path, profile: Path, shot: Shot, url: str, raw_png: Path,
             if "<html" not in result.stdout.lower():
                 shot.problems.append(f"Edge said: {result.stderr.strip()[-400:]!r}")
         else:
-            shot.problems = check_dom(snap["html"], shot.theme, marker, username)
+            shot.problems = check_dom(snap["html"], shot.theme, marker, username,
+                                      loading=shot.page.loading)
             if str(snap.get("href", "")).startswith("/__screenshots/"):
                 shot.problems.append("the launch page did not hand over to the app")
             if snap.get("innerWidth") != shot.width:
@@ -1210,6 +1385,15 @@ def write_report(run: Run, backend_seen: list[str], edge_seen: list[str],
         kind = "" if s.full or s.page.window_from is not None else " (fold)"
         lines.append(f"  {s.page.slug + kind:23} {s.theme:5} {s.width:5}  "
                      f"{s.overflow or '(not measured)'}")
+    heights: dict[tuple[str, int], set[float]] = {}
+    for s in run.shots:
+        if s.nav_height is not None:
+            heights.setdefault((s.theme, s.width), set()).add(s.nav_height)
+    if heights:
+        lines.append("")
+        lines.append("Navigation bar height (CSS px) per theme and width, over all shots:")
+        for (theme, width), hs in sorted(heights.items()):
+            lines.append(f"  {theme:5} {width:5}  {', '.join(f'{h:g}' for h in sorted(hs))}")
     probes = [s for s in run.shots if s.probe]
     if probes:
         lines.append("")
@@ -1281,6 +1465,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--states", action="store_true",
                         help="also photograph the state pages (state-...: an expanded row, an "
                              "open block, a started set; they change the database copy)")
+    parser.add_argument("--loading", action="store_true",
+                        help="photograph only the loading pages (loading-...: each page with "
+                             "its loading placeholders, its data held back)")
     parser.add_argument("--widths", default=DEFAULT_WIDTHS,
                         help=f"comma-separated W or WxH (default: {DEFAULT_WIDTHS})")
     parser.add_argument("--themes", default=",".join(THEMES),
@@ -1317,7 +1504,10 @@ def main(argv: list[str]) -> int:
     edge = edge_headless.find_edge()
     if edge is None:
         parser.error("Microsoft Edge (msedge.exe) was not found")
-    pages = tuple(p for p in PAGES if args.states or not p.state)
+    if args.loading:
+        pages = tuple(p for p in PAGES if p.loading)
+    else:
+        pages = tuple(p for p in PAGES if not p.loading and (args.states or not p.state))
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
         unknown = wanted - {p.slug for p in PAGES}
@@ -1335,7 +1525,8 @@ def main(argv: list[str]) -> int:
     proc: subprocess.Popen[bytes] | None = None
     server_log = None
     failed: str | None = None
-    options = {"engine": args.engine, "mock_job": args.mock_job, "mock_update": args.mock_update}
+    options = {"engine": args.engine, "mock_job": args.mock_job, "mock_update": args.mock_update,
+               "hold": any(p.hold for p in pages)}
     try:
         db = data_dir / "chess_review.db"
         copy_database(source, db)
@@ -1417,6 +1608,7 @@ def main(argv: list[str]) -> int:
                             "theme": theme, "target": target, "id": pid,
                             "username": username, "provider": provider,
                             "job": "1" if args.mock_job else "0",
+                            "hold": page.hold,
                         })
                         url = base + FRAME_PATH + "?" + urllib.parse.urlencode({
                             "w": width, "h": height, "full": "1" if is_full else "0",
@@ -1431,6 +1623,8 @@ def main(argv: list[str]) -> int:
                                     edge_proxy.port)
                         if snap is not None:
                             shot.overflow = describe_overflow(snap)
+                            if isinstance(snap.get("navHeight"), (int, float)):
+                                shot.nav_height = float(snap["navHeight"])
                             if page.probe:
                                 shot.probe = describe_probe(snap.get("probe"))
                             elif page.steps:

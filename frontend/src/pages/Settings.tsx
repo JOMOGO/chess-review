@@ -9,6 +9,7 @@ import {
   type ProfileKey, type Provider, type ReanalysisMode, type SettingEstimate, type SettingsUpdate,
 } from '../api/client'
 import QueryError from '../components/QueryError'
+import { LoadingRegion, Skeleton, SkeletonCard, SkeletonText } from '../components/Skeleton'
 import InfoTip from '../components/InfoTip'
 import SegmentedControl from '../components/SegmentedControl'
 import DisclosureArrow from '../components/DisclosureArrow'
@@ -92,7 +93,51 @@ export default function Settings() {
       </p>
 
       {query.isLoading ? (
-        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        <LoadingRegion label="Loading..." className="space-y-4">
+          {/* Analysis quality: the choice of profile, the three profiles,
+              Advanced, a note and Save. */}
+          <SkeletonCard className="p-4">
+            <SkeletonText className="text-lg font-semibold w-40" />
+            <SkeletonText className="text-sm mt-0.5 w-full max-w-md" />
+            <div className="mt-3 space-y-3">
+              <Skeleton className="h-[34px] w-60 rounded-md" />
+              <div className="space-y-2">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="rounded-md border p-2.5 text-xs" style={{ borderColor: 'var(--border)' }}>
+                    <SkeletonText className="text-sm w-24" />
+                    <SkeletonText className="w-full max-w-lg" />
+                    <SkeletonText className="w-2/3" />
+                    <SkeletonText className="w-1/2" />
+                    <SkeletonText className="w-2/3" />
+                  </div>
+                ))}
+              </div>
+              <Skeleton className="h-[38px] rounded-md" />
+              <div className="text-xs">
+                <SkeletonText className="w-full" />
+                <SkeletonText className="w-24" />
+              </div>
+              <Skeleton className="h-[34px] w-16 rounded-md" />
+            </div>
+          </SkeletonCard>
+          {SETTINGS_PLACEHOLDER_ROWS.map((rows, i) => (
+            <SkeletonCard key={i} className="p-4">
+              <SkeletonText className="text-lg font-semibold w-40" />
+              <SkeletonText className="text-sm mt-0.5 w-full max-w-md" />
+              <div className="mt-3">
+                {Array.from({ length: rows }, (_, j) => (
+                  <div key={j} className="py-3 border-t first:border-t-0 first:pt-0" style={{ borderColor: 'var(--border)' }}>
+                    <div className="flex items-center justify-between gap-4 flex-wrap">
+                      <SkeletonText className="text-sm w-36" />
+                      <Skeleton className="h-[30px] w-40 rounded-md" />
+                    </div>
+                    <SkeletonText className="text-xs mt-1 w-full max-w-sm" />
+                  </div>
+                ))}
+              </div>
+            </SkeletonCard>
+          ))}
+        </LoadingRegion>
       ) : query.isError || !query.data ? (
         <QueryError
           message="Could not load the settings."
@@ -111,6 +156,10 @@ export default function Settings() {
     </div>
   )
 }
+
+// The cards under Analysis quality while the settings load (This PC, Games,
+// Engine, About): placeholder rows per card, about their real height.
+const SETTINGS_PLACEHOLDER_ROWS = [4, 7, 2, 3]
 
 function Card({ title, intro, children }: { title: string; intro?: ReactNode; children: ReactNode }) {
   return (

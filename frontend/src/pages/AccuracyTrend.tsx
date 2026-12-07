@@ -15,6 +15,12 @@ import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { formatAxisDate, formatDate, parseTimestamp, timeAxisTicks } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
+import { ChartSkeleton, LoadingRegion, StatCardSkeleton } from '../components/Skeleton'
+
+const STAT_GRID = 'grid grid-cols-2 md:grid-cols-4 gap-4 mb-6'
+// Taller on a large screen, so the line keeps its proportions as the chart
+// gets wider.
+const CHART_HEIGHT = 'h-[400px] 2xl:h-[480px] 3xl:h-[560px]'
 
 export default function AccuracyTrend() {
   const { id } = useParams<{ id: string }>()
@@ -31,28 +37,9 @@ export default function AccuracyTrend() {
 
   const data = query.data ?? []
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
-  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
-
-
-  const withRolling = data.map((d, i) => {
-    const window = data.slice(Math.max(0, i - 19), i + 1)
-    const avg = window.reduce((s, p) => s + p.accuracy, 0) / window.length
-    // `t`: the moment of the game, so the distance along the axis is time.
-    return { ...d, rollingAccuracy: Math.round(avg * 10) / 10, t: parseTimestamp(d.played_at).getTime() }
-  })
-  const times = withRolling.map((d) => d.t)
-  const axis = times.length > 0 ? timeAxisTicks(Math.min(...times), Math.max(...times)) : null
-
-  const avgAccuracy = data.length > 0
-    ? Math.round(data.reduce((s, d) => s + d.accuracy, 0) / data.length * 10) / 10
-    : 0
-  const avgCpl = data.length > 0
-    ? Math.round(data.reduce((s, d) => s + d.avg_cpl, 0) / data.length * 10) / 10
-    : 0
-
-  return (
-    <div>
+  // The page's top, also while its data loads.
+  const header = (
+    <>
       <BackButton to={'/players/' + id} label="Dashboard" />
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         ♛ Accuracy Trend
@@ -77,6 +64,44 @@ export default function AccuracyTrend() {
           </InfoTip>
         </span>
       </div>
+    </>
+  )
+
+  if (query.isLoading) {
+    return (
+      <div>
+        {header}
+        <LoadingRegion label="Loading...">
+          <div className={STAT_GRID}>
+            {[0, 1, 2, 3].map((i) => <StatCardSkeleton key={i} />)}
+          </div>
+          <ChartSkeleton className={CHART_HEIGHT} />
+        </LoadingRegion>
+      </div>
+    )
+  }
+  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
+
+
+  const withRolling = data.map((d, i) => {
+    const window = data.slice(Math.max(0, i - 19), i + 1)
+    const avg = window.reduce((s, p) => s + p.accuracy, 0) / window.length
+    // `t`: the moment of the game, so the distance along the axis is time.
+    return { ...d, rollingAccuracy: Math.round(avg * 10) / 10, t: parseTimestamp(d.played_at).getTime() }
+  })
+  const times = withRolling.map((d) => d.t)
+  const axis = times.length > 0 ? timeAxisTicks(Math.min(...times), Math.max(...times)) : null
+
+  const avgAccuracy = data.length > 0
+    ? Math.round(data.reduce((s, d) => s + d.accuracy, 0) / data.length * 10) / 10
+    : 0
+  const avgCpl = data.length > 0
+    ? Math.round(data.reduce((s, d) => s + d.avg_cpl, 0) / data.length * 10) / 10
+    : 0
+
+  return (
+    <div>
+      {header}
 
       {data.length === 0 ? (
         <AnalysisEmpty playerId={id!}>
@@ -85,7 +110,7 @@ export default function AccuracyTrend() {
         </AnalysisEmpty>
       ) : (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+          <div className={STAT_GRID}>
             <StatCard
               label="Average accuracy"
               value={`${avgAccuracy}%`}
@@ -107,7 +132,7 @@ export default function AccuracyTrend() {
           {/* Taller on a large screen, so the line keeps its proportions as
               the chart gets wider. */}
           <div
-            className="rounded-lg p-4 border h-[400px] 2xl:h-[480px] 3xl:h-[560px]"
+            className={`rounded-lg p-4 border ${CHART_HEIGHT}`}
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
           >
             <ResponsiveContainer width="100%" height="100%">

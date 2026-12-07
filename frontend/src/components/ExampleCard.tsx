@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import ClassificationBadge from './ClassificationBadge'
 import ResultBadge from './ResultBadge'
+import { SkeletonCard, SkeletonText } from './Skeleton'
 import { formatDate, formatMoveLoss } from '../lib/format'
 
 export interface ExampleMove {
@@ -107,5 +108,35 @@ export default function ExampleCard({
         </div>
       )}
     </Link>
+  )
+}
+
+/** An ExampleCard while it loads: the same box and lines (put it in a LoadingRegion). */
+export function ExampleCardSkeleton({ variant = 'card' }: { variant?: 'card' | 'compact' }) {
+  if (variant === 'compact') {
+    return (
+      <div aria-hidden className="rounded-md px-2 py-1.5 border" style={{ borderColor: 'var(--border)' }}>
+        <div className="flex items-center gap-2">
+          <SkeletonText className="text-sm w-20" />
+          <SkeletonText className="text-[11px] w-10 ml-auto" />
+        </div>
+        <div className="flex items-center gap-2 mt-0.5">
+          <SkeletonText className="text-[11px] w-36" />
+          <SkeletonText className="text-[11px] w-14 ml-auto" />
+        </div>
+      </div>
+    )
+  }
+  return (
+    <SkeletonCard className="p-3">
+      <div className="flex justify-between items-center gap-x-3">
+        <SkeletonText className="text-sm w-44" />
+        <SkeletonText className="text-sm w-10" />
+      </div>
+      <div className="flex justify-between gap-3 mt-1">
+        <SkeletonText className="text-xs w-52" />
+        <SkeletonText className="text-xs w-16" />
+      </div>
+    </SkeletonCard>
   )
 }

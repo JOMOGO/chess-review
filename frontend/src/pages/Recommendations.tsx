@@ -17,6 +17,7 @@ import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import DisclosureArrow from '../components/DisclosureArrow'
+import { LoadingRegion, Skeleton, SkeletonCard, SkeletonText } from '../components/Skeleton'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { withScope } from '../lib/gameLinks'
@@ -70,23 +71,9 @@ export default function Recommendations() {
     enabled: !!id,
   })
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Computing…</p>
-  if (query.isError)
-    return (
-      <QueryError
-        message="Couldn't load recommendations."
-        error={query.error}
-        onRetry={() => query.refetch()}
-      />
-    )
-
-  const data = query.data!
-  const recs = data.recommendations
-  const tentative = data.tentative ?? []
-  const baseline = data.baseline
-
-  return (
-    <div>
+  // The page's top, also while the recommendations are computed.
+  const header = (
+    <>
       <BackButton to={'/players/' + id} label="Dashboard" />
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         What should you train?
@@ -113,9 +100,52 @@ export default function Recommendations() {
           </InfoTip>
         </span>
       </div>
+    </>
+  )
+
+  if (query.isLoading) {
+    // The baseline's figures and a few cards; the explanation of how it
+    // works needs no data and is there at once.
+    return (
+      <div>
+        {header}
+        <LoadingRegion label="Computing…">
+          <SkeletonCard className={BASELINE_CARD}>
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i}>
+                <SkeletonText className="text-xs w-24" />
+                <SkeletonText className="text-xl font-bold w-14" />
+              </div>
+            ))}
+          </SkeletonCard>
+        </LoadingRegion>
+        <Catalogue />
+        <div aria-hidden className="skeleton-region space-y-2">
+          {[0, 1, 2, 3, 4].map((i) => <RecommendationCardSkeleton key={i} />)}
+        </div>
+      </div>
+    )
+  }
+  if (query.isError)
+    return (
+      <QueryError
+        message="Couldn't load recommendations."
+        error={query.error}
+        onRetry={() => query.refetch()}
+      />
+    )
+
+  const data = query.data!
+  const recs = data.recommendations
+  const tentative = data.tentative ?? []
+  const baseline = data.baseline
+
+  return (
+    <div>
+      {header}
 
       <div
-        className="rounded-lg p-4 mb-6 border grid grid-cols-2 md:grid-cols-4 gap-4"
+        className={`${BASELINE_CARD} border`}
         style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
       >
         <BaselineStat label="Games" value={baseline.games} />
@@ -220,6 +250,30 @@ export default function Recommendations() {
         </section>
       )}
     </div>
+  )
+}
+
+const BASELINE_CARD = 'rounded-lg p-4 mb-6 grid grid-cols-2 md:grid-cols-4 gap-4'
+
+/** A recommendation's (closed) card while they are computed: the rank, the
+ * kind and title, the summary and the priority. */
+function RecommendationCardSkeleton() {
+  return (
+    <SkeletonCard className="p-3 flex gap-x-3 items-start">
+      <Skeleton className="size-7 rounded-full mt-0.5 shrink-0" />
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-2">
+          <Skeleton className="h-[19px] w-16 shrink-0" />
+          <SkeletonText className="w-72" />
+        </div>
+        <SkeletonText className="text-sm mt-1 w-full max-w-2xl" />
+      </div>
+      <div className="hidden sm:flex flex-col items-end self-center min-w-[60px]">
+        <SkeletonText className="text-xs w-12" />
+        <SkeletonText className="text-sm w-6" />
+      </div>
+      <span className="w-5 shrink-0" />
+    </SkeletonCard>
   )
 }
 

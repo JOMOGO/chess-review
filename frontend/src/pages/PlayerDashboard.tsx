@@ -15,7 +15,10 @@ import { useAnalysisCoverage, useLastImport, usePlayer } from '../lib/usePlayerD
 import QueryError from '../components/QueryError'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
-import GameRow from '../components/GameRow'
+import GameRow, { GameRowSkeleton } from '../components/GameRow'
+import {
+  LoadingRegion, Skeleton, SkeletonCard, SkeletonText, StatCardSkeleton,
+} from '../components/Skeleton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
 import StreakBlock from '../components/StreakBlock'
@@ -100,7 +103,19 @@ export default function PlayerDashboard() {
   const noGames = player?.total_games_imported === 0
   const lastImportQuery = useLastImport(id, noGames && !importRunning)
 
-  if (playerQuery.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+  const filters = (
+    <div className="filter-row mb-4">
+      <RangeTempoFilters
+        range={range}
+        onRangeChange={setRange}
+        timeClass={timeClass}
+        onTimeClassChange={setTimeClass}
+      />
+    </div>
+  )
+
+  if (playerQuery.isLoading) return <DashboardSkeleton filters={filters} />
+
   if (playerGone) {
     return (
       <div className="py-10 text-center">
@@ -203,14 +218,7 @@ export default function PlayerDashboard() {
         </div>
       </div>
 
-      <div className="filter-row mb-4">
-        <RangeTempoFilters
-          range={range}
-          onRangeChange={setRange}
-          timeClass={timeClass}
-          onTimeClassChange={setTimeClass}
-        />
-      </div>
+      {filters}
 
       {trendQuery.isError ? (
         <QueryError
@@ -245,7 +253,7 @@ export default function PlayerDashboard() {
         </div>
       )}
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+      <div className={SUMMARY_GRID}>
         <SummaryCard
           label="Avg accuracy"
           value={avgAccuracy != null ? `${avgAccuracy}%` : '—'}
@@ -318,7 +326,7 @@ export default function PlayerDashboard() {
 
       <PracticeCard playerId={id!} />
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-8">
+      <div className={NAV_GRID}>
         <NavCard to={`/players/${id}/games`} Icon={PLACE_ICON.games} label="Games" desc={`${totalGames} games`} />
         <NavCard to={`/players/${id}/accuracy`} Icon={PLACE_ICON.accuracy} label="Accuracy" desc="Trend over time" />
         <NavCard to={`/players/${id}/openings`} Icon={PLACE_ICON.openings} label="Openings" desc="Win rates & move tree" />
@@ -413,7 +421,7 @@ export default function PlayerDashboard() {
             onRetry={() => gamesQuery.refetch()}
           />
         ) : gamesQuery.isLoading ? (
-          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+          <RecentGamesSkeleton />
         ) : !games || games.games.length === 0 ? (
           <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
             {importRunning ? 'Your games appear here as they are downloaded.' : 'No games yet.'}
@@ -435,6 +443,69 @@ export default function PlayerDashboard() {
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+const SUMMARY_GRID = 'grid grid-cols-2 md:grid-cols-4 gap-3 mb-6'
+const NAV_GRID = 'grid grid-cols-2 sm:grid-cols-3 gap-3 mb-8'
+const RECENT_GAMES = 5
+
+function RecentGamesSkeleton() {
+  return (
+    <LoadingRegion label="Loading..." className="space-y-1.5">
+      {Array.from({ length: RECENT_GAMES }, (_, i) => <GameRowSkeleton key={i} />)}
+    </LoadingRegion>
+  )
+}
+
+/** The dashboard while the player loads: the name, the figures, the training
+ * and practice cards, the cards to the other pages and the recent games.
+ * The range and tempo filters need no data and are the real ones. */
+function DashboardSkeleton({ filters }: { filters: ReactNode }) {
+  return (
+    <div>
+      <SkeletonText className="text-3xl font-bold w-64 mb-6" />
+      {filters}
+      <LoadingRegion label="Loading...">
+        <div className={SUMMARY_GRID}>
+          {[0, 1, 2, 3].map((i) => (
+            // The Score card has a line under its number, and the row takes its height.
+            <StatCardSkeleton key={i} label="text-xs leading-6" value="text-2xl font-bold mt-0.5" sub="text-xs mt-0.5" />
+          ))}
+        </div>
+        {[0, 1].map((i) => (
+          <SkeletonCard key={i} className="p-4 mb-3">
+            <div className="flex items-center gap-3">
+              <Skeleton className="size-6 shrink-0" />
+              <div className="flex-1 min-w-0">
+                <SkeletonText className="w-48" />
+                <SkeletonText className="text-sm w-72 max-w-full" />
+              </div>
+            </div>
+            {/* The practice card: its streak under a line. */}
+            {i === 1 && (
+              <div className="mt-3 pt-3 border-t" style={{ borderColor: 'var(--border)' }}>
+                <SkeletonText className="text-sm w-80 max-w-full" />
+                <SkeletonText className="text-xs w-56 mt-1" />
+              </div>
+            )}
+          </SkeletonCard>
+        ))}
+        <div className={NAV_GRID}>
+          {Array.from({ length: 9 }, (_, i) => (
+            <SkeletonCard key={i} className="min-w-0 p-3 sm:p-4">
+              <Skeleton className="size-6 mb-1" />
+              <SkeletonText className="w-24" />
+              <SkeletonText className="text-sm w-36" />
+            </SkeletonCard>
+          ))}
+        </div>
+        <SkeletonText className="text-lg font-semibold w-36 mb-3" />
+        <div className="space-y-1.5">
+          {Array.from({ length: RECENT_GAMES }, (_, i) => <GameRowSkeleton key={i} />)}
+        </div>
+      </LoadingRegion>
     </div>
   )
 }

@@ -25,6 +25,9 @@ import { boardColor, classChartColor, classColor, type BoardColor } from '../lib
 import { resultPhrase, formatDate } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
 import { BackIcon } from '../lib/icons'
+import {
+  BoardSkeleton, ChartAreaSkeleton, LoadingRegion, Skeleton, SkeletonCard, SkeletonText,
+} from '../components/Skeleton'
 
 const PHASE_COLORS: Record<string, string> = {
   opening: '#3b82f6',
@@ -61,6 +64,101 @@ function rightColumnWidth(): number {
 // Below lg the columns are stacked and the board takes the column's width,
 // but at most this share of the window height.
 const STACKED_MAX_HEIGHT = 0.7
+
+// The page's layout, shared by the page and its loading placeholders.
+// The page fits the window from lg: viewport - nav - main's padding.
+const PAGE_FRAME = 'lg:h-[calc(100vh-100px)] flex flex-col'
+// From lg on the top bar and the status line are capped to the width of
+// board column + gap + right column (--top-bar-w), so their right edge lands
+// on the move list's right edge; from 2xl on everything is centred.
+const CAPPED = 'lg:max-w-[var(--top-bar-w)] 2xl:w-full 2xl:mx-auto'
+const META_BAR = 'bg-card border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex items-center gap-x-3 text-sm'
+const BOARD_GRID = 'grid grid-cols-1 lg:grid-cols-[var(--board-col)_var(--right-col)] gap-4 lg:flex-1 lg:min-h-0 lg:grid-rows-1 2xl:justify-center'
+const BOARD_ROW = 'flex gap-1 justify-center lg:justify-start'
+const RIGHT_PANEL = 'flex flex-col gap-3 min-h-0'
+const MOVE_LIST_SIZE = 'flex-1 min-h-0 max-h-[60vh] lg:max-h-none'
+
+function topBarWidth(boardSize: number, rightCol: number): string {
+  return boardSize > 0 ? `${boardSize + EVAL_COL + GRID_GAP + rightCol}px` : 'none'
+}
+
+function gridColumns(boardSize: number, rightCol: number): React.CSSProperties {
+  return {
+    '--board-col': boardSize > 0 ? `${boardSize + EVAL_COL}px` : '1fr',
+    '--right-col': `${rightCol}px`,
+  } as React.CSSProperties
+}
+
+/**
+ * The game page while the game loads: the top bar, the board's square at
+ * the size the board will have (the grid is the page's own, measured through
+ * `gridRef`), the buttons and the eval graph under it, and the right column's
+ * cards. Nothing moves when the game comes.
+ */
+function GameReviewSkeleton({ gridRef, boardSize, rightCol }: {
+  gridRef: (el: HTMLDivElement | null) => void
+  boardSize: number
+  rightCol: number
+}) {
+  return (
+    <LoadingRegion
+      label="Loading..."
+      className={PAGE_FRAME}
+      style={{ '--top-bar-w': topBarWidth(boardSize, rightCol) } as React.CSSProperties}
+    >
+      {/* As high as the real bar: the opening, tempo and date take two lines
+          below 2xl (one from 2xl), the result pill and the buttons are 23 px.
+          The board's size on lg follows the height left under it. */}
+      <div aria-hidden className={`${META_BAR} flex-wrap gap-y-1 ${CAPPED}`}>
+        <SkeletonText className="w-12 shrink-0" />
+        <div className="flex flex-col gap-y-0.5 flex-[1_1_16rem] min-w-0">
+          <SkeletonText className="w-80 max-w-full" />
+          <SkeletonText className="leading-[23px] w-44 2xl:hidden" />
+        </div>
+        <Skeleton className="h-[23px] w-full lg:w-[32rem] max-w-full" />
+      </div>
+      <div ref={gridRef} className={BOARD_GRID} style={gridColumns(boardSize, rightCol)}>
+        <div className="flex flex-col min-h-0">
+          <div className={BOARD_ROW} style={boardSize > 0 ? { height: boardSize } : undefined}>
+            <Skeleton className="w-[22px] shrink-0 rounded-sm" />
+            {boardSize > 0 && <BoardSkeleton className="shrink-0" style={{ width: boardSize, height: boardSize }} />}
+          </div>
+          <div className="flex items-center justify-center gap-1.5 mt-1 h-7">
+            {[0, 1, 2, 3, 4, 5, 6].map((i) => <Skeleton key={i} className={i === 3 ? 'h-4 w-16' : 'size-7'} />)}
+          </div>
+          <ChartAreaSkeleton
+            className="mt-1 mx-auto max-w-full"
+            style={{ height: 80, width: boardSize > 0 ? boardSize + EVAL_COL : '100%' }}
+          />
+        </div>
+        <div className={RIGHT_PANEL}>
+          {[0, 1].map((i) => (
+            <SkeletonCard key={i} className="rounded px-3 py-2 flex items-center gap-2">
+              <Skeleton className="size-3.5 rounded-sm" />
+              <SkeletonText className="w-40" />
+            </SkeletonCard>
+          ))}
+          <SkeletonCard className="p-3 h-[74px]">
+            <SkeletonText className="text-xs w-20" />
+            <SkeletonText className="text-xs w-56 mt-2" />
+          </SkeletonCard>
+          <SkeletonCard className="p-4 h-[234px] flex flex-col items-center">
+            <SkeletonText className="text-3xl font-bold w-20" />
+            <SkeletonText className="text-xs w-16" />
+            <div className="grid grid-cols-3 gap-x-6 gap-y-3 mt-5">
+              {[0, 1, 2, 3, 4, 5].map((i) => <Skeleton key={i} className="h-9 w-14" />)}
+            </div>
+          </SkeletonCard>
+          <SkeletonCard className={`p-3 ${MOVE_LIST_SIZE} min-h-40`}>
+            <div className="space-y-2">
+              {[0, 1, 2, 3, 4, 5].map((i) => <SkeletonText key={i} className="text-sm w-3/4" />)}
+            </div>
+          </SkeletonCard>
+        </div>
+      </div>
+    </LoadingRegion>
+  )
+}
 
 /** A board FEN from a stored fen_key (which has no move counters). */
 function boardFen(key: string): string {
@@ -562,7 +660,11 @@ export default function GameReview() {
     }
   }, [gridEl])
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+  // While the game loads: the page's frame with the real grid (the same ref,
+  // so the board's square is measured as the board will be), placeholders in it.
+  if (query.isLoading) {
+    return <GameReviewSkeleton gridRef={setGridEl} boardSize={boardSize} rightCol={rightCol} />
+  }
   if (query.isError && !isApiError(query.error, 404)) {
     return (
       <QueryError
@@ -668,8 +770,7 @@ export default function GameReview() {
   // and the status line are capped to it, so their right edge lands on the
   // move list's right edge; from 2xl on everything is centred in the page
   // (the grid's tracks via justify-center, the bars via mx-auto + w-full).
-  const topBarW = boardSize > 0 ? `${boardSize + EVAL_COL + GRID_GAP + rightCol}px` : 'none'
-  const capped = 'lg:max-w-[var(--top-bar-w)] 2xl:w-full 2xl:mx-auto'
+  const capped = CAPPED
 
   return (
     // Page wrapper sized to exactly (viewport - nav 52 - main py-6 = 100px).
@@ -677,13 +778,13 @@ export default function GameReview() {
     // magic deduction that has to stay in sync with the header chrome — when
     // the meta bar's height drifts by a few px, no scrollbar appears.
     <div
-      className="lg:h-[calc(100vh-100px)] flex flex-col"
-      style={{ '--top-bar-w': topBarW } as React.CSSProperties}
+      className={PAGE_FRAME}
+      style={{ '--top-bar-w': topBarWidth(boardSize, rightCol) } as React.CSSProperties}
     >
       {/* Game meta header — back button is inline so we don't burn a whole
           row on a single 36px link. Width capped on lg+ (see topBarW). */}
       <div
-        className={`bg-card border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm ${capped}`}
+        className={`${META_BAR} flex-wrap gap-y-1 ${capped}`}
       >
         {backTo ? (
           <Link
@@ -798,11 +899,8 @@ export default function GameReview() {
           a bounded right column. */}
       <div
         ref={setGridEl}
-        className="grid grid-cols-1 lg:grid-cols-[var(--board-col)_var(--right-col)] gap-4 lg:flex-1 lg:min-h-0 lg:grid-rows-1 2xl:justify-center"
-        style={{
-          '--board-col': boardSize > 0 ? `${boardSize + EVAL_COL}px` : '1fr',
-          '--right-col': `${rightCol}px`,
-        } as React.CSSProperties}
+        className={BOARD_GRID}
+        style={gridColumns(boardSize, rightCol)}
       >
         {/* Left: board + nav + eval graph. Player strips moved to the right
             column so the board can claim the full vertical space here. */}
@@ -812,7 +910,7 @@ export default function GameReview() {
               right under the board. Below lg the board may be narrower than
               the column (height limit): then bar + board are centred. */}
           <div
-            className="flex gap-1 justify-center lg:justify-start"
+            className={BOARD_ROW}
             style={boardSize > 0 ? { height: boardSize } : undefined}
           >
             <EvalBar cp={evalBarCp} mate={evalBarMate} flipped={boardOrientation === 'black'} />
@@ -1002,7 +1100,7 @@ export default function GameReview() {
         </div>
 
         {/* Right panel — player headers + analysis */}
-        <div className="flex flex-col gap-3 min-h-0">
+        <div className={RIGHT_PANEL}>
           {/* Player strips at the top so the names sit beside the board
               instead of above/below it. Opponent first, then the user, so
               the column reads top-to-bottom like a scoresheet. */}
@@ -1173,7 +1271,7 @@ export default function GameReview() {
               maximum height with its own scrollbar, so a long game doesn't
               make the page endless. Clicking a move returns to the mainline
               at that ply. */}
-          <div className="bg-card border border-gray-700 rounded-lg p-3 overflow-y-auto flex-1 min-h-0 max-h-[60vh] lg:max-h-none">
+          <div className={`bg-card border border-gray-700 rounded-lg p-3 overflow-y-auto ${MOVE_LIST_SIZE}`}>
             <div className="grid grid-cols-[32px_1fr_1fr] gap-y-0.5 text-sm">
               {game.moves.reduce<Array<{ num: number; white?: typeof game.moves[0]; black?: typeof game.moves[0] }>>(
                 (acc, move) => {

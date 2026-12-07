@@ -13,7 +13,10 @@ import { formatDate, plural } from '../lib/format'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
 import InfoTip from '../components/InfoTip'
-import ExampleCard from '../components/ExampleCard'
+import ExampleCard, { ExampleCardSkeleton } from '../components/ExampleCard'
+import {
+  ChartSkeleton, LoadingRegion, Skeleton, SkeletonCard, SkeletonText, StatCardSkeleton,
+} from '../components/Skeleton'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import MotifName, { MotifExplanation } from '../components/MotifName'
@@ -31,6 +34,16 @@ import { useMinWidth } from '../lib/useMinWidth'
 // Marks a motif name inside a button or link that has an explanation on
 // hover/focus (the same dotted underline as a MotifName).
 const DOTTED = 'underline decoration-dotted underline-offset-2'
+
+// The motif cards above their chart; from 2xl side by side (cards 3/5,
+// chart 2/5). The cards fill auto-fill columns: two at 400 px, four at 1280
+// and in the 2xl column.
+const MOTIF_LAYOUT = 'grid grid-cols-1 gap-6 mb-6 items-start 2xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]'
+const MOTIF_GRID = 'card-grid gap-3 [--card-min:10rem] md:[--card-min:13rem] lg:[--card-min:15.5rem] 2xl:[--card-min:13rem]'
+const MOTIF_CHART_HEIGHT = 'h-[280px]'
+// Two columns of examples on a wide screen.
+const EXAMPLES_GRID = 'grid grid-cols-1 gap-1.5 2xl:grid-cols-2'
+const TALLY_GRID = 'grid grid-cols-1 md:grid-cols-2 gap-3 mb-4'
 
 export default function TacticalPatterns() {
   const { id } = useParams<{ id: string }>()
@@ -106,7 +119,17 @@ export default function TacticalPatterns() {
       </div>
 
       {summaryQuery.isLoading ? (
-        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        <LoadingRegion label="Loading...">
+          <div className={MOTIF_LAYOUT}>
+            <div className={MOTIF_GRID}>
+              {Array.from({ length: 8 }, (_, i) => (
+                <StatCardSkeleton key={i} sub="text-xs mt-0.5" value="text-2xl font-bold mt-0.5" />
+              ))}
+            </div>
+            <ChartSkeleton className={`min-w-0 ${MOTIF_CHART_HEIGHT}`} />
+          </div>
+          <SkeletonText className="mt-6 text-xs w-72" />
+        </LoadingRegion>
       ) : summaryQuery.isError ? (
         <QueryError error={summaryQuery.error} onRetry={() => summaryQuery.refetch()} />
       ) : data.length === 0 ? (
@@ -119,8 +142,8 @@ export default function TacticalPatterns() {
           {/* The cards above the chart; from 2xl side by side (cards 3/5,
               chart 2/5). The cards fill auto-fill columns: two at 400 px,
               four at 1280 and in the 2xl column. */}
-          <div className="grid grid-cols-1 gap-6 mb-6 items-start 2xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-            <div className="card-grid gap-3 [--card-min:10rem] md:[--card-min:13rem] lg:[--card-min:15.5rem] 2xl:[--card-min:13rem]">
+          <div className={MOTIF_LAYOUT}>
+            <div className={MOTIF_GRID}>
               {data.map((d) => (
                 <MotifCard
                   key={d.motif}
@@ -132,7 +155,7 @@ export default function TacticalPatterns() {
             </div>
 
             <div
-              className="rounded-lg p-4 border min-w-0 h-[280px]"
+              className={`rounded-lg p-4 border min-w-0 ${MOTIF_CHART_HEIGHT}`}
               style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
             >
               <ResponsiveContainer width="100%" height="100%">
@@ -194,7 +217,9 @@ export default function TacticalPatterns() {
                 </Link>
               </div>
               {examplesQuery.isLoading ? (
-                <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+                <LoadingRegion label="Loading..." className={EXAMPLES_GRID}>
+                  {Array.from({ length: 6 }, (_, i) => <ExampleCardSkeleton key={i} />)}
+                </LoadingRegion>
               ) : examplesQuery.isError ? (
                 <QueryError
                   compact
@@ -205,8 +230,7 @@ export default function TacticalPatterns() {
               ) : (examplesQuery.data ?? []).length === 0 ? (
                 <p style={{ color: 'var(--text-muted)' }}>No examples in this range.</p>
               ) : (
-                // Two columns of examples on a wide screen.
-                <div className="grid grid-cols-1 gap-1.5 2xl:grid-cols-2">
+                <div className={EXAMPLES_GRID}>
                   {(examplesQuery.data ?? []).map((ex) => (
                     <ExampleCard
                       key={ex.tactic_id}
@@ -366,7 +390,32 @@ function PunishmentSection({
     return (
       <section className="mt-10">
         {heading}
-        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        <LoadingRegion label="Loading...">
+          <SkeletonText className="text-sm w-full max-w-md mb-3" />
+          <SkeletonCard className="p-4 mb-4">
+            <SkeletonText className="text-sm w-full max-w-lg mb-2" />
+            <Skeleton className="h-2.5" />
+            <SkeletonText className="text-xs w-60 mt-1.5" />
+          </SkeletonCard>
+          <div className={TALLY_GRID}>
+            {[0, 1].map((i) => (
+              <SkeletonCard key={i} className="p-3">
+                <SkeletonText className="text-xs w-36 mb-2" />
+                <div className="space-y-2">
+                  {[0, 1, 2].map((j) => (
+                    <div key={j}>
+                      <div className="flex justify-between gap-3 text-sm">
+                        <SkeletonText className="w-28" />
+                        <SkeletonText className="w-36" />
+                      </div>
+                      <Skeleton className="h-1.5 mt-1" />
+                    </div>
+                  ))}
+                </div>
+              </SkeletonCard>
+            ))}
+          </div>
+        </LoadingRegion>
       </section>
     )
   }
@@ -419,7 +468,7 @@ function PunishmentSection({
         <OutcomeBar t={data} />
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
+      <div className={TALLY_GRID}>
         <TallyTable
           title="By the opponent's error"
           rows={data.by_severity.map((r) => ({ key: r.severity, label: SEVERITY_LABEL[r.severity] ?? r.severity, t: r }))}

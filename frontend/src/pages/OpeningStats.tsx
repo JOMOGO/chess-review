@@ -13,7 +13,10 @@ import { useTimeClass } from '../lib/useTimeClass'
 import { scoreColor, relativeDate } from '../lib/openings'
 import { colorIcon } from '../lib/format'
 import WdlBar from '../components/WdlBar'
-import GameRow from '../components/GameRow'
+import GameRow, { GameRowSkeleton } from '../components/GameRow'
+import {
+  ChartSkeleton, LoadingRegion, Skeleton, SkeletonCard, SkeletonText,
+} from '../components/Skeleton'
 import SegmentedControl from '../components/SegmentedControl'
 import FilterGroup from '../components/FilterGroup'
 import QueryError from '../components/QueryError'
@@ -23,6 +26,8 @@ import { usePlayerProviders } from '../lib/usePlayerData'
 import { PROVIDERS, providerName, providersName } from '../lib/provider'
 
 const CHART_TOP_N = 12
+// The games of an opened opening, under its row.
+const GAMES_BOX = 'px-3 pb-3 space-y-1 border-t pt-2'
 
 /** Width of the chart's label column for a chart `w` px wide: 220 px (the
  * width it always had) from about 730 px up to 1220 px, narrower on a narrow
@@ -297,7 +302,38 @@ export default function OpeningStats({
   }, [sorted, groupMode])
   const providers = usePlayerProviders(playerId)
 
-  if (query.isLoading) return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
+  // The view's own controls: they need no data, so they are there while it loads too.
+  const controls = (
+    <div className="filter-row mb-4">
+      <FilterGroup label="Group">
+        <GroupToggle value={groupMode} onChange={setGroupMode} />
+      </FilterGroup>
+      <FilterGroup label="Min games per branch">
+        <SegmentedControl
+          label="Min games per branch"
+          value={minGames}
+          onChange={setMinGames}
+          options={MIN_GAMES_OPTIONS.map((n) => ({ value: n, label: n }))}
+        />
+      </FilterGroup>
+    </div>
+  )
+
+  if (query.isLoading) {
+    // The chart at its height for CHART_TOP_N openings (rows of 40 px while
+    // its labels wrap on a narrow window, 32 px from md), and a few rows.
+    return (
+      <>
+        {controls}
+        <LoadingRegion label="Loading…">
+          <ChartSkeleton className="mb-6 h-[520px] md:h-[424px]" />
+          <div className="space-y-1.5">
+            {Array.from({ length: 8 }, (_, i) => <OpeningRowSkeleton key={i} />)}
+          </div>
+        </LoadingRegion>
+      </>
+    )
+  }
   if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
 
 
@@ -325,19 +361,7 @@ export default function OpeningStats({
       (providers?.length ?? 0) > 1
       || sorted.some((o) => Object.keys(o.opponent_rating_by_provider ?? {}).length > 1)
     }>
-      <div className="filter-row mb-4">
-        <FilterGroup label="Group">
-          <GroupToggle value={groupMode} onChange={setGroupMode} />
-        </FilterGroup>
-        <FilterGroup label="Min games per branch">
-          <SegmentedControl
-            label="Min games per branch"
-            value={minGames}
-            onChange={setMinGames}
-            options={MIN_GAMES_OPTIONS.map((n) => ({ value: n, label: n }))}
-          />
-        </FilterGroup>
-      </div>
+      {controls}
 
       {sorted.length === 0 ? (
         <AnalysisEmpty playerId={playerId}>
@@ -530,6 +554,32 @@ function RowStats({
   )
 }
 
+/** An opening's row while the list loads: the same card, grid and container
+ * queries (name, then the numbers and the bar). */
+function OpeningRowSkeleton() {
+  return (
+    <SkeletonCard className="@container">
+      <div className={ROW_BUTTON_CLASS}>
+        <div className="col-start-1 row-start-1 flex items-center gap-2 min-w-0 h-7">
+          <Skeleton className="size-4 rounded-full shrink-0" />
+          <SkeletonText className="text-sm w-64" />
+        </div>
+        <div className="col-span-2 row-start-2 @4xl:col-span-1 @4xl:col-start-2 @4xl:row-start-1
+          flex flex-wrap @4xl:flex-nowrap items-center gap-x-4 gap-y-1 text-sm min-w-0">
+          <SkeletonText className="w-16" />
+          <SkeletonText className="w-14" />
+          <SkeletonText className="w-24" />
+          <div className="flex items-center gap-4 w-full @xl:w-auto">
+            <Skeleton className="h-2 flex-1 min-w-16 @xl:flex-none @xl:w-25 @7xl:w-40" />
+            <SkeletonText className="w-10 @4xl:w-12" />
+          </div>
+        </div>
+        <span className="col-start-2 row-start-1 @4xl:col-start-3 w-5" />
+      </div>
+    </SkeletonCard>
+  )
+}
+
 function OpeningRow({
   opening,
   isOpen,
@@ -713,9 +763,9 @@ function OpeningGames({
 
   if (q.isLoading) {
     return (
-      <div className="px-3 pb-3 text-xs" style={{ color: 'var(--text-muted)' }}>
-        Loading games…
-      </div>
+      <LoadingRegion label="Loading games…" className={GAMES_BOX} style={{ borderColor: 'var(--border)' }}>
+        {[0, 1, 2].map((i) => <GameRowSkeleton key={i} variant="compact" />)}
+      </LoadingRegion>
     )
   }
   if (q.isError) {
@@ -739,7 +789,7 @@ function OpeningGames({
   }
 
   return (
-    <div className="px-3 pb-3 space-y-1 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
+    <div className={GAMES_BOX} style={{ borderColor: 'var(--border)' }}>
       {games.map((g) => {
         return (
           <GameRow

@@ -14,10 +14,20 @@ import { useTimeClass } from '../lib/useTimeClass'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
+import { ExampleCardSkeleton } from '../components/ExampleCard'
+import { ChartSkeleton, LoadingRegion, StatCardSkeleton } from '../components/Skeleton'
 import { colorIcon, formatDate } from '../lib/format'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
 import { usePageWidth } from '../lib/pageWidth'
 import { useMinWidth } from '../lib/useMinWidth'
+
+const SUMMARY_GRID = 'grid grid-cols-2 md:grid-cols-4 gap-3 mb-6'
+// Auto-fill columns: two at 400 px, three at 1280 (as before), four to five
+// on a wide screen. The minimum steps up at lg so the cards don't get
+// narrower than at 1280.
+const BUCKET_GRID = 'card-grid gap-3 mb-6 [--card-min:10rem] md:[--card-min:14rem] lg:[--card-min:19.5rem]'
+// Two columns of games on a wide screen.
+const EXAMPLES_GRID = 'grid grid-cols-1 gap-1.5 2xl:grid-cols-2'
 
 function bucketLabel(bucket: string): string {
   // KRPvKR -> "K+R+P vs K+R" for readability
@@ -118,7 +128,19 @@ export default function EndgameConversion() {
       </div>
 
       {summaryQuery.isLoading ? (
-        <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+        <LoadingRegion label="Loading...">
+          <div className={SUMMARY_GRID}>
+            <StatCardSkeleton label="text-xs" />
+            <StatCardSkeleton label="text-xs" />
+            <StatCardSkeleton className="p-4 col-span-2" label="text-xs" sub="text-xs mt-0.5" />
+          </div>
+          <div className={BUCKET_GRID}>
+            {Array.from({ length: 9 }, (_, i) => (
+              <StatCardSkeleton key={i} label="text-sm" sub="text-xs mt-0.5" />
+            ))}
+          </div>
+          <ChartSkeleton className="mb-6 h-[280px] 2xl:h-[340px]" />
+        </LoadingRegion>
       ) : summaryQuery.isError ? (
         <QueryError error={summaryQuery.error} onRetry={() => summaryQuery.refetch()} />
       ) : data.length === 0 ? (
@@ -129,7 +151,7 @@ export default function EndgameConversion() {
         </AnalysisEmpty>
       ) : (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+          <div className={SUMMARY_GRID}>
             <div
               className="rounded-lg p-4 border"
               style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
@@ -161,7 +183,7 @@ export default function EndgameConversion() {
           {/* Auto-fill columns: two at 400 px, three at 1280 (as before),
               four to five on a wide screen. The minimum steps up at lg so
               the cards don't get narrower than at 1280. */}
-          <div className="card-grid gap-3 mb-6 [--card-min:10rem] md:[--card-min:14rem] lg:[--card-min:19.5rem]">
+          <div className={BUCKET_GRID}>
             {data.map((d) => (
               // A column: the name at the top, the figures at the bottom,
               // so a row of cards lines up when one name wraps.
@@ -204,7 +226,9 @@ export default function EndgameConversion() {
                 {bucketLabel(selected)} &mdash; recent games
               </h2>
               {examplesQuery.isLoading ? (
-                <p style={{ color: 'var(--text-secondary)' }}>Loading...</p>
+                <LoadingRegion label="Loading..." className={EXAMPLES_GRID}>
+                  {Array.from({ length: 6 }, (_, i) => <ExampleCardSkeleton key={i} />)}
+                </LoadingRegion>
               ) : examplesQuery.isError ? (
                 <QueryError
                   compact
@@ -215,8 +239,7 @@ export default function EndgameConversion() {
               ) : (examplesQuery.data ?? []).length === 0 ? (
                 <p style={{ color: 'var(--text-muted)' }}>No examples in this range.</p>
               ) : (
-                // Two columns of games on a wide screen.
-                <div className="grid grid-cols-1 gap-1.5 2xl:grid-cols-2">
+                <div className={EXAMPLES_GRID}>
                   {(examplesQuery.data ?? []).map((ex) => (
                     <Link
                       key={ex.reach_id}
