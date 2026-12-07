@@ -615,11 +615,7 @@ async def test_import_handles_months_one_by_one(session: AsyncSession) -> None:
         stats = tasks._Stats()
         queue: asyncio.Queue[str] = asyncio.Queue()
         progress = JobState()
-        client = ChessComClient()
-        try:
-            await tasks._import_games(player.id, job.id, USER, client, stats, progress, queue)
-        finally:
-            await client.close()
+        await tasks._import_games(player.id, job.id, stats, progress, queue)
     assert stats.skipped_months == ["2026/04"]
     assert (stats.new_games, stats.imported, stats.total_games) == (3, 3, 3)
     assert progress.total_items == 3 and progress.completed_items == 3

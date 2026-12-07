@@ -496,7 +496,7 @@ async def test_confirmed_item_is_not_repeated_as_tentative(mem_session: AsyncSes
     (item,) = await rec._detect_rating_walls(
         mem_session, pid, baseline, since=None, tentative=tentative,
     )
-    assert item["id"] == "rating:1600-1800"
+    assert item["id"] == "rating:chesscom:1600-1800"
     assert tentative == []
 
 
@@ -594,10 +594,10 @@ async def test_lower_sample_minimum_stays_out_of_the_family(mem_session: AsyncSe
     (item,) = await rec._detect_rating_walls(
         mem_session, pid, baseline, since=None, tentative=tentative,
     )
-    assert item["id"] == "rating:1600-1800"
+    assert item["id"] == "rating:chesscom:1600-1800"
     assert item["evidence"]["tests_in_family"] == 1
     (small,) = tentative
-    assert small["id"] == "rating:1400-1600"
+    assert small["id"] == "rating:chesscom:1400-1600"
     t = small["evidence"]["tentative"]
     assert t["p_value"] < rec.ALPHA      # strong, but too few games to confirm
     assert (t["sample"], t["sample_needed"]) == (8, rec.RATING_WALL_MIN_GAMES)
@@ -637,7 +637,7 @@ async def test_get_recommendations_returns_both_layers_apart(mem_session: AsyncS
     assert out["baseline"]["games"] == 12
     ids = {r["id"] for r in out["recommendations"]}
     tentative_ids = {r["id"] for r in out["tentative"]}
-    assert "rating:1600-1800" in tentative_ids
+    assert "rating:chesscom:1600-1800" in tentative_ids
     assert not ids & tentative_ids
     assert all(r["layer"] == "confirmed" for r in out["recommendations"])
     assert all(r["layer"] == "tentative" and "trend" not in r for r in out["tentative"])

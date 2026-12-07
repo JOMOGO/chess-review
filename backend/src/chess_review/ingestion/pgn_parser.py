@@ -17,6 +17,7 @@ be classified as if it started from the normal one.
 import io
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any
 
@@ -339,6 +340,38 @@ def _parse_opening_name(eco_url: str) -> str | None:
     if not name or name.lower() in _PLACEHOLDER_OPENING_NAMES:
         return None
     return name
+
+
+# Characters a chess.com opening name (read from its ECOUrl slug above) is
+# assumed not to have: the slug is taken to drop apostrophes and accents and
+# to turn ":" "," into dashes, and the dashes become spaces above. (Not
+# checked against a fixture from chess.com; a stored chess.com name with
+# one of these characters would mean the rule below needs changing.)
+_APOSTROPHES = str.maketrans("", "", "'’‘`")
+_SEPARATORS = re.compile(r"[:,\-‐-―]+")
+_SPACES = re.compile(r"\s+")
+
+
+def chesscom_style_opening_name(name: str | None) -> str | None:
+    """An opening name in the form the chess.com parser stores, so the same
+    opening from both sources groups together: accents removed ("Réti" ->
+    "Reti"), apostrophes dropped ("King's" -> "Kings"), ":" "," and "-"
+    turned into spaces ("Caro-Kann Defense: Advance Variation" -> "Caro
+    Kann Defense Advance Variation"), spaces collapsed. Idempotent; a
+    chess.com name comes back unchanged. Lichess names go through it at
+    import and in migration 21. Where the two sites simply name a line
+    differently (other words, or a variation chess.com names by its moves)
+    the names stay different."""
+    if name is None:
+        return None
+    decomposed = unicodedata.normalize("NFKD", name)
+    text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    text = text.translate(_APOSTROPHES)
+    text = _SEPARATORS.sub(" ", text)
+    text = _SPACES.sub(" ", text).strip()
+    if not text or text.lower() in _PLACEHOLDER_OPENING_NAMES:
+        return None
+    return text
 
 
 def _count_material(board: chess.Board) -> int:

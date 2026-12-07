@@ -367,12 +367,13 @@ async def test_cancel_during_an_import(
         async def close(self) -> None:
             closed.append(True)
 
-    async def slow_import(pid, jid, username, client, stats, progress, game_queue, **kw):  # type: ignore[no-untyped-def]
-        await game_queue.put(str(game.id))
+    # The stored game without analysis is queued by the import itself; the
+    # account's download then never ends.
+    async def slow_account(session, pid, jid, account, client, stats, progress, game_queue, **kw):  # type: ignore[no-untyped-def]
         await asyncio.Event().wait()  # still downloading when the cancel comes
 
     monkeypatch.setattr(tasks, "ChessComClient", _Client)
-    monkeypatch.setattr(tasks, "_import_games", slow_import)
+    monkeypatch.setattr(tasks, "_import_account", slow_account)
     pool = _PinPool()
     tm = TaskManager(max_concurrent=1)
     await tm.start()

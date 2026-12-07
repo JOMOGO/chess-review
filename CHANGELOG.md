@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **One player, two accounts.** A chess.com account and a Lichess account can be combined into one player: every statistic, recommendation and the practice positions then count the games of both. One import fetches the new games of both accounts, each from where its own previous import stopped. If one site can't be reached, or does not know the name, the games of the other are still imported and the import says which account failed.
+- **Removing a linked account** (for instance one linked by mistake) removes that site's games of the player and everything that hangs on them: notes and bookmarks on those games, practice attempts and the positions of daily practice sets from them. Before anything is deleted, the app makes a copy of the database next to it, and it shows how many games, notes, bookmarks and practice attempts will go. The games of the other account and their notes, bookmarks and practice history stay. A player's last account can't be removed, and nothing is removed while an import or analysis runs.
+- The game list can be filtered on the site a game comes from.
+
+### Changed
+- **Ratings of the two sites are never mixed.** chess.com and Lichess ratings are different scales, so the rating history has a line per site and tempo, Performance by Rating has its rating brackets per site, a "rating wall" recommendation is about the games of one site and says which, and the average opponent rating of an opening is shown per site when it was played on both.
+- **Lichess opening names are stored the way chess.com writes them** ("Caro-Kann Defense: Advance Variation" becomes "Caro Kann Defense Advance Variation"), so an opening played on both sites is one row in the openings list, the recommendations and the filters. Games already imported from Lichess are renamed once at the first start. Where the two sites give a line a different name, or a different ECO code, it still shows twice.
+
 ## [2.4.0] - 2026-12-06
 
 The layout follows the window: every page works from a window of 400 px wide, and data pages use a wide screen up to about 1800 px. Only the layout changed; colours, type and controls are as they were.

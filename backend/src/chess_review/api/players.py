@@ -3,21 +3,39 @@
 import asyncio
 import logging
 import uuid
+from collections.abc import Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import ColumnElement, case, func, select
+from sqlalchemy import ColumnElement, and_, case, delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review import analysis_profiles
+from chess_review import analysis_profiles, db, db_backup
+from chess_review.analytics.cache import insights_cache
 from chess_review.api.settings import speed_of_this_pc
 from chess_review.db import get_session
 from chess_review.engine.stockfish_pool import eval_engine_name
 from chess_review.ingestion.source import PlayerNotFoundError, SourceError, provider_name
-from chess_review.models import Game, ImportJob, Player
+from chess_review.models import (
+    EndgameReach,
+    Game,
+    GameMove,
+    ImportJob,
+    MoveTactic,
+    Player,
+    PlayerAccount,
+    PracticeAttempt,
+    PracticeDailyItem,
+    PracticeDailyNoSet,
+)
 from chess_review.schemas import (
+    AccountOut,
+    AccountRemovalPreview,
+    AccountRemovalResult,
     CancelImportResponse,
     CreatePlayerRequest,
     ImportStatusResponse,
+    LinkAccountRequest,
     PlayerOut,
     PlayerSummary,
     ReanalysisEstimate,
@@ -34,13 +52,89 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/players", tags=["players"])
 
 
+async def _accounts_by_player(
+    session: AsyncSession, player_ids: Sequence[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, list[AccountOut]]:
+    """The accounts of the players (all players when None), oldest first,
+    each with the number of games stored for the player from its source
+    (one grouped count per player and source)."""
+    counts_q = select(Game.player_id, Game.provider, func.count()).group_by(
+        Game.player_id, Game.provider,
+    )
+    accounts_q = select(PlayerAccount).order_by(PlayerAccount.created_at, PlayerAccount.id)
+    if player_ids is not None:
+        counts_q = counts_q.where(Game.player_id.in_(list(player_ids)))
+        accounts_q = accounts_q.where(PlayerAccount.player_id.in_(list(player_ids)))
+    counts = {(pid, prov): int(n) for pid, prov, n in (await session.execute(counts_q)).all()}
+    out: dict[uuid.UUID, list[AccountOut]] = {}
+    for a in (await session.execute(accounts_q)).scalars().all():
+        out.setdefault(a.player_id, []).append(AccountOut(
+            id=a.id, provider=a.provider, username=a.username,
+            last_imported_at=a.last_imported_at,
+            games=counts.get((a.player_id, a.provider), 0),
+        ))
+    return out
+
+
+async def player_out(session: AsyncSession, player: Player) -> PlayerOut:
+    """``PlayerOut`` with the player's accounts (built here: the ORM row
+    has no loaded relationship to read in an async session)."""
+    accounts = (await _accounts_by_player(session, [player.id])).get(player.id, [])
+    return PlayerOut(
+        id=player.id, provider=player.provider, username=player.username,
+        display_name=player.display_name, created_at=player.created_at,
+        last_imported_at=player.last_imported_at,
+        total_games_imported=player.total_games_imported or 0,
+        accounts=accounts,
+    )
+
+
+async def _check_at_source(provider: str, username: str, allow_unverified: bool) -> None:
+    """Ask the source whether the account exists (the same request the
+    import starts with): 422 for an unknown or closed account, 502 when the
+    source can't be reached unless ``allow_unverified``. Readable
+    ``detail`` in both cases."""
+    client = tasks.source_for(provider)
+    try:
+        await client.check_player(username)
+    except PlayerNotFoundError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except SourceError as e:
+        if not allow_unverified:
+            raise HTTPException(status_code=502, detail=str(e)) from e
+        logger.warning(
+            "Adding account %s without a %s check: %s", username, provider_name(provider), e,
+        )
+    finally:
+        await client.close()
+
+
+async def _owner_of_account(
+    session: AsyncSession, provider: str, username_lower: str,
+) -> tuple[PlayerAccount | None, Player | None]:
+    """The account (provider, name) and the player it belongs to. Falls
+    back on the player rows for a player without any account rows (see
+    ``tasks.load_accounts``)."""
+    account = (await session.execute(
+        select(PlayerAccount).where(
+            PlayerAccount.provider == provider, PlayerAccount.username_lower == username_lower,
+        )
+    )).scalar_one_or_none()
+    if account is not None:
+        return account, await session.get(Player, account.player_id)
+    player = (await session.execute(
+        select(Player).where(Player.provider == provider, Player.username_lower == username_lower)
+    )).scalar_one_or_none()
+    return None, player
+
+
 @router.post("", response_model=PlayerOut)
 async def create_player(
     body: CreatePlayerRequest,
     session: AsyncSession = Depends(get_session),
-) -> Player:
-    """Return the player with this username at this source (chess.com or
-    Lichess), creating it if needed.
+) -> PlayerOut:
+    """Return the player that has this account (username at chess.com or
+    Lichess), creating a player with this one account if needed.
 
     A new player is only created once the source has confirmed the name
     exists (the same request the import starts with), so a typo leaves
@@ -50,32 +144,17 @@ async def create_player(
     * source unreachable: 502 with a readable ``detail``, unless
       ``allow_unverified`` is set (the user chose to continue anyway).
 
-    A player that is already in the database is returned without asking
-    the source. The same name at the two sources is two players.
+    An account that is already in the database returns its player without
+    asking the source, also when it was linked to a player created from the
+    other source. An account not linked anywhere is a new player; linking
+    it to an existing one is ``POST /players/{id}/accounts``.
     """
     lower = body.username.lower()
-    stmt = select(Player).where(
-        Player.provider == body.provider, Player.username_lower == lower
-    )
-    result = await session.execute(stmt)
-    player = result.scalar_one_or_none()
-    if player:
-        return player
+    _, existing = await _owner_of_account(session, body.provider, lower)
+    if existing is not None:
+        return await player_out(session, existing)
 
-    client = tasks.source_for(body.provider)
-    try:
-        await client.check_player(body.username)
-    except PlayerNotFoundError as e:
-        raise HTTPException(status_code=422, detail=str(e)) from e
-    except SourceError as e:
-        if not body.allow_unverified:
-            raise HTTPException(status_code=502, detail=str(e)) from e
-        logger.warning(
-            "Creating player %s without a %s check: %s",
-            body.username, provider_name(body.provider), e,
-        )
-    finally:
-        await client.close()
+    await _check_at_source(body.provider, body.username, body.allow_unverified)
 
     player = Player(
         provider=body.provider,
@@ -83,19 +162,24 @@ async def create_player(
         username_lower=lower,
     )
     session.add(player)
+    await session.flush()
+    session.add(PlayerAccount(
+        player_id=player.id, provider=body.provider, username=body.username,
+        username_lower=lower,
+    ))
     await session.commit()
     await session.refresh(player)
-    return player
+    return await player_out(session, player)
 
 
 @router.get("", response_model=list[PlayerSummary])
 async def list_players(
     session: AsyncSession = Depends(get_session),
 ) -> list[PlayerSummary]:
-    """Every player in the database with its source, number of stored and
-    analysed games and last import, most recently imported first (players
-    never imported last). For switching between accounts without typing
-    the name again or starting an import."""
+    """Every player in the database with its first source, its accounts,
+    number of stored and analysed games and last import, most recently
+    imported first (players never imported last). For switching between
+    players without typing the name again or starting an import."""
     counts = (
         select(
             Game.player_id.label("pid"),
@@ -114,11 +198,13 @@ async def list_players(
             Player.username_lower,
         )
     )).all()
+    accounts = await _accounts_by_player(session)
     return [
         PlayerSummary(
             id=p.id, provider=p.provider, username=p.username,
             last_imported_at=p.last_imported_at,
             game_count=int(games or 0), analyzed_count=int(analyzed or 0),
+            accounts=accounts.get(p.id, []),
         )
         for p, games, analyzed in rows
     ]
@@ -128,18 +214,272 @@ async def list_players(
 async def get_player(
     player_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),
-) -> Player:
+) -> PlayerOut:
     stmt = select(Player).where(Player.id == player_id)
     result = await session.execute(stmt)
     player = result.scalar_one_or_none()
     if not player:
         raise HTTPException(status_code=404, detail="Player not found")
-    return player
+    return await player_out(session, player)
 
 
 # Serialises check-then-create in start_import, so two requests arriving
-# together can't both see "no active job" and each start one.
+# together can't both see "no active job" and each start one. Removing an
+# account takes it too, so no job starts while its games are deleted.
 _start_lock = asyncio.Lock()
+
+
+@router.post("/{player_id}/accounts", response_model=PlayerOut)
+async def link_account(
+    player_id: uuid.UUID,
+    body: LinkAccountRequest,
+    session: AsyncSession = Depends(get_session),
+) -> PlayerOut:
+    """Link the player's account at another source, so all statistics
+    count the games of both. Returns the player with its accounts.
+
+    Refused with 409 when the account is already linked (to this player or
+    another one) or the player already has an account at that source (at
+    most one per source); then the same check at the source as creating a
+    player (422 unknown account, 502 unreachable unless
+    ``allow_unverified``). Nothing is imported here: the caller starts the
+    import (``POST /players/{id}/import``). If a job of the player is
+    running then, that call returns it (``started: false``); a running
+    import still fetches the new account once its other downloads are done,
+    otherwise the next import does.
+    """
+    player = await session.get(Player, player_id)
+    if player is None:
+        raise HTTPException(status_code=404, detail="Player not found")
+    source = provider_name(body.provider)
+    lower = body.username.lower()
+    account, owner = await _owner_of_account(session, body.provider, lower)
+    if owner is not None:
+        name = account.username if account is not None else owner.username
+        if owner.id == player.id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"The {source} account '{name}' is already linked to this player.",
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The {source} account '{name}' already belongs to another player "
+                f"({owner.username}). An account can belong to one player only."
+            ),
+        )
+    current = [a for a in await tasks.load_accounts(session, player.id)
+               if a.provider == body.provider]
+    await session.commit()
+    if current:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This player already has a {source} account ({current[0].username}). "
+                "Remove it first to link another one."
+            ),
+        )
+
+    await _check_at_source(body.provider, body.username, body.allow_unverified)
+
+    session.add(PlayerAccount(
+        player_id=player.id, provider=body.provider, username=body.username,
+        username_lower=lower,
+    ))
+    try:
+        await session.commit()
+    except IntegrityError as e:  # linked by a request that arrived together
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"The {source} account '{body.username}' was linked in the meantime.",
+        ) from e
+    logger.info("Linked a %s account to player %s", source, player.id)
+    await session.refresh(player)
+    return await player_out(session, player)
+
+
+async def _account_of(
+    session: AsyncSession, player_id: uuid.UUID, account_id: uuid.UUID,
+) -> tuple[Player, PlayerAccount]:
+    player = await session.get(Player, player_id)
+    if player is None:
+        raise HTTPException(status_code=404, detail="Player not found")
+    account = await session.get(PlayerAccount, account_id)
+    if account is None or account.player_id != player.id:
+        raise HTTPException(status_code=404, detail="Account not found")
+    return player, account
+
+
+LAST_ACCOUNT_MESSAGE = (
+    "This is the player's only account, so it can't be removed: a player needs at "
+    "least one account."
+)
+JOB_RUNNING_MESSAGE = (
+    "An import or analysis is running for this player. Cancel it or wait until it has "
+    "finished, then remove the account."
+)
+
+
+async def _removal_counts(
+    session: AsyncSession, player: Player, account: PlayerAccount,
+) -> dict[str, int]:
+    """What removing ``account`` deletes: the player's games from its
+    source and what hangs on them."""
+    of_account = and_(Game.player_id == player.id, Game.provider == account.provider)
+    games = select(Game.id).where(of_account)
+    row = (await session.execute(
+        select(
+            func.count(),
+            func.count(Game.analyzed_at),
+            func.count(case((func.length(func.trim(Game.notes)) > 0, 1))),
+            func.count(case((Game.is_bookmarked.is_(True), 1))),
+        ).select_from(Game).where(of_account)
+    )).one()
+    attempts = (await session.execute(
+        select(func.count()).select_from(PracticeAttempt)
+        .where(PracticeAttempt.game_id.in_(games))
+    )).scalar_one()
+    daily = (await session.execute(
+        select(func.count()).select_from(PracticeDailyItem)
+        .where(PracticeDailyItem.game_id.in_(games))
+    )).scalar_one()
+    return {
+        "games": int(row[0]), "analyzed_games": int(row[1]),
+        "games_with_notes": int(row[2]), "bookmarked_games": int(row[3]),
+        "practice_attempts": int(attempts), "daily_items": int(daily),
+    }
+
+
+async def _removal_refusal(session: AsyncSession, player: Player) -> str | None:
+    """Why an account of the player can't be removed now, or None."""
+    n_accounts = len(await tasks.load_accounts(session, player.id))
+    if n_accounts <= 1:
+        return LAST_ACCOUNT_MESSAGE
+    active = (await session.execute(
+        select(ImportJob.id).where(
+            ImportJob.player_id == player.id, ImportJob.status.in_(ACTIVE_JOB_STATUSES),
+        ).limit(1)
+    )).scalar_one_or_none()
+    if active is not None:
+        return JOB_RUNNING_MESSAGE
+    return None
+
+
+def _account_out(account: PlayerAccount, games: int) -> AccountOut:
+    return AccountOut(
+        id=account.id, provider=account.provider, username=account.username,
+        last_imported_at=account.last_imported_at, games=games,
+    )
+
+
+@router.get(
+    "/{player_id}/accounts/{account_id}/removal", response_model=AccountRemovalPreview,
+)
+async def account_removal_preview(
+    player_id: uuid.UUID,
+    account_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+) -> AccountRemovalPreview:
+    """What removing the account would delete (for the confirmation): its
+    source's games of this player, how many of them have a note or a
+    bookmark, and the practice attempts and daily-set positions on them;
+    and whether it can be removed now (``can_remove``, else ``reason``)."""
+    player, account = await _account_of(session, player_id, account_id)
+    counts = await _removal_counts(session, player, account)
+    reason = await _removal_refusal(session, player)
+    await session.commit()
+    return AccountRemovalPreview(
+        account=_account_out(account, counts["games"]), **counts,
+        can_remove=reason is None, reason=reason,
+    )
+
+
+@router.delete("/{player_id}/accounts/{account_id}", response_model=AccountRemovalResult)
+async def remove_account(
+    player_id: uuid.UUID,
+    account_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+) -> AccountRemovalResult:
+    """Remove an account from the player together with the player's games
+    from that source and everything that hangs on them: moves, motifs,
+    endgame entries, practice attempts and daily-set positions (a day whose
+    whole set goes is kept as a day without a set, so the streak is not
+    broken by it). The way out when a wrong account was linked.
+
+    409 for the player's last account and while a job of the player is
+    pending or running. A copy of the database is made first
+    (``db_backup.backup_before_account_removal``); if it fails (500)
+    nothing is deleted. The games of the other source, their notes,
+    bookmarks and practice history are not touched. The player's name and
+    first source move to the remaining account when they named this one.
+    """
+    async with _start_lock:
+        player, account = await _account_of(session, player_id, account_id)
+        reason = await _removal_refusal(session, player)
+        if reason is not None:
+            await session.rollback()
+            raise HTTPException(status_code=409, detail=reason)
+        counts = await _removal_counts(session, player, account)
+        removed_account = _account_out(account, counts["games"])
+        # The copy reads the file through its own connection: nothing of
+        # this session may be pending.
+        await session.commit()
+        try:
+            backup = await db_backup.backup_before_account_removal(db.engine)
+        except db_backup.BackupError as e:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "No backup copy of the database could be made, so nothing was "
+                    f"removed ({e.__cause__ or e})."
+                ),
+            ) from e
+
+        await _delete_account_games(session, player.id, account.provider)
+        await session.delete(account)
+        await session.flush()
+        await tasks.sync_player_with_accounts(session, player.id)
+        player.total_games_imported = await tasks._count_player_games(session, player.id)
+        await session.commit()
+    insights_cache.clear()
+    logger.info(
+        "Removed a %s account and %d game(s) from player %s",
+        provider_name(removed_account.provider), counts["games"], player.id,
+    )
+    await session.refresh(player)
+    return AccountRemovalResult(
+        account=removed_account, **counts, can_remove=True, reason=None,
+        player=await player_out(session, player),
+        backup_path=str(backup) if backup is not None else None,
+    )
+
+
+async def _delete_account_games(
+    session: AsyncSession, player_id: uuid.UUID, provider: str,
+) -> None:
+    """Delete the player's games from ``provider`` and every row that
+    points at them (foreign keys are enforced), in the session's
+    transaction. Positions and their evals stay: they are a shared cache."""
+    games = select(Game.id).where(Game.player_id == player_id, Game.provider == provider)
+    days_before = set((await session.execute(
+        select(PracticeDailyItem.day).where(PracticeDailyItem.player_id == player_id).distinct()
+    )).scalars().all())
+    await session.execute(delete(PracticeDailyItem).where(PracticeDailyItem.game_id.in_(games)))
+    days_after = set((await session.execute(
+        select(PracticeDailyItem.day).where(PracticeDailyItem.player_id == player_id).distinct()
+    )).scalars().all())
+    marked = set((await session.execute(
+        select(PracticeDailyNoSet.day).where(PracticeDailyNoSet.player_id == player_id)
+    )).scalars().all())
+    for day in sorted(days_before - days_after - marked):
+        session.add(PracticeDailyNoSet(player_id=player_id, day=day))
+    await session.execute(delete(PracticeAttempt).where(PracticeAttempt.game_id.in_(games)))
+    moves = select(GameMove.id).where(GameMove.game_id.in_(games))
+    await session.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(moves)))
+    await session.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(games)))
+    await session.execute(delete(GameMove).where(GameMove.game_id.in_(games)))
+    await session.execute(delete(Game).where(Game.player_id == player_id, Game.provider == provider))
 
 
 def _active_first() -> ColumnElement[int]:

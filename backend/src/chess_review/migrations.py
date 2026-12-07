@@ -45,6 +45,7 @@ from chess_review.config import settings
 from chess_review.engine.analysis_orchestrator import eval_to_cp, mated_cp
 from chess_review.engine.lichess_tablebase import dtm_plies_to_mate_moves
 from chess_review.engine.scores import TB_WIN_CP
+from chess_review.ingestion.pgn_parser import chesscom_style_opening_name
 from chess_review.ingestion.termination import UNKNOWN as TERMINATION_UNKNOWN
 from chess_review.ingestion.termination import termination_from_pgn
 from chess_review.models import (
@@ -53,6 +54,8 @@ from chess_review.models import (
     Game,
     GameMove,
     MoveTactic,
+    Player,
+    PlayerAccount,
     Position,
     PositionEval,
 )
@@ -1353,6 +1356,96 @@ async def _keep_previous_defaults(conn: AsyncConnection) -> list[str]:
     return pinned
 
 
+# --- step 20 -------------------------------------------------------------------
+
+# Same definition ``Base.metadata.create_all`` gives ``PlayerAccount``.
+_STEP20_TABLE = """
+CREATE TABLE IF NOT EXISTS player_accounts (
+    id CHAR(32) NOT NULL,
+    player_id CHAR(32) NOT NULL,
+    provider TEXT NOT NULL,
+    username TEXT NOT NULL,
+    username_lower TEXT NOT NULL,
+    last_imported_at DATETIME,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
+    FOREIGN KEY(player_id) REFERENCES players (id)
+)
+"""
+_STEP20_INDEXES = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_player_accounts_provider_username "
+    "ON player_accounts (provider, username_lower)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_player_accounts_player_provider "
+    "ON player_accounts (player_id, provider)",
+)
+
+
+async def _step20_add_player_accounts(conn: AsyncConnection) -> str:
+    """Create ``player_accounts`` (a player's accounts at chess.com and
+    Lichess, so one player can combine both) and give every existing player
+    the account it was created with: its provider, username and import
+    watermark (``players.last_imported_at``). The lifespan's ``create_all``
+    normally created the table already (empty); a player that already has
+    an account is left alone, so the step is safe to run again. Games,
+    notes, bookmarks and practice data are not touched: they stay with the
+    player."""
+    await conn.execute(text(_STEP20_TABLE))
+    for ddl in _STEP20_INDEXES:
+        await conn.execute(text(ddl))
+    if not (await conn.execute(text("PRAGMA table_info(players)"))).all():
+        return "no players table"
+    have_account = select(PlayerAccount.player_id)
+    players = (await conn.execute(
+        select(
+            Player.id, Player.provider, Player.username, Player.username_lower,
+            Player.last_imported_at, Player.created_at,
+        )
+        .where(Player.id.notin_(have_account))
+        .order_by(Player.created_at, Player.id)
+    )).all()
+    now = datetime.now(timezone.utc)
+    for pid, provider, username, lower, last_imported, created in players:
+        await conn.execute(insert(PlayerAccount).values(
+            id=uuid.uuid4(), player_id=pid, provider=provider, username=username,
+            username_lower=lower, last_imported_at=last_imported,
+            created_at=created or now,
+        ))
+    logger.info("Migration 20: player_accounts ensured, %d account(s) added", len(players))
+    return f"{len(players)} account(s) added"
+
+
+# --- step 21 -------------------------------------------------------------------
+
+async def _step21_lichess_opening_names(conn: AsyncConnection) -> str:
+    """Rewrite the opening name of stored Lichess games in the form the
+    chess.com parser gives (``pgn_parser.chesscom_style_opening_name``, the
+    rule new Lichess imports follow), so an opening played on both sites is
+    one row in the opening list, the recommendations and the filters. Only
+    ``games.opening_name`` changes; nothing else about a game, and no chess.com
+    game."""
+    rows = (await conn.execute(
+        select(Game.id, Game.opening_name)
+        .where(Game.provider == "lichess", Game.opening_name.isnot(None))
+    )).all()
+    changes = [
+        {"b_id": gid, "b_name": new}
+        for gid, name in rows
+        if (new := chesscom_style_opening_name(name)) != name
+    ]
+    for batch in _chunks(changes, _STEP19_WRITE_BATCH):
+        await conn.execute(
+            update(Game).where(Game.id == bindparam("b_id")).values(
+                opening_name=bindparam("b_name"),
+            ),
+            list(batch),
+        )
+    logger.info(
+        "Migration 21: opening name of %d of %d Lichess game(s) rewritten",
+        len(changes), len(rows),
+    )
+    return f"{len(changes)} Lichess opening name(s) rewritten"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1373,6 +1466,8 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (17, "add-practice-daily-no-set-table", _step17_add_practice_daily_no_set_table),
     (18, "reclassify-castling-best-moves", _step18_reclassify_castling_best_moves),
     (19, "record-analysis-settings", _step19_record_analysis_settings),
+    (20, "add-player-accounts", _step20_add_player_accounts),
+    (21, "lichess-opening-names", _step21_lichess_opening_names),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

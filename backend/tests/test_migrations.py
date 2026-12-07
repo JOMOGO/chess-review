@@ -677,9 +677,9 @@ async def test_step19_is_a_noop_on_a_fresh_database(file_engine: AsyncEngine) ->
         )
 
 
-async def test_all_steps_run_on_an_empty_database_up_to_19(file_engine: AsyncEngine) -> None:
-    assert migrations.LATEST_VERSION == 19
-    assert await migrations.run_migrations(file_engine) == 19
+async def test_all_steps_run_on_an_empty_database_up_to_21(file_engine: AsyncEngine) -> None:
+    assert migrations.LATEST_VERSION == 21
+    assert await migrations.run_migrations(file_engine) == 21
 
 
 async def test_step19_keeps_a_saved_value_and_leaves_a_new_database_alone(

@@ -1,4 +1,10 @@
-"""Performance by opponent rating bucket."""
+"""Performance by opponent rating bucket, per source.
+
+The buckets are absolute ratings, and chess.com's and Lichess's ratings are
+different scales, so a player with accounts at both gets the buckets once
+per source: every row names its ``provider`` and only counts that source's
+games.
+"""
 
 import uuid
 from datetime import datetime
@@ -8,6 +14,7 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review.analytics.common import capped_cpl_sql, decided_sql, time_class_filter
+from chess_review.ingestion.source import PROVIDERS
 from chess_review.models import Game, GameMove
 
 RATING_BUCKETS = [
@@ -42,10 +49,13 @@ async def get_rating_performance(
     until: datetime | None = None,
     time_class: str | None = None,
 ) -> list[dict]:
-    """Win rate and accuracy bucketed by opponent rating.
+    """Win rate and accuracy bucketed by opponent rating, per source.
 
-    Ratings of different tempos come from different rating pools; pass a
-    ``time_class`` to keep them apart.
+    One row per (source, bucket) with games, the sources in ``PROVIDERS``
+    order and the buckets low to high within each; every row carries its
+    ``provider``. A player with one account gets one row per bucket, as
+    before. Ratings of different tempos come from different rating pools;
+    pass a ``time_class`` to keep them apart.
 
     One query: the user's CPL is summed per game first (so a game counts
     once in the W/D/L columns however many moves it has), then the games
@@ -61,6 +71,7 @@ async def get_rating_performance(
     cpl = capped_cpl_sql()
     per_game = (
         select(
+            Game.provider.label("provider"),
             _opponent_bucket_sql().label("bucket"),
             Game.user_result.label("user_result"),
             case((decided_sql(), 1), else_=0).label("decided"),
@@ -79,6 +90,7 @@ async def get_rating_performance(
     )
     rows = (await session.execute(
         select(
+            per_game.c.provider,
             per_game.c.bucket,
             # Only win/draw/loss games: an "unknown" result is neither, and
             # must not end up among the losses or the denominator. The CPL
@@ -91,19 +103,29 @@ async def get_rating_performance(
             func.sum(per_game.c.cpl_sum).label("cpl_sum"),
         )
         .where(per_game.c.bucket.isnot(None))
-        .group_by(per_game.c.bucket)
+        .group_by(per_game.c.provider, per_game.c.bucket)
     )).all()
-    by_bucket = {int(r.bucket): r for r in rows}
+    by_bucket = {(r.provider, int(r.bucket)): r for r in rows}
+    order = {p: i for i, p in enumerate(PROVIDERS)}
+    providers = sorted({r.provider for r in rows}, key=lambda p: (order.get(p, 99), p))
 
     results = []
+    for provider in providers:
+        results.extend(_rows_of(provider, by_bucket))
+    return results
+
+
+def _rows_of(provider: str, by_bucket: dict[tuple[str, int], Any]) -> list[dict[str, Any]]:
+    results = []
     for i, (label, low, high) in enumerate(RATING_BUCKETS):
-        row = by_bucket.get(i)
+        row = by_bucket.get((provider, i))
         n = int(row.n or 0) if row is not None else 0
         if row is None or n == 0:
             continue
         cpl_n = int(row.cpl_n or 0)
         avg_cpl = float(row.cpl_sum or 0) / cpl_n if cpl_n else 0.0
         results.append({
+            "provider": provider,
             "bucket": label,
             "low": low,
             "high": high,

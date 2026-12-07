@@ -1,7 +1,9 @@
 """Win rate breakdown by opening.
 
 Besides the W/D/L split and CPL, each opening carries the average rating of
-the opponents met in it and, with enough games, a *recent form* note: the
+the opponents met in it, per source (chess.com's and Lichess's ratings are
+different scales, so a row with games from both never gets one mixed
+average) and, with enough games, a *recent form* note: the
 score over the last ``RECENT_FORM_GAMES`` games in that opening against the
 score over all its games in the range. Recent form is descriptive: five
 games are far too few for a test, so it only says which way the last games
@@ -163,6 +165,28 @@ async def get_opening_stats(
         .group_by(Game.eco, Game.opening_name, Game.user_color)
     )).all()
     cpl_by_group = {(c.eco, c.opening_name, c.user_color): c.avg_cpl for c in cpl_rows}
+    # Opponent ratings per source, in a query of their own so the
+    # ``min_games`` threshold above stays on the whole row.
+    rating_rows = (await session.execute(
+        select(
+            Game.eco,
+            Game.opening_name,
+            Game.user_color,
+            Game.provider,
+            func.sum(_opponent_rating_sql()).label("total"),
+            func.count(_opponent_rating_sql()).label("rated"),
+        )
+        .where(and_(*filters))
+        .group_by(Game.eco, Game.opening_name, Game.user_color, Game.provider)
+    )).all() if rows else []
+    ratings_by_group: dict[tuple[str | None, str, str], dict[str, dict[str, int]]] = {}
+    for rr in rating_rows:
+        if not rr.rated:
+            continue
+        total, rated = int(rr.total or 0), int(rr.rated)
+        ratings_by_group.setdefault((rr.eco, rr.opening_name, rr.user_color), {})[rr.provider] = {
+            "total": total, "games": rated, "avg": round(total / rated),
+        }
     recent = await _recent_results(session, filters) if rows else {}
 
     results = []
@@ -171,6 +195,7 @@ async def get_opening_stats(
         cpl_row = cpl_by_group.get((r.eco, r.opening_name, r.user_color))
         score_rate = (r.wins + 0.5 * r.draws) / n
 
+        by_provider = ratings_by_group.get((r.eco, r.opening_name, r.user_color), {})
         results.append({
             "eco": r.eco,
             # ECO codes are 1 letter + 2 digits (e.g. B20). The leading letter
@@ -190,11 +215,19 @@ async def get_opening_stats(
             # the page shows a dash instead of a misleading 0.
             "avg_cpl": round(float(cpl_row), 1) if cpl_row is not None else None,
             "last_played_at": r.last_played_at.isoformat() if r.last_played_at else None,
+            # The average when the rated games come from one source; None
+            # when they come from both (see ``opponent_rating_by_provider``).
             "avg_opponent_rating": (
-                round(r.opponent_rating_total / r.rated_games) if r.rated_games else None
+                round(r.opponent_rating_total / r.rated_games)
+                if r.rated_games and len(by_provider) <= 1 else None
             ),
+            # Over all sources together: only meaningful to average when
+            # ``opponent_rating_by_provider`` has one source.
             "opponent_rating_total": int(r.opponent_rating_total or 0),
             "rated_games": int(r.rated_games or 0),
+            # Per source with rated games: {"total", "games", "avg"}, so a
+            # page that merges rows can average each source on its own.
+            "opponent_rating_by_provider": by_provider,
             "recent_form": recent_form(
                 recent.get((r.eco, r.opening_name, r.user_color), []), n, score_rate,
             ),

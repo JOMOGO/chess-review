@@ -48,6 +48,21 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,50}$")
 _SOURCE_NAMES = {"chesscom": "chess.com", "lichess": "Lichess"}
 
 
+def _check_username(value: str, info: ValidationInfo) -> str:
+    # ``provider`` is declared first, so it is validated already (absent
+    # from ``info.data`` when it was refused).
+    source = _SOURCE_NAMES.get(str(info.data.get("provider", "chesscom")), "chess.com")
+    value = value.strip()
+    if not value:
+        raise ValueError(f"Enter a {source} username.")
+    if not USERNAME_RE.fullmatch(value):
+        raise ValueError(
+            f"A {source} username has only letters, digits, '_' and '-' "
+            "(no spaces), and at most 50 characters."
+        )
+    return value
+
+
 class CreatePlayerRequest(BaseModel):
     # Where the games come from; anything else is a 422.
     provider: Literal["chesscom", "lichess"] = "chesscom"
@@ -60,30 +75,49 @@ class CreatePlayerRequest(BaseModel):
     @field_validator("username")
     @classmethod
     def _username_shape(cls, value: str, info: ValidationInfo) -> str:
-        # ``provider`` is declared first, so it is validated already (absent
-        # from ``info.data`` when it was refused).
-        source = _SOURCE_NAMES.get(str(info.data.get("provider", "chesscom")), "chess.com")
-        value = value.strip()
-        if not value:
-            raise ValueError(f"Enter a {source} username.")
-        if not USERNAME_RE.fullmatch(value):
-            raise ValueError(
-                f"A {source} username has only letters, digits, '_' and '-' "
-                "(no spaces), and at most 50 characters."
-            )
-        return value
+        return _check_username(value, info)
+
+
+class LinkAccountRequest(BaseModel):
+    """``POST /api/players/{id}/accounts``: add the player's account at
+    another source, so its games count together with the others."""
+
+    provider: Literal["chesscom", "lichess"]
+    username: str
+    # As in ``CreatePlayerRequest``.
+    allow_unverified: bool = False
+
+    @field_validator("username")
+    @classmethod
+    def _username_shape(cls, value: str, info: ValidationInfo) -> str:
+        return _check_username(value, info)
+
+
+class AccountOut(BaseModel):
+    """One account of a player at a game source."""
+
+    id: uuid.UUID
+    provider: str
+    username: str
+    # This account's last completed import (its watermark); None before
+    # the first one.
+    last_imported_at: datetime | None
+    # Games stored for the player from this source.
+    games: int
 
 
 class PlayerOut(BaseModel):
     id: uuid.UUID
+    # The player's name and first source (one of ``accounts``).
     provider: str
     username: str
     display_name: str | None
     created_at: datetime
+    # The latest import of any of its accounts.
     last_imported_at: datetime | None
     total_games_imported: int
-
-    model_config = {"from_attributes": True}
+    # Oldest first; at most one per source.
+    accounts: list[AccountOut] = []
 
 
 class PlayerSummary(BaseModel):
@@ -97,6 +131,36 @@ class PlayerSummary(BaseModel):
     # Games stored for the player (counted, not the stored total).
     game_count: int
     analyzed_count: int
+    accounts: list[AccountOut] = []
+
+
+class AccountRemovalPreview(BaseModel):
+    """``GET /api/players/{id}/accounts/{account_id}/removal``: what
+    removing the account would delete (all of it hangs on the games of the
+    account's source), and whether it can be removed now."""
+
+    account: AccountOut
+    games: int
+    analyzed_games: int
+    games_with_notes: int
+    bookmarked_games: int
+    practice_attempts: int
+    # Positions of daily practice sets ("Today's 10") from these games.
+    daily_items: int
+    # False for the player's last account, or while a job of the player
+    # runs; ``reason`` then says why (the text of the 409).
+    can_remove: bool
+    reason: str | None = None
+
+
+class AccountRemovalResult(AccountRemovalPreview):
+    """``DELETE /api/players/{id}/accounts/{account_id}``: what was
+    deleted, the player as it is now, and the safety copy made first."""
+
+    player: PlayerOut
+    # The database copy made before deleting; None for a database that is
+    # not a file.
+    backup_path: str | None
 
 
 class ImportStatusResponse(BaseModel):

@@ -58,7 +58,7 @@ EXPECTED: dict[str, set[str]] = {
         "bucket", "low", "high", "games", "wins", "draws", "losses", "score_rate",
         "expected_score_rate", "points", "expected_points", "score_ci",
         "ci_confidence", "tests_in_family", "avg_own_rating", "avg_opponent_rating",
-        "avg_cpl", "baseline_cpl", "mode",
+        "avg_cpl", "baseline_cpl", "mode", "provider",
     },
     "color_asymmetry": {
         "weaker_color", "white", "black", "gap_pct", "z", "p_value", "alpha_two_sided",
@@ -432,7 +432,10 @@ async def test_group_links_filter_the_game_list(mem_session: AsyncSession) -> No
     assert _games_link(leak) == {"openingName": ["Bad"], "color": ["white"]}
 
     _, (wall,) = await _rating_wall(mem_session)
-    assert _games_link(wall) == {"oppMin": ["1600"], "oppMax": ["1800"], "result": ["loss"]}
+    # The ratings are one source's scale: the list stays on that source.
+    assert _games_link(wall) == {
+        "oppMin": ["1600"], "oppMax": ["1800"], "result": ["loss"], "provider": ["chesscom"],
+    }
     assert (wall["evidence"]["low"], wall["evidence"]["high"]) == (1600, 1800)
 
     _, (color,) = await _color_asymmetry(mem_session)

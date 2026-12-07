@@ -38,7 +38,7 @@ from chess_review.models import Game, ImportJob, Player
 from chess_review.taskqueue import tasks
 from chess_review.taskqueue.manager import JobState
 
-from conftest import make_player
+from conftest import make_player, set_watermark
 
 USER = "TestPlayer"
 OTHER = "SecondPlayer"
@@ -160,7 +160,8 @@ def test_every_speed_maps_to_a_tempo_and_time_control(
     # Ratings after the game (rating + ratingDiff), as chess.com stores them.
     assert (parsed["white_rating"], parsed["black_rating"]) == (1506, 1484)
     assert parsed["eco"] == "C44"
-    assert parsed["opening_name"] == "King's Knight Opening: Normal Variation"
+    # In chess.com's form (``pgn_parser.chesscom_style_opening_name``).
+    assert parsed["opening_name"] == "Kings Knight Opening Normal Variation"
 
 
 def test_played_at_is_the_last_move() -> None:
@@ -506,15 +507,14 @@ async def test_unknown_or_closed_user(router: respx.MockRouter) -> None:
 # --- the importer with Lichess ----------------------------------------------------------
 
 async def _lichess_player(session: AsyncSession, username: str = USER) -> Player:
-    player = Player(provider="lichess", username=username, username_lower=username.lower())
-    session.add(player)
-    await session.flush()
-    return player
+    return await make_player(session, username, provider="lichess")
 
 
 async def _run_import(
-    player: Player, client: Any | None = None, *, full: bool = False,
+    player: Player, *, full: bool = False,
 ) -> tuple[tasks._Stats, list[str]]:
+    """``tasks._import_games`` for the player: every account through its
+    own source client (respx answers them)."""
     async with async_session() as s:
         job = ImportJob(player_id=player.id, status="running")
         s.add(job)
@@ -522,15 +522,7 @@ async def _run_import(
         jid = job.id
     stats = tasks._Stats()
     queue: asyncio.Queue[str] = asyncio.Queue()
-    own = client is None
-    client = client or LichessClient()
-    try:
-        await tasks._import_games(
-            player.id, jid, player.username, client, stats, JobState(), queue, full=full,
-        )
-    finally:
-        if own:
-            await client.close()
+    await tasks._import_games(player.id, jid, stats, JobState(), queue, full=full)
     items = []
     while not queue.empty():
         items.append(queue.get_nowait())
@@ -591,7 +583,7 @@ async def test_incremental_import_resumes_from_the_last_import(
 ) -> None:
     player = await _lichess_player(session)
     last = NOW - timedelta(days=3)
-    player.last_imported_at = last
+    await set_watermark(session, player, last)
     await session.commit()
     games = [
         _game("newgame1", created=NOW - timedelta(days=1)),
@@ -675,25 +667,24 @@ async def test_unknown_lichess_user_fails_the_job_readably(
         assert stored.error is not None and f"Lichess user '{USER}' was not found" in stored.error
 
 
-async def test_import_and_analyze_picks_the_source_from_the_player(
+async def test_import_and_analyze_picks_the_source_from_the_account(
     session: AsyncSession, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     player = await _lichess_player(session)
     job = ImportJob(player_id=player.id, status="pending")
     session.add(job)
     await session.commit()
-    seen: list[str] = []
+    seen: list[tuple[str, str]] = []
 
-    async def fake_import(pid, jid, username, client, stats, progress, game_queue, **kw):  # type: ignore[no-untyped-def]
-        seen.append(type(client).__name__)
-        await game_queue.put(tasks._SENTINEL)
+    async def fake_account(session, pid, jid, account, client, stats, progress, game_queue, **kw):  # type: ignore[no-untyped-def]
+        seen.append((type(client).__name__, account.username))
 
     class _Pool:
         available = False
 
-    monkeypatch.setattr(tasks, "_import_games", fake_import)
+    monkeypatch.setattr(tasks, "_import_account", fake_account)
     await tasks.import_and_analyze(str(player.id), job_id=str(job.id), sf_pool=_Pool(), progress=JobState())
-    assert seen == ["LichessClient"]
+    assert seen == [("LichessClient", USER)]
 
 
 # --- deduplication per player ----------------------------------------------------------
@@ -734,11 +725,7 @@ async def test_chesscom_game_of_two_followed_players_belongs_to_both(
         )
         router.get(month.format(name)).mock(return_value=httpx.Response(200, json={"games": [raw]}))
     for player in (first, second):
-        client = ChessComClient()
-        try:
-            await _run_import(player, client)
-        finally:
-            await client.close()
+        await _run_import(player)
     a, b = await _games_of(first.id), await _games_of(second.id)
     assert [(g.provider_game_id, g.user_color) for g in a] == [("5001", "white")]
     assert [(g.provider_game_id, g.user_color) for g in b] == [("5001", "black")]
@@ -763,11 +750,7 @@ async def test_chesscom_import_skips_variants_without_failing(
         return_value=httpx.Response(200, json={"archives": [url]}),
     )
     router.get(url).mock(return_value=httpx.Response(200, json={"games": [good, c960, bughouse, illegal]}))
-    client = ChessComClient()
-    try:
-        stats, _ = await _run_import(player, client)
-    finally:
-        await client.close()
+    stats, _ = await _run_import(player)
     assert [g.provider_game_id for g in await _games_of(player.id)] == ["5001"]
     assert stats.skipped_games == {pgn_parser.SKIP_VARIANT: 2, pgn_parser.SKIP_UNREADABLE: 1}
     assert "Bughouse" in " ".join(tasks._job_notes(stats))
@@ -777,7 +760,7 @@ async def test_skips_in_the_reread_overlap_are_not_reported_again(
     session: AsyncSession, router: respx.MockRouter,
 ) -> None:
     player = await _lichess_player(session)
-    player.last_imported_at = NOW - timedelta(hours=10)
+    await set_watermark(session, player, NOW - timedelta(hours=10))
     await session.commit()
     # Seen by the previous import (in the day of overlap), and a new one.
     seen_before = _game("c960old1", created=NOW - timedelta(hours=20), variant="chess960")

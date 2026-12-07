@@ -69,6 +69,7 @@ from chess_review.ingestion.pgn_parser import (
     SKIP_VARIANT,
     GameSkipped,
     build_parsed_game,
+    chesscom_style_opening_name,
     is_standard_start,
     parse_game_pgn,
     parse_pgn_datetime,
@@ -665,6 +666,9 @@ def parse_lichess_game(raw: dict[str, Any], target_username: str) -> dict[str, A
         eco = None
     if not isinstance(opening_name, str) or opening_name in ("", "?"):
         opening_name = None
+    # Stored in chess.com's form, so an opening played on both sites is one
+    # row in the opening list, the recommendations and the filters.
+    opening_name = chesscom_style_opening_name(opening_name)
 
     winner = raw.get("winner")
     played_at = (

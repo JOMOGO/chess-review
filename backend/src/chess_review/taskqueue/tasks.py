@@ -33,12 +33,13 @@ from chess_review.ingestion import pgn_parser
 from chess_review.ingestion.chesscom import ChessComClient, Month, archive_month
 from chess_review.ingestion.lichess import LichessClient
 from chess_review.ingestion.pgn_parser import GameSkipped
-from chess_review.ingestion.source import LICHESS, GameSource, provider_name
+from chess_review.ingestion.source import LICHESS, GameSource, SourceError, provider_name
 from chess_review.models import (
     Game,
     GameMove,
     ImportJob,
     Player,
+    PlayerAccount,
     Position,
     PositionEval,
 )
@@ -182,12 +183,21 @@ def skipped_games_message(reasons: Counter[str], variants: Counter[str]) -> str 
     return f"Skipped {total} game(s) the analysis can't use: {'; '.join(parts)}."
 
 
+def source_failure_message(provider: str, username: str, error: Exception) -> str:
+    """The job's note about one account whose import stopped at its source
+    (unknown or closed account, source unreachable); the other accounts'
+    games were imported. ``error`` is a ``SourceError``, readable as it is."""
+    return f"The import from {provider_name(provider)} ({username}) stopped: {error}"
+
+
 def _job_notes(stats: "_Stats", *, include_incomplete: bool = True) -> list[str]:
     notes: list[str] = []
     if include_incomplete and stats.games_incomplete:
         notes.append(_incomplete_message(stats.games_incomplete, stats.games_rejected))
-    if stats.skipped_months:
-        notes.append(_skipped_months_message(stats.skipped_months, stats.source_name))
+    notes.extend(stats.source_failures)
+    for source_name, months in stats.skipped_months_by_source.items():
+        if months:
+            notes.append(_skipped_months_message(months, source_name))
     skipped = skipped_games_message(stats.reported_skips, stats.reported_variants)
     if skipped:
         notes.append(skipped)
@@ -236,7 +246,7 @@ def import_since_month(last_imported_at: datetime | None, *, full: bool) -> Mont
 
 
 def source_for(provider: str) -> GameSource:
-    """The game source of a player's ``provider`` (chess.com unless it is
+    """The game source of an account's ``provider`` (chess.com unless it is
     Lichess: every player created before Lichess existed is chess.com)."""
     if provider == LICHESS:
         return LichessClient()
@@ -244,7 +254,7 @@ def source_for(provider: str) -> GameSource:
 
 
 def import_watermark(now: datetime, skipped_months: Sequence[str]) -> datetime:
-    """Value for ``Player.last_imported_at`` after a completed import.
+    """Value for ``PlayerAccount.last_imported_at`` after a completed import.
 
     With skipped months it goes no later than the start of the oldest one,
     so the next incremental import fetches that month again. (Labels that
@@ -402,10 +412,15 @@ class _Stats:
         self.total_games = 0
         # Games inserted into the DB by this job.
         self.new_games = 0
-        # "YYYY/MM" archive months that could not be downloaded.
+        # "YYYY/MM" archive months that could not be downloaded, of every
+        # account together, and per source (its name as shown in messages:
+        # "chess.com", "Lichess"). Each account's watermark only reads its
+        # own (``_import_account``).
         self.skipped_months: list[str] = []
-        # Shown in messages ("chess.com", "Lichess").
-        self.source_name = "chess.com"
+        self.skipped_months_by_source: dict[str, list[str]] = {}
+        # Notes about accounts whose import stopped at the source
+        # (``source_failure_message``); the other accounts went on.
+        self.source_failures: list[str] = []
         # Games not imported, per reason (``pgn_parser.SKIP_REASONS``), and
         # the variants among them. ``reported_*`` only count the games that
         # ended after the previous import (all of them in a first or full
@@ -458,9 +473,10 @@ async def import_and_analyze(
     """Import games and analyze concurrently.
 
     Analysis starts as soon as the first games are committed to DB,
-    running in parallel with the remaining import. The games come from the
-    player's source (``Player.provider``: chess.com or Lichess). ``full``
-    re-reads the whole history instead of only what is new since the last
+    running in parallel with the remaining import. The games come from
+    each of the player's accounts (``PlayerAccount``: chess.com and/or
+    Lichess), one after the other, in this one job. ``full`` re-reads the
+    whole history instead of only what is new since each account's last
     import.
     """
     pid = uuid_mod.UUID(player_id)
@@ -476,7 +492,6 @@ async def _import_and_analyze_locked(
     full: bool,
 ) -> None:
     jid = uuid_mod.UUID(job_id)
-    client: GameSource | None = None
     stats = _Stats()
     game_queue: asyncio.Queue[str] = asyncio.Queue()
 
@@ -490,11 +505,8 @@ async def _import_and_analyze_locked(
                 select(ImportJob).where(ImportJob.id == jid)
             )).scalar_one()
             username = player.username
-            provider = player.provider
             job.status = "running"
             await session.commit()
-        client = source_for(provider)
-        stats.source_name = provider_name(provider)
 
         analysis_enabled = bool(getattr(sf_pool, "available", False))
         if analysis_enabled:
@@ -502,7 +514,7 @@ async def _import_and_analyze_locked(
             # fails (the import's ``finally`` still ends the queue), so no
             # analysis outlives this job and its player lock.
             results = await asyncio.gather(
-                _import_games(pid, jid, username, client, stats, progress, game_queue, full=full),
+                _import_games(pid, jid, stats, progress, game_queue, full=full),
                 _analyze_from_queue(pid, jid, sf_pool, stats, progress, game_queue),
                 return_exceptions=True,
             )
@@ -517,8 +529,7 @@ async def _import_and_analyze_locked(
                 username,
             )
             await _import_games(
-                pid, jid, username, client, stats, progress, game_queue,
-                full=full, queue_existing=False,
+                pid, jid, stats, progress, game_queue, full=full, queue_existing=False,
             )
 
         # Mark complete
@@ -573,9 +584,6 @@ async def _import_and_analyze_locked(
         except Exception:
             logger.exception("Failed to update job status")
         raise
-    finally:
-        if client is not None:
-            await client.close()
 
 
 # Keep old name as alias for the API
@@ -778,11 +786,98 @@ async def _reanalyze_locked(
         raise
 
 
+@dataclass(frozen=True)
+class ImportAccount:
+    """One account of a player as an import reads it (a snapshot of its
+    ``PlayerAccount`` row)."""
+
+    id: uuid_mod.UUID
+    provider: str
+    username: str
+    last_imported_at: datetime | None
+
+
+async def load_accounts(session: AsyncSession, pid: uuid_mod.UUID) -> list[ImportAccount]:
+    """The player's accounts, oldest first (the first one is the player's
+    first source). A player without any (written by an older version of
+    the app after migration 20 had run) gets the account its own row
+    names, unless another player has that account by now. The caller
+    commits."""
+    rows = list((await session.execute(
+        select(PlayerAccount)
+        .where(PlayerAccount.player_id == pid)
+        .order_by(PlayerAccount.created_at, PlayerAccount.id)
+    )).scalars().all())
+    if not rows:
+        player = await session.get(Player, pid)
+        if player is None:
+            return []
+        taken = (await session.execute(
+            select(PlayerAccount.id).where(
+                PlayerAccount.provider == player.provider,
+                PlayerAccount.username_lower == player.username_lower,
+            )
+        )).first()
+        if taken is not None:
+            logger.warning(
+                "Player %s has no account, and its %s account belongs to another player",
+                pid, provider_name(player.provider),
+            )
+            return []
+        account = PlayerAccount(
+            player_id=pid, provider=player.provider, username=player.username,
+            username_lower=player.username_lower, last_imported_at=player.last_imported_at,
+            created_at=player.created_at or datetime.now(timezone.utc),
+        )
+        session.add(account)
+        await session.flush()
+        logger.info(
+            "Player %s had no account; added its %s account", pid, provider_name(player.provider),
+        )
+        rows = [account]
+    return [
+        ImportAccount(a.id, a.provider, a.username, a.last_imported_at) for a in rows
+    ]
+
+
+async def sync_player_with_accounts(session: AsyncSession, pid: uuid_mod.UUID) -> None:
+    """Keep the fields of the player row that mirror its accounts in step
+    (``PlayerAccount`` is authoritative): ``provider``/``username`` name one
+    of its accounts (the one they named, with that account's current
+    casing; else the oldest account), and ``last_imported_at`` is the latest
+    watermark of any account. Nothing changes for a player without
+    accounts. The caller commits."""
+    player = await session.get(Player, pid)
+    if player is None:
+        return
+    accounts = list((await session.execute(
+        select(PlayerAccount)
+        .where(PlayerAccount.player_id == pid)
+        .order_by(PlayerAccount.created_at, PlayerAccount.id)
+    )).scalars().all())
+    if not accounts:
+        return
+    named = next(
+        (a for a in accounts
+         if a.provider == player.provider and a.username_lower == player.username_lower),
+        accounts[0],
+    )
+    if (player.provider, player.username, player.username_lower) != (
+        named.provider, named.username, named.username_lower,
+    ):
+        player.provider = named.provider
+        player.username = named.username
+        player.username_lower = named.username_lower
+    marks = [_as_utc(a.last_imported_at) for a in accounts if a.last_imported_at is not None]
+    latest = max(marks) if marks else None
+    current = _as_utc(player.last_imported_at) if player.last_imported_at is not None else None
+    if latest != current:
+        player.last_imported_at = latest
+
+
 async def _import_games(
     pid: uuid_mod.UUID,
     jid: uuid_mod.UUID,
-    username: str,
-    client: GameSource,
     stats: _Stats,
     progress: JobState,
     game_queue: asyncio.Queue[str],
@@ -790,45 +885,29 @@ async def _import_games(
     full: bool = False,
     queue_existing: bool = True,
 ) -> None:
-    """Download and import games, pushing IDs to the analysis queue.
+    """Download and import the games of every account of the player,
+    pushing IDs to the analysis queue.
 
-    ``client`` is the player's game source (``source_for``). Only the games
-    since the previous import are fetched (all of them for a first or
-    ``full`` import). They are imported one batch at a time, newest first,
-    as the source's ``iter_batches`` hands them out (a chess.com month, a
-    chunk of a Lichess month), so the raw JSON of the whole history is
-    never in memory at once. ``total_games`` therefore grows batch by
-    batch: it counts the games found so far plus the stored games queued
-    up front.
+    With ``queue_existing`` every stored game of this player that still has
+    no analysis (``analyzed_at`` NULL) is queued first — whether or not its
+    month is fetched again — so an import also retries failed analyses.
+    Then each account is imported in turn (``_import_account``), through
+    its own source (``source_for``): its own username, watermark and casing.
+    An account linked while this runs is imported too, as long as the
+    downloads have not finished. The counters on ``stats`` cover all
+    accounts together.
 
-    Games that are already stored for this player are recognised by their
-    id at the source without parsing their PGN, and are not queued again.
-    Games the analysis can't use (another variant, a set-up position, an
-    aborted or unreadable game) are skipped and counted per reason. With
-    ``queue_existing`` every stored game of this player that still has no
-    analysis (``analyzed_at`` NULL) is queued as well — whether or not its
-    month was fetched — so an import also retries failed analyses.
-
-    ``Player.last_imported_at`` is only advanced when this function runs to
-    the end; it stays at or before the oldest month that could not be
-    downloaded.
+    An account whose source fails before or while listing its games (an
+    unknown or closed account, the source unreachable: ``SourceError``)
+    does not stop the others: what was imported stays, the account's
+    watermark does not move, and the job gets a note
+    (``source_failure_message``). When every account failed that way the
+    error is raised (the job fails): the one error for a single account,
+    their notes together for several. Anything else (a cancel, a bug)
+    stops the import at once.
     """
     try:
         async with async_session() as session:
-            player_obj = (await session.execute(
-                select(Player).where(Player.id == pid)
-            )).scalar_one()
-            provider = player_obj.provider
-            previous_import = (
-                None if full or player_obj.last_imported_at is None
-                else _as_utc(player_obj.last_imported_at)
-            )
-            since = import_since(player_obj.last_imported_at, full=full)
-            logger.info(
-                "Fetching %s games for %s (%s)", provider_name(provider), username,
-                "whole history" if since is None else f"since {since:%Y-%m-%d %H:%M} UTC",
-            )
-
             unanalyzed: list[uuid_mod.UUID] = []
             if queue_existing:
                 unanalyzed = list((await session.execute(
@@ -853,102 +932,188 @@ async def _import_games(
             await _write_import_progress(session, pid, jid, stats)
             await session.commit()
 
-            BATCH = 25
-            games_since_stats = 0
-            casing = _CasingSync()
-            fetched = 0
-            seen: set[str] = set()
-
-            # aclosing: when the import stops early (cancelled), the batches
-            # still downloading ahead are stopped at once.
-            async with aclosing(client.iter_batches(username, since)) as batches:
-                async for batch in batches:
-                    if batch.games is None:
-                        if batch.label not in stats.skipped_months:
-                            stats.skipped_months.insert(0, batch.label)  # oldest first
-                        continue
-                    fetched += len(batch.games)
-                    # Recognise stored games by id (no PGN parsing), for this
-                    # player: the unique index is (player_id, provider,
-                    # provider_game_id), so a game between two followed
-                    # players is stored for each of them.
-                    game_ids = [client.game_id(raw) for raw in batch.games]
-                    stored_ids = await _stored_game_ids(session, pid, provider, game_ids)
-                    new_raw: list[dict[str, Any]] = []
-                    for raw, gid_str in zip(batch.games, game_ids):
-                        if gid_str in stored_ids or gid_str in seen:
-                            continue
-                        seen.add(gid_str)
-                        new_raw.append(raw)
-                    stats.total_games += len(new_raw)
-                    progress.total_items = stats.total_games
-
-                    for raw in new_raw:
-                        game_id = await _store_game(
-                            session, pid, username, raw, stats, casing,
-                            client=client, provider=provider,
-                            previous_import=previous_import,
+            done: set[uuid_mod.UUID] = set()
+            failures: list[SourceError] = []
+            while True:
+                accounts = [a for a in await load_accounts(session, pid) if a.id not in done]
+                await session.commit()
+                if not accounts:
+                    break
+                for account in accounts:
+                    done.add(account.id)
+                    client = source_for(account.provider)
+                    try:
+                        await _import_account(
+                            session, pid, jid, account, client, stats, progress, game_queue,
+                            full=full,
                         )
-                        if game_id is None:
-                            # Skipped (see _store_game): drop it from the
-                            # total so the download step can reach 100%.
-                            stats.total_games -= 1
-                            progress.total_items = stats.total_games
-                            continue
-                        progress.completed_items = stats.imported
-                        # Commit per game so the SQLite write lock is released
-                        # quickly, then hand the game to analysis.
-                        await session.commit()
-                        await game_queue.put(str(game_id))
-                        games_since_stats += 1
+                    except SourceError as e:
+                        await session.rollback()
+                        logger.warning(
+                            "Import from %s for %s stopped: %s",
+                            provider_name(account.provider), account.username, e,
+                        )
+                        failures.append(e)
+                        stats.source_failures.append(
+                            source_failure_message(account.provider, account.username, e)
+                        )
+                    finally:
+                        await client.close()
 
-                        if games_since_stats >= BATCH:
-                            await _write_import_progress(session, pid, jid, stats)
-                            await session.commit()
-                            logger.info("Imported %d/%d games", stats.imported, stats.total_games)
-                            games_since_stats = 0
-
-            skipped_total = sum(stats.skipped_games.values())
-            logger.info(
-                "%d fetched games: %d new, %d skipped, %d already stored; "
-                "%d stored game(s) still needed analysis",
-                fetched, stats.new_games, skipped_total,
-                fetched - stats.new_games - skipped_total, len(unanalyzed),
-            )
-            if skipped_total:
-                logger.info(
-                    "Skipped games for %s: %s", username,
-                    ", ".join(f"{k} {v}" for k, v in sorted(stats.skipped_games.items())),
-                )
-
-            # Final update. Reaching this line means the import was not
-            # aborted, so the watermark may move.
-            await _write_import_progress(session, pid, jid, stats)
-            progress.total_items = stats.total_games
-            player_obj = (await session.execute(select(Player).where(Player.id == pid))).scalar_one()
-            player_obj.last_imported_at = import_watermark(
-                datetime.now(timezone.utc), stats.skipped_months,
-            )
-            await session.commit()
-            if stats.skipped_months:
-                logger.warning(
-                    "Import for %s skipped %d month(s): %s",
-                    username, len(stats.skipped_months), ", ".join(stats.skipped_months),
-                )
-            logger.info(
-                "Import complete for %s: %d new game(s), %d queued for analysis",
-                username, stats.new_games, stats.imported,
-            )
+            if done and len(failures) == len(done):
+                if len(failures) == 1:
+                    raise failures[0]
+                raise SourceError(" ".join(stats.source_failures))
     finally:
         # Signal analysis that import is done
         await game_queue.put(_SENTINEL)
 
 
-class _CasingSync:
-    """Whether the player's stored username casing was already checked
-    against the first game parsed in this import."""
+async def _import_account(
+    session: AsyncSession,
+    pid: uuid_mod.UUID,
+    jid: uuid_mod.UUID,
+    account: ImportAccount,
+    client: GameSource,
+    stats: _Stats,
+    progress: JobState,
+    game_queue: asyncio.Queue[str],
+    *,
+    full: bool = False,
+) -> None:
+    """Import the games of one account of the player through ``client``
+    (its source), pushing IDs to the analysis queue.
 
-    def __init__(self) -> None:
+    Only the games since the account's previous import are fetched (all of
+    them for a first or ``full`` import). They are imported one batch at a
+    time, newest first, as the source's ``iter_batches`` hands them out (a
+    chess.com month, a chunk of a Lichess month), so the raw JSON of the
+    whole history is never in memory at once. ``total_games`` therefore
+    grows batch by batch: it counts the games found so far plus the stored
+    games queued up front.
+
+    Games that are already stored for this player from this source are
+    recognised by their id at the source without parsing their PGN, and are
+    not queued again. Games the analysis can't use (another variant, a
+    set-up position, an aborted or unreadable game) are skipped and counted
+    per reason.
+
+    The account's ``last_imported_at`` is only advanced when this function
+    runs to the end; it stays at or before the oldest of *its* months that
+    could not be downloaded. The player row follows
+    (``sync_player_with_accounts``).
+    """
+    provider = account.provider
+    username = account.username
+    source = provider_name(provider)
+    previous_import = (
+        None if full or account.last_imported_at is None
+        else _as_utc(account.last_imported_at)
+    )
+    since = import_since(account.last_imported_at, full=full)
+    logger.info(
+        "Fetching %s games for %s (%s)", source, username,
+        "whole history" if since is None else f"since {since:%Y-%m-%d %H:%M} UTC",
+    )
+
+    BATCH = 25
+    games_since_stats = 0
+    casing = _CasingSync(account.id)
+    fetched = 0
+    new_before = stats.new_games
+    skipped_before = sum(stats.skipped_games.values())
+    seen: set[str] = set()
+    skipped_months: list[str] = []
+
+    # aclosing: when the import stops early (cancelled), the batches
+    # still downloading ahead are stopped at once.
+    async with aclosing(client.iter_batches(username, since)) as batches:
+        async for batch in batches:
+            if batch.games is None:
+                if batch.label not in skipped_months:
+                    skipped_months.insert(0, batch.label)  # oldest first
+                    stats.skipped_months.insert(0, batch.label)
+                    stats.skipped_months_by_source.setdefault(source, []).insert(0, batch.label)
+                continue
+            fetched += len(batch.games)
+            # Recognise stored games by id (no PGN parsing), for this
+            # player: the unique index is (player_id, provider,
+            # provider_game_id), so a game between two followed
+            # players is stored for each of them.
+            game_ids = [client.game_id(raw) for raw in batch.games]
+            stored_ids = await _stored_game_ids(session, pid, provider, game_ids)
+            new_raw: list[dict[str, Any]] = []
+            for raw, gid_str in zip(batch.games, game_ids):
+                if gid_str in stored_ids or gid_str in seen:
+                    continue
+                seen.add(gid_str)
+                new_raw.append(raw)
+            stats.total_games += len(new_raw)
+            progress.total_items = stats.total_games
+
+            for raw in new_raw:
+                game_id = await _store_game(
+                    session, pid, username, raw, stats, casing,
+                    client=client, provider=provider,
+                    previous_import=previous_import,
+                )
+                if game_id is None:
+                    # Skipped (see _store_game): drop it from the
+                    # total so the download step can reach 100%.
+                    stats.total_games -= 1
+                    progress.total_items = stats.total_games
+                    continue
+                progress.completed_items = stats.imported
+                # Commit per game so the SQLite write lock is released
+                # quickly, then hand the game to analysis.
+                await session.commit()
+                await game_queue.put(str(game_id))
+                games_since_stats += 1
+
+                if games_since_stats >= BATCH:
+                    await _write_import_progress(session, pid, jid, stats)
+                    await session.commit()
+                    logger.info("Imported %d/%d games", stats.imported, stats.total_games)
+                    games_since_stats = 0
+
+    new_games = stats.new_games - new_before
+    skipped_total = sum(stats.skipped_games.values()) - skipped_before
+    logger.info(
+        "%d fetched %s games: %d new, %d skipped, %d already stored",
+        fetched, source, new_games, skipped_total, fetched - new_games - skipped_total,
+    )
+    if skipped_total:
+        logger.info(
+            "Skipped games for %s: %s", username,
+            ", ".join(f"{k} {v}" for k, v in sorted(stats.skipped_games.items())),
+        )
+
+    # Final update. Reaching this line means the import was not
+    # aborted, so the watermark may move.
+    await _write_import_progress(session, pid, jid, stats)
+    progress.total_items = stats.total_games
+    row = await session.get(PlayerAccount, account.id)
+    if row is not None:
+        row.last_imported_at = import_watermark(datetime.now(timezone.utc), skipped_months)
+    await sync_player_with_accounts(session, pid)
+    await session.commit()
+    if skipped_months:
+        logger.warning(
+            "Import from %s for %s skipped %d month(s): %s",
+            source, username, len(skipped_months), ", ".join(skipped_months),
+        )
+    logger.info(
+        "Import from %s complete for %s: %d new game(s)", source, username, new_games,
+    )
+
+
+class _CasingSync:
+    """Whether the account's stored username casing was already checked
+    against the first game parsed in this import (``account_id``: the
+    account whose name it is)."""
+
+    def __init__(self, account_id: uuid_mod.UUID | None = None) -> None:
+        self.account_id = account_id
         self.done = False
 
 
@@ -1000,10 +1165,11 @@ async def _store_game(
         )
         return None
 
-    # The first game we successfully parse carries the player's canonical
-    # casing at the source in its [White]/[Black] header. If the stored Player
-    # row was created from a lowercase typed username, sync it to the
-    # canonical form for display.
+    # The first game we successfully parse carries the account's canonical
+    # casing at the source in its [White]/[Black] header. If the stored
+    # account was created from a lowercase typed username, sync it to the
+    # canonical form for display (and the player row with it when it names
+    # this account).
     if not casing.done:
         casing.done = True
         target_lower = username.lower()
@@ -1012,16 +1178,15 @@ async def _store_game(
             canonical = parsed["white_username"]
         elif parsed["black_username"].lower() == target_lower:
             canonical = parsed["black_username"]
-        if canonical and canonical != username:
-            player_obj = (await session.execute(
-                select(Player).where(Player.id == pid)
-            )).scalar_one()
-            if player_obj.username != canonical:
+        if canonical and canonical != username and casing.account_id is not None:
+            account = await session.get(PlayerAccount, casing.account_id)
+            if account is not None and account.username != canonical:
                 logger.info(
-                    "Syncing player username casing: %s -> %s",
-                    player_obj.username, canonical,
+                    "Syncing account username casing: %s -> %s",
+                    account.username, canonical,
                 )
-                player_obj.username = canonical
+                account.username = canonical
+                await sync_player_with_accounts(session, pid)
                 await session.commit()
 
     # Distinct positions referenced by this game's moves. Matches what

@@ -28,6 +28,17 @@ def _new_uuid() -> uuid.UUID:
 
 
 class Player(Base):
+    """The person whose games are analysed. Every statistic is per player.
+
+    The games come from the player's accounts (``PlayerAccount``: at most
+    one at chess.com and one at Lichess), which are the source of truth for
+    importing. ``provider``/``username`` here are the player's name and
+    first source, kept equal to one of its accounts (for display, file
+    names and older API consumers); ``last_imported_at`` is the latest
+    import watermark of any of its accounts (the player list orders on it).
+    ``api/players.py`` and ``taskqueue/tasks.py`` keep them in step.
+    """
+
     __tablename__ = "players"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_new_uuid)
@@ -48,6 +59,40 @@ class Player(Base):
 
     __table_args__ = (
         Index("ix_players_provider_username", "provider", "username_lower", unique=True),
+    )
+
+
+class PlayerAccount(Base):
+    """One account of a player at a game source (chess.com or Lichess).
+
+    An account belongs to one player, and a player has at most one account
+    per source, so a player's games of one source (``Game.provider``) are
+    the games of that account. ``last_imported_at`` is this account's
+    import watermark (``taskqueue.tasks.import_watermark``). Created by
+    migration 20 on existing databases, with one row per existing player.
+    """
+
+    __tablename__ = "player_accounts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_new_uuid)
+    player_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("players.id"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    username: Mapped[str] = mapped_column(Text, nullable=False)
+    username_lower: Mapped[str] = mapped_column(Text, nullable=False)
+    last_imported_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+    __table_args__ = (
+        Index(
+            "ux_player_accounts_provider_username", "provider", "username_lower", unique=True,
+        ),
+        Index("ux_player_accounts_player_provider", "player_id", "provider", unique=True),
     )
 
 

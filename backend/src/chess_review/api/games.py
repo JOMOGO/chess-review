@@ -66,7 +66,8 @@ async def list_games(
         description="Case-insensitive substring match against opening_name.",
     ),
     eco: str | None = None,
-    # Ratings (chess.com's and Lichess's scales); anything outside is a typo.
+    # Ratings as stored (chess.com's and Lichess's scales differ; combine
+    # with ``provider`` to stay on one); anything outside is a typo.
     opp_rating_min: int | None = Query(None, ge=0, le=4000),
     opp_rating_max: int | None = Query(None, ge=0, le=4000),
     user_rating_min: int | None = Query(None, ge=0, le=4000),
@@ -106,6 +107,11 @@ async def list_games(
     # Annotated, so a direct call without it gets a plain None.
     bookmarked: Annotated[bool | None, Query(
         description="If true, only bookmarked games; if false, only the others.",
+    )] = None,
+    provider: Annotated[Literal["chesscom", "lichess"] | None, Query(
+        description="Only games from this source (one account of the player). "
+        "Makes the rating filters meaningful: the two sites' ratings are "
+        "different scales.",
     )] = None,
     sort: str = Query(
         "played_at",
@@ -157,6 +163,8 @@ async def list_games(
         filters.append(Game.analyzed_at.is_(None))
     if bookmarked is not None:
         filters.append(Game.is_bookmarked == bookmarked)
+    if provider is not None:
+        filters.append(Game.provider == provider)
 
     if opp_rating_min is not None or opp_rating_max is not None:
         lo = opp_rating_min if opp_rating_min is not None else 0

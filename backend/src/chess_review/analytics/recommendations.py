@@ -59,6 +59,7 @@ from chess_review.analytics.stats import (
     z_for_one_sided,
 )
 from chess_review.analytics.time_pressure import get_time_pressure_by_class
+from chess_review.ingestion.source import provider_name
 from chess_review.ingestion.termination import TIMEOUT as TERMINATION_TIMEOUT
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
 
@@ -648,8 +649,9 @@ def _games_href(player_id: uuid.UUID, **filters: str | int | None) -> str:
     The keys are the game list's URL parameters (``pages/GameList.tsx``):
     ``openingName`` (exact name), ``eco``, ``color``, ``result``,
     ``oppMin``/``oppMax`` (opponent rating, ``[min, max)``), ``endgame``
-    (won-endgame bucket), ``motif`` (missed tactic) and ``termination``
-    (how the game ended). Every detector only
+    (won-endgame bucket), ``motif`` (missed tactic), ``termination``
+    (how the game ended) and ``provider`` (one source: chesscom | lichess,
+    with the rating bounds, whose scale differs per source). Every detector only
     counts analysed games, so the link does too. The page adds the
     app-wide range and tempo, so the list shows the games the item rests on.
     ``None`` values are left out.
@@ -1453,6 +1455,12 @@ async def _detect_rating_walls(
     actual score (win 1, draw 1/2) is compared with the sum of those
     expectations. Games without a result or without both ratings don't
     count.
+
+    The buckets are absolute ratings and chess.com's and Lichess's ratings
+    are different scales, so a bucket is one source's bucket: its games,
+    ratings and averages all come from that source alone (``provider`` in
+    the evidence; the links filter on it). The buckets of both sources are
+    one Benjamini-Hochberg family, like the buckets of one source.
     """
     filters = [
         Game.player_id == player_id,
@@ -1463,7 +1471,10 @@ async def _detect_rating_walls(
     ]
     filters += _window(since, until, time_class)
     games = (await session.execute(
-        select(Game.id, Game.user_color, Game.white_rating, Game.black_rating, Game.user_result)
+        select(
+            Game.id, Game.provider, Game.user_color, Game.white_rating, Game.black_rating,
+            Game.user_result,
+        )
         .where(and_(*filters))
     )).all()
     if not games:
@@ -1478,7 +1489,7 @@ async def _detect_rating_walls(
     )).all()
     cpl_by_game = {r.id: (int(r.n), float(r.cpl_sum or 0)) for r in cpl_rows}
 
-    buckets: dict[str, dict] = {}
+    buckets: dict[tuple[str, str], dict] = {}
     for g in games:
         user_white = g.user_color == "white"
         own = g.white_rating if user_white else g.black_rating
@@ -1487,8 +1498,8 @@ async def _detect_rating_walls(
         points = _result_points(g.user_result)
         if bucket is None or points is None:
             continue
-        b = buckets.setdefault(bucket[0], {
-            "label": bucket[0], "low": bucket[1], "high": bucket[2], "games": 0, "points": 0.0,
+        b = buckets.setdefault((g.provider, bucket[0]), {
+            "provider": g.provider, "label": bucket[0], "low": bucket[1], "high": bucket[2], "games": 0, "points": 0.0,
             "expected": 0.0, "wins": 0, "draws": 0, "losses": 0,
             "own_sum": 0, "opp_sum": 0, "cpl_n": 0, "cpl_sum": 0.0,
         })
@@ -1503,14 +1514,15 @@ async def _detect_rating_walls(
         b["cpl_sum"] += s
 
     total_games = sum(b["games"] for b in buckets.values())
+    several_sources = len({b["provider"] for b in buckets.values()}) > 1
     tests: list[_Test] = []
-    for label, b in buckets.items():
+    for key, b in buckets.items():
         if b["games"] < RATING_WALL_TENTATIVE_MIN_GAMES:
             continue
         exp_rate = b["expected"] / b["games"]
         z = proportion_score_test(b["points"], b["games"], exp_rate)
         tests.append(_Test(
-            key=label, p_value=p_lower(z),
+            key=key, p_value=p_lower(z),
             passes_min_effect=exp_rate - b["points"] / b["games"] >= RATING_WALL_MIN_GAP,
             # 6-9 games: second layer only, outside the family.
             in_family=b["games"] >= RATING_WALL_MIN_GAMES,
@@ -1532,24 +1544,33 @@ async def _detect_rating_walls(
         avg_cpl = b["cpl_sum"] / b["cpl_n"] if b["cpl_n"] else 0.0
         # Distinguish "out-prepared" (CPL ~normal) vs "blundering" (CPL high).
         cpl_ratio = avg_cpl / base_cpl
+        provider = b["provider"]
+        # "Opponents rated 1400-1600" names the source when the games come
+        # from two: the numbers mean something else on each site.
+        where = f" on {provider_name(provider)}" if several_sources else ""
         # The losses in this bracket (all its games if there are none: a
         # bracket can fall short on draws alone).
         if b["losses"]:
             review = {
                 "kind": "review_games",
                 "label": f"Review your {b['losses']} losses against this bracket",
-                "href": _games_href(player_id, oppMin=b["low"], oppMax=b["high"], result="loss"),
+                "href": _games_href(
+                    player_id, oppMin=b["low"], oppMax=b["high"], result="loss",
+                    provider=provider,
+                ),
             }
         else:
             review = {
                 "kind": "review_games",
                 "label": f"Review your {n} games against this bracket",
-                "href": _games_href(player_id, oppMin=b["low"], oppMax=b["high"]),
+                "href": _games_href(
+                    player_id, oppMin=b["low"], oppMax=b["high"], provider=provider,
+                ),
             }
         bracket_page = {
             "kind": "view_ratings",
             "label": "Open Performance by Rating (this bracket)",
-            "href": _page_href(player_id, "ratings", bucket=b["label"]),
+            "href": _page_href(player_id, "ratings", bucket=b["label"], provider=provider),
         }
         if cpl_ratio < 1.1:
             mode = "out-prepared / positional"
@@ -1582,9 +1603,12 @@ async def _detect_rating_walls(
         volume = _share(n, total_games)
         lo, hi = wilson_interval(b["points"], n, z_crit)
         item = {
-            "id": f"rating:{b['label']}",
+            "id": f"rating:{provider}:{b['label']}",
             "kind": "rating_wall",
-            "title": f"Opponents rated {b['label']} score better against you than their rating predicts",
+            "title": (
+                f"Opponents rated {b['label']}{where} score better against you "
+                "than their rating predicts"
+            ),
             "summary": (
                 f"You scored {score_rate * 100:.0f}% over {n} games (plausible range "
                 f"{lo * 100:.0f}-{hi * 100:.0f}%) where the ratings predict "
@@ -1594,6 +1618,9 @@ async def _detect_rating_walls(
             "severity": round(severity, 3),
             "volume": round(volume, 3),
             "evidence": {
+                # The source whose games and ratings these are
+                # (chesscom | lichess).
+                "provider": provider,
                 "bucket": b["label"],
                 # Opponent rating range of the bucket, [low, high).
                 "low": b["low"],
@@ -1622,7 +1649,7 @@ async def _detect_rating_walls(
             tentative.append(_as_tentative(
                 item, info,
                 title=(
-                    f"Opponents rated {b['label']} may score better against you "
+                    f"Opponents rated {b['label']}{where} may score better against you "
                     "than their rating predicts"
                 ),
             ))

@@ -186,7 +186,7 @@ async def test_import_without_engine_skips_analysis_with_message(
         async def close(self) -> None:
             pass
 
-    async def fake_import(pid, jid, username, client, stats, progress, game_queue, **kwargs):  # type: ignore[no-untyped-def]
+    async def fake_import(pid, jid, stats, progress, game_queue, **kwargs):  # type: ignore[no-untyped-def]
         stats.imported = 2
         await game_queue.put(tasks._SENTINEL)
 

@@ -25,7 +25,7 @@ os.environ["CHESS_REVIEW_LICHESS_CLOUD_ENABLED"] = "false"
 
 import uuid  # noqa: E402
 from collections.abc import AsyncIterator  # noqa: E402
-from datetime import datetime, timezone  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
 
 import chess  # noqa: E402
 import pytest  # noqa: E402
@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 from chess_review.analytics.accuracy import game_accuracy_values  # noqa: E402
 from chess_review.analytics.cache import insights_cache  # noqa: E402
 from chess_review.db import Base, async_session, engine  # noqa: E402
-from chess_review.models import Game, GameMove, Player, Position  # noqa: E402
+from chess_review.models import Game, GameMove, Player, PlayerAccount, Position  # noqa: E402
 from chess_review.util.fen import fen_key  # noqa: E402
 from chess_review.util.paths import get_app_data_dir  # noqa: E402
 
@@ -70,11 +70,48 @@ async def session(app_db: None) -> AsyncIterator[AsyncSession]:
         yield s
 
 
-async def make_player(session: AsyncSession, username: str = "tester") -> Player:
-    player = Player(provider="chesscom", username=username, username_lower=username.lower())
+async def make_player(
+    session: AsyncSession, username: str = "tester", *, provider: str = "chesscom",
+) -> Player:
+    """A player with one account (``provider``, ``username``), as
+    ``POST /api/players`` creates it."""
+    player = Player(provider=provider, username=username, username_lower=username.lower())
     session.add(player)
     await session.flush()
+    await make_account(session, player, provider, username)
     return player
+
+
+async def make_account(
+    session: AsyncSession, player: Player, provider: str, username: str,
+    *, last_imported_at: datetime | None = None,
+) -> PlayerAccount:
+    """Link an account at ``provider`` to the player. ``created_at`` is a
+    fixed moment in the past, one second per account the player already
+    has: the order of the accounts never depends on the clock's resolution,
+    and an account linked through the API afterwards comes last."""
+    existing = len((await session.execute(
+        select(PlayerAccount.id).where(PlayerAccount.player_id == player.id)
+    )).all())
+    account = PlayerAccount(
+        player_id=player.id, provider=provider, username=username,
+        username_lower=username.lower(), last_imported_at=last_imported_at,
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=existing),
+    )
+    session.add(account)
+    await session.flush()
+    return account
+
+
+async def set_watermark(session: AsyncSession, player: Player, when: datetime | None) -> None:
+    """Set the import watermark of every account of the player (and the
+    player row's copy of it), as after an import at ``when``."""
+    for account in (await session.execute(
+        select(PlayerAccount).where(PlayerAccount.player_id == player.id)
+    )).scalars().all():
+        account.last_imported_at = when
+    player.last_imported_at = when
+    await session.flush()
 
 
 async def store_accuracy(session: AsyncSession, *games: Game) -> None:
@@ -102,10 +139,13 @@ async def make_game(
     analyzed: bool = False,
     time_class: str = "blitz",
     opening_name: str | None = None,
+    provider: str = "chesscom",
+    ratings: tuple[int | None, int | None] = (1500, 1500),
 ) -> Game:
     """Insert a game (positions + moves) built from SAN moves.
 
     Positions are deduplicated through ``fen_key`` exactly like the importer.
+    ``ratings`` are White's and Black's.
     """
     board = chess.Board()
     keys = [fen_key(board)]
@@ -134,13 +174,13 @@ async def make_game(
 
     game = Game(
         player_id=player.id,
-        provider="chesscom",
+        provider=provider,
         provider_game_id=str(uuid.uuid4()),
         pgn="",
         white_username="w",
         black_username="b",
-        white_rating=1500,
-        black_rating=1500,
+        white_rating=ratings[0],
+        black_rating=ratings[1],
         user_color=user_color,
         result="1-0",
         user_result=user_result,

@@ -28,7 +28,7 @@ from chess_review.models import Game, ImportJob, Player
 from chess_review.taskqueue import tasks
 from chess_review.taskqueue.manager import JobState
 
-from conftest import make_game, make_player
+from conftest import make_game, make_player, set_watermark
 
 USER = "testplayer"
 ARCHIVES_URL = f"{BASE_URL}/player/{USER}/games/archives"
@@ -210,7 +210,7 @@ async def test_import_skips_stored_games_and_queues_only_unanalyzed(
     session: AsyncSession, chesscom: respx.MockRouter, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     player = await make_player(session, USER)
-    player.last_imported_at = datetime(2026, 4, 15, tzinfo=timezone.utc)
+    await set_watermark(session, player, datetime(2026, 4, 15, tzinfo=timezone.utc))
     analyzed = await make_game(session, player, ["e4", "e5"], analyzed=True)
     analyzed.provider_game_id = "4001"
     # Unanalyzed and from a month that is not fetched again: still queued.
@@ -238,11 +238,7 @@ async def test_import_skips_stored_games_and_queues_only_unanalyzed(
 
     stats = tasks._Stats()
     queue: asyncio.Queue[str] = asyncio.Queue()
-    client = ChessComClient()
-    try:
-        await tasks._import_games(player.id, job.id, USER, client, stats, JobState(), queue)
-    finally:
-        await client.close()
+    await tasks._import_games(player.id, job.id, stats, JobState(), queue)
 
     assert [r.call_count for r in early] == [0, 0, 0]
     assert parsed_ids == ["5001"]  # the stored game's PGN is never parsed
@@ -457,7 +453,7 @@ async def test_reanalysis_and_import_never_analyze_at_the_same_time(
             pass
         events.append(("end", jid))
 
-    async def fake_import(pid, jid, username, client, stats, progress, game_queue, **kwargs):  # type: ignore[no-untyped-def]
+    async def fake_import(pid, jid, stats, progress, game_queue, **kwargs):  # type: ignore[no-untyped-def]
         await game_queue.put(tasks._SENTINEL)
 
     class _Client:

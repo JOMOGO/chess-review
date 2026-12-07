@@ -359,13 +359,20 @@ async def test_rating_history_per_tempo(mem_session: AsyncSession) -> None:  # n
             g.black_rating = own
     await s.flush()
     out = await get_rating_history(s, pid)
-    assert out["time_classes"] == [{"time_class": "rapid", "games": 3}, {"time_class": "blitz", "games": 1}]
-    assert out["default"] == "rapid"
-    rapid = out["series"]["rapid"]
+    # One series per source and tempo (one source here).
+    assert out["providers"] == ["chesscom"]
+    assert out["time_classes"] == [
+        {"key": "chesscom:rapid", "provider": "chesscom", "time_class": "rapid", "games": 3},
+        {"key": "chesscom:blitz", "provider": "chesscom", "time_class": "blitz", "games": 1},
+    ]
+    assert out["default"] == "chesscom:rapid"
+    rapid = out["series"]["chesscom:rapid"]
+    assert (rapid["provider"], rapid["time_class"]) == ("chesscom", "rapid")
     assert [p["rating"] for p in rapid["points"]] == [1000, 1100, 1050]
     assert (rapid["change"], rapid["highest"]["rating"], rapid["lowest"]["rating"]) == (50, 1100, 1000)
     only_blitz = await get_rating_history(s, pid, time_class="blitz")
-    assert only_blitz["default"] == "blitz" and set(only_blitz["series"]) == {"blitz"}
+    assert only_blitz["default"] == "chesscom:blitz"
+    assert set(only_blitz["series"]) == {"chesscom:blitz"}
 
 
 # --- punished opponent errors --------------------------------------------------------------

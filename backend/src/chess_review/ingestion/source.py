@@ -22,8 +22,10 @@ A source does three things:
   raises :class:`~chess_review.ingestion.pgn_parser.GameSkipped` for a game
   the analysis can't handle.
 
-``taskqueue.tasks`` picks the source from ``Player.provider``
-(:func:`source_for` there) and stores that provider on every game.
+``taskqueue.tasks`` imports each of a player's accounts
+(``PlayerAccount``: at most one per source) through the source of its
+``provider`` (:func:`source_for` there) and stores that provider on every
+game.
 """
 
 from __future__ import annotations

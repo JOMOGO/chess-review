@@ -1,4 +1,7 @@
 from chess_review.schemas.api import (
+    AccountOut,
+    AccountRemovalPreview,
+    AccountRemovalResult,
     AnalyzeLine,
     AnalyzePositionRequest,
     AnalyzePositionResponse,
@@ -11,6 +14,7 @@ from chess_review.schemas.api import (
     GameUpdate,
     HealthResponse,
     ImportStatusResponse,
+    LinkAccountRequest,
     OpenPathRequest,
     OpenPathResponse,
     PlayerOut,
@@ -30,6 +34,9 @@ from chess_review.schemas.api import (
 )
 
 __all__ = [
+    "AccountOut",
+    "AccountRemovalPreview",
+    "AccountRemovalResult",
     "AnalyzeLine",
     "AnalyzePositionRequest",
     "AnalyzePositionResponse",
@@ -42,6 +49,7 @@ __all__ = [
     "GameUpdate",
     "HealthResponse",
     "ImportStatusResponse",
+    "LinkAccountRequest",
     "OpenPathRequest",
     "OpenPathResponse",
     "PlayerOut",
