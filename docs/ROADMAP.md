@@ -84,7 +84,7 @@ On the Practice page a motif or phase of *Your progress* opens over time: the at
 
 ### Engine and analysis
 - Recommendations on a large account: the first visit after a start still takes seconds. The largest part left is the tactic-blindspot item: for every opponent error it checks whether your reply position was forced and detects the motifs of the engine's line (`analytics/punishment.py`, shared with the Tactics page), cached only in memory. Estimated at about 15 s on a real account of 8,000 games (a multiplied copy shows only 2.5 s, because its copies share positions). Storing those motifs per game would freeze them at the eval used at classification, where today the deepest stored eval of the position is read. Phase weakness and opening leaks take about 1.5 s and 1 s more on such an account.
-- `build.py --smoke` in the release workflow, once it is known to work on a GitHub runner.
+- The packaged app does not close its window within 20 s when the smoke test asks it to on a GitHub runner; the test stops it by force and notes it.
 
 ### Lichess import refinements
 - Use a personal Lichess API token when the user gives one (30 games/s instead of 20; 60 for your own games).

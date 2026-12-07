@@ -73,8 +73,11 @@ jobs:
 
       # The checks above already ran, so build.py skips them. It still checks
       # that the installed package metadata matches pyproject.toml's version.
-      - name: Build one-dir app + installer
-        run: python build.py --skip-checks
+      # --smoke starts the packaged app against an empty database and checks
+      # that it becomes ready and serves the interface; a failure stops the
+      # job before the installer is built, so nothing is uploaded.
+      - name: Build one-dir app, smoke-test it, build the installer
+        run: python build.py --skip-checks --smoke
 
       - name: Verify installer exists
         shell: pwsh

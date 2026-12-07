@@ -48,7 +48,7 @@ python build.py --smoke                 # also starts the packaged app against a
 ```
 
 - Output of a build: `dist/chess-review/` and `dist/ChessReview-Setup-v<version>.exe`.
-- `.github/workflows/ci.yml` runs tests, lint and the frontend build on every push and pull request; `release.yml` (started by hand for a tag) runs them, builds the installer and attaches it to the release.
+- `.github/workflows/ci.yml` runs tests, lint and the frontend build on every push and pull request; `release.yml` (started by hand for a tag) runs them, builds the app, smoke-tests it (`build.py --smoke`), builds the installer and attaches it to the release.
 - The test run includes `test_browser_cache.py`, which needs Microsoft Edge; CI sets `CHESS_REVIEW_REQUIRE_EDGE=1` so a missing Edge fails instead of skipping.
 - Anything in `config.py::Settings` can be set with a `CHESS_REVIEW_` environment variable, e.g. `CHESS_REVIEW_DATABASE_URL`, `CHESS_REVIEW_STOCKFISH_PATH` (skips the download and the automatic engine update), `CHESS_REVIEW_SF_WORKERS`, `CHESS_REVIEW_LICHESS_CLOUD_ENABLED=false`.
 
