@@ -93,8 +93,9 @@ Nothing real is touched:
 
 * State pages (``state-...``, with ``--states`` or by name in ``--only``)
   show what is not a page's default: an expanded row, an open block, a
-  tooltip, a variation on the board, a hint, a solved puzzle, a started
-  Today's 10 and its summary. The frame page carries out each page's
+  tooltip, a variation on the board, a hint, a solved puzzle, the typed
+  move field (open, and with an error), a started Today's 10 and its
+  summary. The frame page carries out each page's
   ``steps`` (see ``STEPS_HELP``) before the picture; the report lists every
   step and whether it worked, and a shot whose steps did not finish is
   rejected. These steps write to the database copy (a started set stays
@@ -270,6 +271,15 @@ PAGES: tuple[Page, ...] = (
          steps=({"click": "main button", "text": ["Hint"]},)),
     Page("state-practice-solved", "/players/{player}/practice?mode=free", "Practice", fold=True,
          steps=({"click": "main button", "text": ["Show solution"]},)),
+    # The typed move field open, and with an error (an illegal move is not
+    # sent to the backend, so nothing is checked or saved).
+    Page("state-practice-move", "/players/{player}/practice?mode=free", "Practice", fold=True,
+         steps=({"click": "main button[aria-keyshortcuts='M']", "text": ["Type a move"]},)),
+    Page("state-practice-move-error", "/players/{player}/practice?mode=free", "Practice",
+         fold=True, steps=(
+             {"click": "main button[aria-keyshortcuts='M']", "text": ["Type a move"]},
+             {"type": "main form input", "value": "Qz9", "submit": True},
+         )),
     Page("state-practice-started", "/players/{player}/practice?mode=today", "Practice",
          fold=True, steps=(
              {"click": "main button", "text": ["Start today's"], "optional": True, "after": 1500},
@@ -286,6 +296,8 @@ STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
   {"click": CSS, "text": [..], "all": bool, "last": bool}: click the first (or last, or
       every) visible element matching CSS whose text contains one of "text";
   {"focus": CSS, ...}: focus it instead (opens a tooltip);
+  {"type": CSS, "value": "..", "submit": bool, ...}: type the value into that input (and
+      submit its form, as Enter does);
   {"click_move": true}: click pieces until one shows legal targets (GameReview's
       click-to-move marks), then the first target: opens a variation;
   "info": true: the step is for an InfoTip "i" button (other steps never take one);
@@ -427,7 +439,7 @@ function runSteps(d, w) {
   function log(name, ok, info) { probe.steps.push({ step: name, ok: ok, info: info || '' }); }
   function textOf(el) { return (el.textContent || '').replace(/\s+/g, ' ').trim(); }
   function find(s) {
-    var all = Array.prototype.slice.call(d.querySelectorAll(s.click || s.focus));
+    var all = Array.prototype.slice.call(d.querySelectorAll(s.click || s.focus || s.type));
     all = all.filter(visible);
     // The "i" buttons of InfoTip also report aria-expanded: only a step
     // that asks for them ("info": true) gets them.
@@ -469,7 +481,8 @@ function runSteps(d, w) {
   function run() {
     if (i >= STEPS.length) { probe.state = 'done'; return; }
     var s = STEPS[i++];
-    var name = s.click_move ? 'move on the board' : (s.click ? 'click ' : 'focus ') + (s.click || s.focus)
+    var name = s.click_move ? 'move on the board'
+      : (s.click ? 'click ' : s.type ? 'type "' + s.value + '" into ' : 'focus ') + (s.click || s.focus || s.type)
       + (s.text ? ' "' + s.text.join('|') + '"' : '');
     if (s.wait) { setTimeout(run, s.wait); return; }
     if (s.click_move) { clickMove(function () { setTimeout(run, s.after || 500); }); return; }
@@ -484,7 +497,17 @@ function runSteps(d, w) {
       }
       var targets = s.all ? els : [s.last ? els[els.length - 1] : els[0]];
       targets.forEach(function (el) {
-        if (s.focus) { el.focus(); } else { el.click(); }
+        if (s.focus) { el.focus(); }
+        else if (s.type) {
+          // Through the native setter and an input event, so React sees it;
+          // then the field's form is submitted as Enter would.
+          var setter = Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype, 'value').set;
+          el.focus();
+          setter.call(el, s.value);
+          el.dispatchEvent(new w.Event('input', { bubbles: true }));
+          if (s.submit && el.form) el.form.requestSubmit();
+        }
+        else { el.click(); }
       });
       log(name, true, targets.length + 'x: ' + textOf(targets[0]).slice(0, 40));
       setTimeout(run, s.after || 500);

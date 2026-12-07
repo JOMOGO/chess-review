@@ -1,4 +1,7 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import {
+  useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
+} from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
@@ -18,6 +21,7 @@ import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
 import AnalysisEmpty from '../components/AnalysisEmpty'
 import ClassificationBadge from '../components/ClassificationBadge'
+import DisclosureArrow from '../components/DisclosureArrow'
 import StreakBlock from '../components/StreakBlock'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
@@ -27,6 +31,7 @@ import MotifName, { MotifExplanation } from '../components/MotifName'
 import { boardColor, motifColor, tint } from '../lib/palette'
 import { formatDate, formatDueIn, formatUserEval, timeClassLabel } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
+import { makeMove, parseTypedMove, uciMove } from '../lib/chessMoves'
 
 // Practice: your own errors as puzzles. The rules (which positions, the
 // repetition schedule, when a move counts as right) are in the backend's
@@ -105,35 +110,6 @@ function linePrefix(ply: number, index: number): string {
   const num = Math.ceil(p / 2)
   if (p % 2 === 1) return `${num}.`
   return index === 0 ? `${num}...` : ''
-}
-
-/** A move on the board, auto-queening a pawn that reaches the last rank
- * unless `promo` names the piece; null when it is not legal. Castling can
- * also be given as the king taking its own rook ("e1h1"), as the Lichess
- * cloud writes it and as some boards let you drag it. */
-function makeMove(fen: string, from: string, to: string, promo?: string): Move | null {
-  try {
-    const c = new Chess(fen)
-    const piece = c.get(from as Square)
-    const target = c.get(to as Square)
-    if (piece?.type === 'k' && target?.type === 'r' && target.color === piece.color) {
-      const flag = to.charCodeAt(0) > from.charCodeAt(0) ? 'k' : 'q'
-      const castle = c.moves({ square: from as Square, verbose: true }).find((m) => m.flags.includes(flag))
-      return castle ? c.move(castle.san) : null
-    }
-    let promotion = promo
-    if (!promotion && piece?.type === 'p' && (to.endsWith('8') || to.endsWith('1'))) promotion = 'q'
-    return c.move({ from, to, promotion })
-  } catch {
-    return null
-  }
-}
-
-/** The legal move a UCI string stands for in `fen` (castling in either
- * notation); null when it is not legal there. */
-function uciMove(fen: string, uci: string): Move | null {
-  const m = /^([a-h][1-8])([a-h][1-8])([qrbn])?$/.exec(uci)
-  return m ? makeMove(fen, m[1], m[2], m[3]) : null
 }
 
 interface LineStep {
@@ -1299,6 +1275,17 @@ function Puzzle({
   const skipRef = useRef<HTMLButtonElement>(null)
   const nextRef = useRef<HTMLButtonElement>(null)
   const prevRef = useRef<HTMLButtonElement>(null)
+  // The typed move: a field that stays hidden until asked for (M or the
+  // "Type a move" button), closed again with Escape. Closed for every new
+  // position.
+  const [typing, setTyping] = useState(false)
+  const [typed, setTyped] = useState('')
+  const [typedError, setTypedError] = useState<string | null>(null)
+  const moveFieldRef = useRef<HTMLInputElement>(null)
+  const moveToggleRef = useRef<HTMLButtonElement>(null)
+  // Where the keyboard focus was when the field was opened (back there on Escape).
+  const returnFocusRef = useRef<HTMLElement | null>(null)
+  const moveFieldId = useId()
 
   // How big the board may be so that it, with the buttons and the key under
   // it, fits in the window below where it starts on the page (used from md to
@@ -1405,7 +1392,9 @@ function Puzzle({
     sendRecord(attempt)
   }
 
-  const submit = async (move: Move) => {
+  /** Checks a move (dragged, clicked or typed) and counts it as a try;
+   * false when it could not be checked (then it is no try). */
+  const submit = async (move: Move): Promise<boolean> => {
     const n = tries + 1
     setStatus('checking')
     setPending({ fen: move.after, from: move.from, to: move.to })
@@ -1419,17 +1408,17 @@ function Puzzle({
       setCheckError(error)
       setPending(null)
       setStatus('solving')
-      return
+      return false
     }
     setTries(n)
     setLastCheck(res)
     if (res.correct) {
       end('solved', n, hintUsed, res)
-      return
+      return true
     }
     if (n >= MAX_TRIES) {
       end('revealed', n, true, res)
-      return
+      return true
     }
     setPending(null)
     setStatus('solving')
@@ -1442,6 +1431,7 @@ function Puzzle({
       hint ? `${res.move_san}: not the move. ${hintText}` : `${res.move_san}: not the move — try again.`,
       `${res.move_san} is not the move. ${hint ? hintText : 'Try again.'} ${left} ${left === 1 ? 'try' : 'tries'} left.`,
     )
+    return true
   }
 
   // The same hint as after the second wrong move, asked for earlier.
@@ -1473,11 +1463,75 @@ function Puzzle({
     setSelected(piece && square !== selected ? square : null)
   }
 
+  // The typed move. The field is there while the puzzle is not over, also
+  // while a move is checked (read-only then, so it keeps the focus); it
+  // opens focused (autoFocus), or takes the focus again when already open.
+  const openMoveField = () => {
+    if (done || readOnly) return
+    if (typing) {
+      moveFieldRef.current?.focus()
+      moveFieldRef.current?.select()
+      return
+    }
+    const active = document.activeElement
+    returnFocusRef.current = active instanceof HTMLElement && active !== document.body ? active : null
+    setTyping(true)
+  }
+
+  // Closes the field; the focus goes back to where it was when the field
+  // opened, or to the button that opens it when that is gone or disabled.
+  const closeMoveField = () => {
+    const back = returnFocusRef.current
+    returnFocusRef.current = null
+    const usable = back && back.isConnected && !(back instanceof HTMLButtonElement && back.disabled)
+    ;(usable ? back : moveToggleRef.current)?.focus()
+    // An error said aloud would otherwise not be said again after reopening.
+    if (typedError) announce('')
+    setTyping(false)
+    setTyped('')
+    setTypedError(null)
+  }
+
+  // Enter: an unreadable or illegal move is an error at the field (not a
+  // try); a legal one goes the way of a dragged move. The text stays while
+  // the move is checked and is cleared once it is judged, so after a wrong
+  // move the next one can be typed at once.
+  const onTypedSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    // Also after a click on Play: the next try is typed in the field.
+    moveFieldRef.current?.focus()
+    if (!playable) return
+    const raw = typed.trim()
+    const parsed = parseTypedMove(item.fen, typed)
+    if ('error' in parsed) {
+      const shown = raw.length > 24 ? `${raw.slice(0, 24)}…` : raw
+      const text = parsed.error === 'empty'
+        ? 'Type a move first, for example Nf3 or g1f3.'
+        : parsed.error === 'unreadable'
+          ? `Can't read "${shown}" as a move. Write it like Nf3, exd5, O-O, e8=N or g1f3.`
+          : `"${shown}" is not a legal move here.`
+      setTypedError(text)
+      announce(text)
+      return
+    }
+    setTypedError(null)
+    void submit(parsed.move).then((judged) => {
+      if (judged) setTyped('')
+    })
+  }
+
+  const onMoveFieldKey = (e: ReactKeyboardEvent<HTMLFormElement>) => {
+    if (e.key !== 'Escape') return
+    e.preventDefault()
+    closeMoveField()
+  }
+
   // Shortcuts: H the hint, S the solution, N skip (Next once it is over or
-  // while looking back), P the previous position. They press the button,
-  // so a disabled button stays disabled. Not while typing in a field, not
-  // for a held key (that would run on into the next puzzle) and not while
-  // a piece is picked up with the keyboard.
+  // while looking back), P the previous position, M the typed move. They
+  // press the button, so a disabled button stays disabled. Not while typing
+  // in a field (so "Nf3" or "h4" in the move field never skips or hints),
+  // not for a held key (that would run on into the next puzzle) and not
+  // while a piece is picked up with the keyboard.
   const onShortcut = useEffectEvent((e: KeyboardEvent) => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.defaultPrevented) return
     const el = e.target instanceof HTMLElement ? e.target : null
@@ -1486,6 +1540,13 @@ function Puzzle({
     )) return
     if (el?.closest('[aria-roledescription="draggable"][aria-pressed="true"]')) return
     const k = e.key.toLowerCase()
+    if (k === 'm') {
+      if (done || readOnly) return
+      // Keeps the "m" out of the field that takes the focus.
+      e.preventDefault()
+      openMoveField()
+      return
+    }
     const button = k === 'h' ? hintRef.current
       : k === 's' ? solutionRef.current
         : k === 'n' ? (done || readOnly ? nextRef.current : skipRef.current)
@@ -1828,7 +1889,7 @@ function Puzzle({
                   </p>
                 ) : tries === 0 ? (
                   <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                    Drag a piece, or click it and then its target square.
+                    Drag a piece, or click it and then its target square; or press M to type the move.
                   </p>
                 ) : null}
               </div>
@@ -1877,6 +1938,89 @@ function Puzzle({
               >
                 {skipBusy ? 'Skipping…' : skipLabel}
               </button>
+            </div>
+
+            {/* The typed move, under the buttons so opening it moves
+                nothing above. The only way to promote to another piece
+                than a queen. */}
+            <div>
+              <button
+                ref={moveToggleRef}
+                type="button"
+                onClick={() => {
+                  if (!typing) {
+                    openMoveField()
+                    return
+                  }
+                  // Closed with this button: the focus stays on it.
+                  returnFocusRef.current = null
+                  closeMoveField()
+                }}
+                aria-expanded={typing}
+                aria-controls={typing ? `${moveFieldId}-form` : undefined}
+                aria-keyshortcuts="M"
+                className={`-ml-2 inline-flex items-center px-2 py-1 rounded text-xs underline-offset-2 hover:underline ${FOCUS}`}
+                style={{ color: 'var(--text-secondary)' }}
+                title="Type your move instead of playing it on the board; also the way to promote to another piece than a queen (shortcut: M)"
+              >
+                <DisclosureArrow open={typing} />Type a move
+              </button>
+              {typing && (
+                <form id={`${moveFieldId}-form`} onSubmit={onTypedSubmit} onKeyDown={onMoveFieldKey}
+                  noValidate className="mt-1 space-y-1">
+                  <label htmlFor={moveFieldId} className="block text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    Your move
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      ref={moveFieldRef}
+                      id={moveFieldId}
+                      value={typed}
+                      onChange={(e) => {
+                        setTyped(e.target.value)
+                        if (typedError) {
+                          setTypedError(null)
+                          // So the same error, made again, is spoken again.
+                          announce('')
+                        }
+                      }}
+                      // It opens on request (M or the button above), so the
+                      // focus goes into it.
+                      autoFocus
+                      // Read-only, not disabled, while a move is checked: a
+                      // disabled field would drop the keyboard focus.
+                      readOnly={!playable}
+                      aria-busy={status === 'checking' ? true : undefined}
+                      autoComplete="off"
+                      spellCheck={false}
+                      enterKeyHint="go"
+                      placeholder="Nf3, O-O, e8=N, g1f3"
+                      aria-invalid={typedError ? true : undefined}
+                      aria-describedby={`${moveFieldId}-help${typedError ? ` ${moveFieldId}-error` : ''}`}
+                      className={`flex-1 min-w-0 max-w-[14rem] px-3 py-1.5 text-sm rounded-md border font-mono ${FOCUS}`}
+                      style={{
+                        background: 'var(--bg-primary)',
+                        borderColor: typedError ? 'var(--text-danger)' : 'var(--border)',
+                        color: 'var(--text-primary)',
+                      }}
+                    />
+                    <button type="submit" aria-disabled={!playable ? true : undefined}
+                      className={`${BUTTON} aria-disabled:opacity-50 aria-disabled:hover:border-[var(--border)]`}
+                      style={BUTTON_STYLE}>
+                      Play
+                    </button>
+                  </div>
+                  {typedError && (
+                    <p id={`${moveFieldId}-error`} className="text-xs" style={{ color: 'var(--text-danger)' }}>
+                      {typedError}
+                    </p>
+                  )}
+                  <p id={`${moveFieldId}-help`} className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    SAN or UCI. Enter plays it, Escape closes the field. To promote to another piece than
+                    a queen, name it: e8=N or e7e8n.
+                  </p>
+                </form>
+              )}
             </div>
 
             {checkError != null && (
