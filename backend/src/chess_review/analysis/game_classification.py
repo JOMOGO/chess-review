@@ -8,9 +8,9 @@ startup migration that re-classifies stored games without engine work
 classifier reads (``id``, ``ply``, ``uci``, ``is_user_move``,
 ``position_before_id``, ``position_after_id``, ``position_after.fen_key``,
 ``position_before.fen_key``) and writes (``eval_before_cp``,
-``eval_after_cp``, ``cp_loss``, ``classification``, ``phase``). Both ORM
-``GameMove`` rows and the light :class:`MoveView` qualify. Moves must be
-ordered by ply.
+``eval_after_cp``, ``cp_loss``, ``classification``, ``phase``,
+``hung_piece_loss``). Both ORM ``GameMove`` rows and the light
+:class:`MoveView` qualify. Moves must be ordered by ply.
 
 ``move_evals`` maps ``str(position_id)`` to an eval entry dict with at least
 ``eval_cp``, ``eval_mate``, ``best_move_uci`` and ``pv``.
@@ -18,6 +18,13 @@ ordered by ply.
 The result also carries the game's accuracy per colour
 (``GameClassification.accuracy``); the caller stores it on the ``Game`` row,
 so the analysis and the re-classify migrations store the same numbers.
+
+Facts the recommendations need per game or per move are stored here too, so
+no request has to recompute them from every move: the user's first won
+position (``WonPosition``, through ``replace_game_findings``) and, per user
+blunder or miss, the material left hanging (``GameMove.hung_piece_loss``).
+``store_game_facts`` computes the same values from stored moves (migration
+22 and test fixtures).
 """
 
 from __future__ import annotations
@@ -25,14 +32,16 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Sequence, cast
 
 import chess
-from sqlalchemy import delete, insert
+from sqlalchemy import Table, and_, bindparam, delete, insert, select, update
+from sqlalchemy.orm import aliased
 
 from chess_review.analysis.endgames import detect_won_endgame
+from chess_review.analysis.hung_piece import HUNG_PIECE_GRADES, hung_piece_loss
 from chess_review.analysis.motifs import detect_motifs
-from chess_review.analysis.winning import won_run_starts
+from chess_review.analysis.winning import won_position, won_run_starts
 from chess_review.analytics.accuracy import game_accuracy_values
 from chess_review.engine.analysis_orchestrator import (
     classify_move,
@@ -40,7 +49,7 @@ from chess_review.engine.analysis_orchestrator import (
     eval_to_cp,
 )
 from chess_review.engine.scores import MATED_CP
-from chess_review.models import EndgameReach, MoveTactic
+from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position, WonPosition
 from chess_review.util.uci import same_move, standard_line, standard_uci
 
 logger = logging.getLogger(__name__)
@@ -70,6 +79,7 @@ class MoveView:
     cp_loss: int | None = None
     classification: str | None = None
     phase: str | None = None
+    hung_piece_loss: int | None = None
 
 
 @dataclass
@@ -80,6 +90,32 @@ class GameClassification:
     # computed from the moves just classified; the caller writes them on the
     # ``Game`` row together with ``analyzed_at``.
     accuracy: dict[str, float | None] = field(default_factory=dict)
+    # The user's first won position, ``(won_from_ply, slip_ply)``
+    # (``analysis/winning.py::won_position``), or None; stored as a
+    # ``WonPosition`` row by ``replace_game_findings``.
+    won_position: tuple[int, int] | None = None
+
+
+def game_won_position(moves: Sequence[Any], user_color: str) -> tuple[int, int] | None:
+    """``winning.won_position`` of a game from its classified moves
+    (``ply``, ``eval_after_cp`` (White's point of view), ``is_user_move``,
+    ``classification``; in ply order), from the user's point of view."""
+    sign = 1 if user_color == "white" else -1
+    return won_position(
+        [(m.ply, None if m.eval_after_cp is None else sign * m.eval_after_cp) for m in moves],
+        [(m.ply, m.classification) for m in moves if m.is_user_move],
+    )
+
+
+def move_hung_piece_loss(
+    is_user_move: bool, classification: str | None,
+    fen_before: str | None, fen_after: str, uci: str | None, user_color: str,
+) -> int | None:
+    """The value stored in ``GameMove.hung_piece_loss``: ``hung_piece_loss``
+    for a user move graded blunder or miss, else None."""
+    if not is_user_move or classification not in HUNG_PIECE_GRADES:
+        return None
+    return hung_piece_loss(fen_before, fen_after, uci, user_color == "white")
 
 
 def has_eval(entry: EvalEntry | None) -> bool:
@@ -278,6 +314,13 @@ def classify_game_moves(
     # (analysis/winning.py) within the endgame phase. At most one per game.
     out.endgame_reach = detect_won_endgame(list(moves), user_color)
     out.accuracy = game_accuracy_values(moves)
+    # Stored facts the recommendations read (see the module docstring).
+    for move in moves:
+        move.hung_piece_loss = move_hung_piece_loss(
+            move.is_user_move, move.classification, move.position_before.fen_key,
+            move.position_after.fen_key, move.uci, user_color,
+        )
+    out.won_position = game_won_position(moves, user_color)
     return out
 
 
@@ -288,22 +331,116 @@ async def replace_game_findings(
     result: GameClassification,
     user_result: str,
 ) -> None:
-    """Replace the game's ``MoveTactic`` and ``EndgameReach`` rows with
-    ``result``. ``conn`` is an ``AsyncSession`` or ``AsyncConnection``.
+    """Replace the game's ``MoveTactic``, ``EndgameReach`` and
+    ``WonPosition`` rows with ``result``. ``conn`` is an ``AsyncSession`` or
+    ``AsyncConnection``.
 
     Delete-then-insert keeps (re)classification idempotent and avoids the
     unique indexes on ``move_tactics(game_move_id, motif)`` and
-    ``endgame_reaches(game_id)``.
+    ``endgame_reaches(game_id)`` and the key of ``won_positions``.
     """
     if move_ids:
         await conn.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(list(move_ids))))
     await conn.execute(delete(EndgameReach).where(EndgameReach.game_id == game_id))
+    await conn.execute(delete(WonPosition).where(WonPosition.game_id == game_id))
 
     motif_rows, reach_rows = finding_rows(game_id, result, user_result)
     if motif_rows:
         await conn.execute(insert(MoveTactic), motif_rows)
     if reach_rows:
         await conn.execute(insert(EndgameReach), reach_rows)
+    won_rows = won_position_rows(game_id, result.won_position)
+    if won_rows:
+        await conn.execute(insert(WonPosition), won_rows)
+
+
+def won_position_rows(
+    game_id: uuid.UUID, won: tuple[int, int] | None,
+) -> list[dict[str, Any]]:
+    """Insert parameter rows for ``WonPosition`` (none or one)."""
+    if won is None:
+        return []
+    return [{"game_id": game_id, "won_from_ply": won[0], "slip_ply": won[1]}]
+
+
+async def store_game_facts(conn: Any, game_ids: Sequence[uuid.UUID]) -> tuple[int, int]:
+    """Compute the stored facts (``WonPosition`` rows and
+    ``GameMove.hung_piece_loss``) of already classified games from their
+    stored moves, with the same functions the classification uses, and
+    replace what was stored. Games without ``analyzed_at`` get nothing.
+    ``conn`` is an ``AsyncSession`` or ``AsyncConnection``; ``game_ids``
+    at most a few hundred (one ``IN`` list). Returns (won positions, moves
+    given a value).
+
+    Used by migration 22 for games classified before the values were
+    stored, and by test fixtures that write classified moves directly."""
+    ids = list(game_ids)
+    if not ids:
+        return 0, 0
+    colours = dict((await conn.execute(
+        select(Game.id, Game.user_color).where(Game.id.in_(ids), Game.analyzed_at.isnot(None))
+    )).all())
+    await conn.execute(delete(WonPosition).where(WonPosition.game_id.in_(ids)))
+    await conn.execute(
+        update(GameMove)
+        .where(GameMove.game_id.in_(ids), GameMove.hung_piece_loss.isnot(None))
+        .values(hung_piece_loss=None)
+    )
+    if not colours:
+        return 0, 0
+
+    analysed = list(colours)
+    moves = (await conn.execute(
+        select(
+            GameMove.game_id, GameMove.ply, GameMove.eval_after_cp,
+            GameMove.is_user_move, GameMove.classification,
+        )
+        .where(GameMove.game_id.in_(analysed))
+        .order_by(GameMove.game_id, GameMove.ply)
+    )).all()
+    by_game: dict[uuid.UUID, list[Any]] = {}
+    for m in moves:
+        by_game.setdefault(m.game_id, []).append(m)
+    won_rows: list[dict[str, Any]] = []
+    for gid, game_moves in by_game.items():
+        won_rows += won_position_rows(gid, game_won_position(game_moves, colours[gid]))
+
+    # Only user blunders and misses get a value: read their positions alone.
+    before = aliased(Position)
+    after = aliased(Position)
+    graded = (await conn.execute(
+        select(
+            GameMove.id, GameMove.game_id, GameMove.uci,
+            before.fen_key.label("fen_before"), after.fen_key.label("fen_after"),
+        )
+        .join(before, before.id == GameMove.position_before_id)
+        .join(after, after.id == GameMove.position_after_id)
+        .where(and_(
+            GameMove.game_id.in_(analysed),
+            GameMove.is_user_move.is_(True),
+            GameMove.classification.in_(HUNG_PIECE_GRADES),
+        ))
+    )).all()
+    hung_updates = [
+        {"b_id": r.id, "b_loss": loss}
+        for r in graded
+        if (loss := hung_piece_loss(
+            r.fen_before, r.fen_after, r.uci, colours[r.game_id] == "white",
+        )) is not None
+    ]
+
+    if won_rows:
+        await conn.execute(insert(WonPosition), won_rows)
+    if hung_updates:
+        # The table, not the entity: an executemany UPDATE matched on id.
+        gm = cast(Table, GameMove.__table__)
+        await conn.execute(
+            update(gm).where(gm.c.id == bindparam("b_id")).values(
+                hung_piece_loss=bindparam("b_loss"),
+            ),
+            hung_updates,
+        )
+    return len(won_rows), len(hung_updates)
 
 
 def finding_rows(

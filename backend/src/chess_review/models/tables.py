@@ -264,6 +264,14 @@ class GameMove(Base):
     classification: Mapped[str | None] = mapped_column(Text, nullable=True)
     phase: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_user_move: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # For a user move graded blunder or miss: the material (piece values of
+    # analysis/motifs.py) the opponent can win net right after it, minus
+    # what the move captured (``analysis/hung_piece.py::hung_piece_loss``).
+    # NULL for every other move and where the position after cannot be
+    # judged. Written with the classification (``classify_game_moves``);
+    # the hung-piece recommendation reads it. Added and filled by migration
+    # 22 on existing databases.
+    hung_piece_loss: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     game: Mapped["Game"] = relationship(back_populates="moves")
     position_before: Mapped["Position"] = relationship(foreign_keys=[position_before_id])
@@ -305,6 +313,28 @@ class EndgameReach(Base):
         Index("ix_endgame_game", "game_id", unique=True),
         Index("ix_endgame_bucket_converted", "bucket", "converted"),
     )
+
+
+class WonPosition(Base):
+    """The user's first won position in an analysed game (the shared
+    definition, ``analysis/winning.py``): the ply its run began and the
+    user's move where it slipped (``winning.slip_ply``; meaningful for a game
+    that was not won). One row per game in which the user held a won
+    position, none for the others.
+
+    Written with the classification (``analysis/game_classification.py``,
+    in the transaction that sets ``analyzed_at``), removed with the game's
+    analysis; the missed-wins recommendation reads it instead of every move.
+    Created and filled by migration 22 on existing databases.
+    """
+
+    __tablename__ = "won_positions"
+
+    game_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("games.id"), primary_key=True
+    )
+    won_from_ply: Mapped[int] = mapped_column(Integer, nullable=False)
+    slip_ply: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class MoveTactic(Base):

@@ -12,6 +12,7 @@ from chess_review.models.tables import (
     PracticeAttempt,
     PracticeDailyItem,
     PracticeDailyNoSet,
+    WonPosition,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "PracticeAttempt",
     "PracticeDailyItem",
     "PracticeDailyNoSet",
+    "WonPosition",
 ]

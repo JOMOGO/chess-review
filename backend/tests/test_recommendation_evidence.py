@@ -18,11 +18,12 @@ import chess
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chess_review.analysis.winning import slip_ply
 from chess_review.analytics import recommendations as rec
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
 from chess_review.util.fen import fen_key
 
-from conftest import store_accuracy
+from conftest import store_accuracy, store_facts
 from test_recommendation_detectors import T0, _game, _player, _vary, mem_session  # noqa: F401
 
 _BUCKET_KEYS = {
@@ -232,6 +233,7 @@ async def _won_game(s: AsyncSession, pid: uuid.UUID, pos: uuid.UUID, result: str
         ))
     await s.flush()
     await store_accuracy(s, game)
+    await store_facts(s, game)
     return game
 
 
@@ -287,6 +289,7 @@ async def _blunder_pattern(s: AsyncSession) -> tuple[uuid.UUID, list[dict]]:
     after = Position(fen_key=fen_key(board), material=0)
     s.add_all([before, after])
     await s.flush()
+    games = []
     for i in range(20):
         g = await _game(s, pid, pos, user_cpl=(), played_at=T0 + timedelta(hours=i))
         s.add(GameMove(
@@ -295,7 +298,8 @@ async def _blunder_pattern(s: AsyncSession) -> tuple[uuid.UUID, list[dict]]:
             is_user_move=True, cp_loss=320, classification="blunder",
             eval_before_cp=0, eval_after_cp=-320, phase="middlegame",
         ))
-    await s.flush()
+        games.append(g)
+    await store_facts(s, *games)
     base = await rec._player_baseline(s, pid, None)
     t: list[dict] = []
     out = await rec._detect_blunder_pattern(s, pid, base, since=None, tentative=t)
@@ -466,12 +470,12 @@ async def test_missed_wins_samples_are_missed_games_at_the_slip(mem_session: Asy
 
 def test_slip_ply_prefers_a_miss_then_a_blunder() -> None:
     moves = [(1, "good"), (3, "inaccuracy"), (5, "blunder"), (7, "miss")]
-    assert rec._slip_ply(moves, 1) == 7
-    assert rec._slip_ply(moves[:3], 1) == 5
-    assert rec._slip_ply(moves[:2], 1) == 3
-    assert rec._slip_ply([(1, "good")], 4) == 4
+    assert slip_ply(moves, 1) == 7
+    assert slip_ply(moves[:3], 1) == 5
+    assert slip_ply(moves[:2], 1) == 3
+    assert slip_ply([(1, "good")], 4) == 4
     # Nothing before the won position counts.
-    assert rec._slip_ply([(1, "blunder"), (9, "good")], 5) == 5
+    assert slip_ply([(1, "blunder"), (9, "good")], 5) == 5
 
 
 # --- the TypeScript types name the same fields ---------------------------------------------

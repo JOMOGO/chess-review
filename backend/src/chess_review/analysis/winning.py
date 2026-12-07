@@ -2,7 +2,8 @@
 
 Used by the ``miss`` move classification (``game_classification.py``), the
 won-endgame detection (``analysis/endgames.py``) and the missed-wins
-recommendation (``analytics/recommendations.py``).
+recommendation (``analytics/recommendations.py``, through the per-game
+``won_position`` stored at classification).
 
 A player *holds a won position* once their eval (from their own point of
 view) has been at least ``WINNING_CP`` after each of ``WON_MIN_PLIES``
@@ -62,6 +63,42 @@ def won_run_starts(evals: Sequence[tuple[int, int | None]]) -> list[int | None]:
 def held_won_position(evals: Sequence[tuple[int, int | None]]) -> bool:
     """True if the player held a won position at any point."""
     return any(start is not None for start in won_run_starts(evals))
+
+
+# Which of the player's moves let a won position slip, in order of preference.
+_SLIP_ORDER = (("miss",), ("blunder", "mistake"), ("inaccuracy",))
+
+
+def slip_ply(user_moves: Sequence[tuple[int, str | None]], won_from: int) -> int:
+    """The player's move where a won position slipped away: the first
+    ``miss`` (the classifier's label for exactly that) from ``won_from`` on,
+    else the first blunder or mistake, else the first inaccuracy;
+    ``won_from`` itself when none is found. ``user_moves`` are ``(ply,
+    classification)`` in ply order."""
+    for labels in _SLIP_ORDER:
+        for ply, classification in user_moves:
+            if ply >= won_from and classification in labels:
+                return ply
+    return won_from
+
+
+def won_position(
+    evals: Sequence[tuple[int, int | None]],
+    user_moves: Sequence[tuple[int, str | None]],
+) -> tuple[int, int] | None:
+    """The player's first won position in a game: ``(won_from, slip)``,
+    the ply its run began and the move where it slipped (``slip_ply``), or
+    ``None`` when they never held one. ``evals`` as for ``won_run_starts``
+    (every ply, player's point of view); ``user_moves`` the player's own
+    ``(ply, classification)``, in ply order.
+
+    The missed-wins recommendation counts the games that have one and lists
+    the slip of those not won; it is stored per game
+    (``models.WonPosition``) where the game is classified."""
+    first = next((s for s in won_run_starts(evals) if s is not None), None)
+    if first is None:
+        return None
+    return first, slip_ply(user_moves, first)
 
 
 def is_clearly_lost(user_cp: int) -> bool:

@@ -44,6 +44,9 @@ Shipped in v2.3.0. The app downloads the universal Stockfish 19 build (checked a
 ### A layout that follows the window ✓
 Shipped in v2.4.0. Every page works from 400 px wide, and data pages use a wide screen up to about 1800 px; the board grows with the window. Below 768 px the navigation folds into a menu. The window remembers its size and position.
 
+### Missed wins and hung pieces stored per game ✓
+The missed-wins and hung-piece recommendations no longer read every move and build a board per blunder on each request: the user's first won position per game (`won_positions`) and the material a blunder or miss left hanging (`game_moves.hung_piece_loss`) are stored where the game is classified, and migration 22 fills them for analysed games. The recommendations say exactly what they said before.
+
 ### Seeing the pages before a release ✓
 `scripts/screenshots.py` photographs every page at any set of widths, in both themes and in states other than the default, on a copy of a database. `CHESS_REVIEW_DATA_DIR` moves all app data for a trial run. A test with a real browser cache checks that the new interface shows after an update.
 
@@ -67,7 +70,7 @@ Shipped in v2.4.0. Every page works from 400 px wide, and data pages use a wide 
 - An opening repertoire: the moves you intend to play, and where your games left them.
 
 ### Engine and analysis
-- Recommendations on a large account: the first visit still takes seconds, because missed wins and hung pieces are recomputed per request.
+- Recommendations on a large account: the first visit after a start still takes seconds. The largest part left is the tactic-blindspot item: for every opponent error it checks whether your reply position was forced and detects the motifs of the engine's line (`analytics/punishment.py`, shared with the Tactics page), cached only in memory. Estimated at about 15 s on a real account of 8,000 games (a multiplied copy shows only 2.5 s, because its copies share positions). Storing those motifs per game would freeze them at the eval used at classification, where today the deepest stored eval of the position is read. Phase weakness and opening leaks take about 1.5 s and 1 s more on such an account.
 - `build.py --smoke` in the release workflow, once it is known to work on a GitHub runner.
 
 ### Lichess import refinements

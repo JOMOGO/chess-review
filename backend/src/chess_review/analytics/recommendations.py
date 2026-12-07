@@ -18,17 +18,15 @@ from datetime import datetime, timezone, tzinfo
 from typing import Any
 from urllib.parse import quote, urlencode
 
-import chess
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
-from chess_review.analysis.motifs import _PIECE_VALUE, motif_in_sentence
+from chess_review.analysis.hung_piece import HUNG_PIECE_GRADES
+from chess_review.analysis.motifs import motif_in_sentence
 from chess_review.analysis.winning import (
     WINNING_CP,
     WON_MIN_PLIES,
     is_clearly_lost,
-    won_run_starts,
 )
 from chess_review.analytics.common import (
     capped_cpl_sql,
@@ -61,7 +59,7 @@ from chess_review.analytics.stats import (
 from chess_review.analytics.time_pressure import get_time_pressure_by_class
 from chess_review.ingestion.source import provider_name
 from chess_review.ingestion.termination import TIMEOUT as TERMINATION_TIMEOUT
-from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Position
+from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, WonPosition
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +164,9 @@ BLUNDER_PATTERN_MIN_BLUNDERS = 20
 BLUNDER_PATTERN_HUNG_FLOOR = 0.40
 # A piece counts as hung when the cheapest legal capture wins at least this
 # much material net (piece values from analysis/motifs.py, so a minor piece
-# for a pawn or the exchange qualifies, an even trade does not).
+# for a pawn or the exchange qualifies, an even trade does not). The net
+# loss itself is stored per move (``GameMove.hung_piece_loss``,
+# analysis/hung_piece.py); the threshold is applied here.
 HUNG_MIN_NET_LOSS = 150
 
 # Time-of-day cliff, in the machine's local time (the app runs on the
@@ -1750,6 +1750,7 @@ async def _detect_missed_wins(
     until: datetime | None = None,
     time_class: str | None = None,
     tentative: list[dict] | None = None,
+    queries: _PeriodQueries | None = None,
 ) -> list[dict]:
     """Games where the user held a won position and failed to convert.
 
@@ -1757,40 +1758,28 @@ async def _detect_missed_wins(
     so a one-ply spike doesn't count. Games without a result ("unknown") are
     left out: they are neither converted nor missed. Flags when the interval
     around the conversion rate lies below ``MISSED_WINS_FLOOR``.
+
+    Reads the won position stored per game at classification
+    (``WonPosition``: its first ply and the move where it slipped), not the
+    moves themselves.
     """
     filters = [Game.player_id == player_id, Game.analyzed_at.isnot(None), decided_sql()]
     filters += _window(since, until, time_class)
 
+    # Decided analysed games of the period: the denominator of the volume.
+    decided_games, _ = await _queries_for(
+        queries, session, player_id, since, until, time_class,
+    ).score_baseline()
+    if not decided_games:
+        return []
+
     rows = (await session.execute(
-        select(Game.id, Game.user_color, Game.user_result, Game.played_at)
+        select(Game.id, Game.user_result, WonPosition.slip_ply)
+        .join(WonPosition, WonPosition.game_id == Game.id)
         .where(and_(*filters))
         .order_by(Game.played_at.desc())
     )).all()
-    if not rows:
-        return []
 
-    moves = (await session.execute(
-        select(
-            GameMove.game_id, GameMove.ply, GameMove.eval_after_cp,
-            GameMove.is_user_move, GameMove.classification,
-        )
-        .join(Game, Game.id == GameMove.game_id)
-        .where(and_(*filters))
-        .order_by(GameMove.game_id, GameMove.ply)
-    )).all()
-
-    color_by_game = {r.id: r.user_color for r in rows}
-    evals_by_game: dict[uuid.UUID, list[tuple[int, int | None]]] = {}
-    user_moves_by_game: dict[uuid.UUID, list[tuple[int, str | None]]] = {}
-    for gid, ply, eval_cp, is_user, classification in moves:
-        sign = 1 if color_by_game[gid] == "white" else -1
-        evals_by_game.setdefault(gid, []).append(
-            (ply, None if eval_cp is None else sign * eval_cp)
-        )
-        if is_user:
-            user_moves_by_game.setdefault(gid, []).append((ply, classification))
-
-    winning_games: list[uuid.UUID] = []
     # Games that were won on the board but not won: the examples to review,
     # newest first, each with the move where the win slipped away.
     missed_samples: list[dict[str, Any]] = []
@@ -1798,10 +1787,6 @@ async def _detect_missed_wins(
     drawn = 0
     lost = 0
     for r in rows:
-        starts = won_run_starts(evals_by_game.get(r.id, []))
-        if not any(s is not None for s in starts):
-            continue
-        winning_games.append(r.id)
         if r.user_result == "win":
             converted += 1
             continue
@@ -1810,13 +1795,9 @@ async def _detect_missed_wins(
         else:
             lost += 1
         if len(missed_samples) < MISSED_WINS_SAMPLES:
-            first_won = next(s for s in starts if s is not None)
-            missed_samples.append({
-                "game_id": str(r.id),
-                "move_ply": _slip_ply(user_moves_by_game.get(r.id, []), first_won),
-            })
+            missed_samples.append({"game_id": str(r.id), "move_ply": r.slip_ply})
 
-    n = len(winning_games)
+    n = len(rows)
     if n < MISSED_WINS_MIN_GAMES:
         return []
     conversion = converted / n
@@ -1831,7 +1812,7 @@ async def _detect_missed_wins(
         return []
 
     severity = _severity(cohens_h(MISSED_WINS_FLOOR, conversion))
-    volume = _share(n, len(rows))
+    volume = _share(n, decided_games)
     missed = drawn + lost
 
     item = {
@@ -1887,95 +1868,6 @@ async def _detect_missed_wins(
     return []
 
 
-_SLIP_ORDER = (("miss",), ("blunder", "mistake"), ("inaccuracy",))
-
-
-def _slip_ply(user_moves: list[tuple[int, str | None]], won_from: int) -> int:
-    """The user move where a won position slipped away: the first ``miss``
-    (the classifier's label for exactly that) from ``won_from`` on, else the
-    first blunder or mistake, else the first inaccuracy; ``won_from`` itself
-    when none is found. ``user_moves`` are ``(ply, classification)`` in ply
-    order."""
-    for labels in _SLIP_ORDER:
-        for ply, classification in user_moves:
-            if ply >= won_from and classification in labels:
-                return ply
-    return won_from
-
-
-def _hung_net_loss(board: chess.Board, user_colour: chess.Color, captured_value: int) -> int:
-    """Material the side to move (the opponent) wins net by capturing the
-    user's most vulnerable non-pawn piece, minus what the user's move just
-    captured.
-
-    Per user piece (not pawns, not the king) that the opponent can capture
-    with a legal move: undefended, it is lost outright; defended, the loss is
-    its value minus the value of the cheapest capturer (who gets recaptured).
-    Legal moves rather than raw attacks, so pinned pieces and checks are
-    respected.
-    """
-    cheapest: dict[chess.Square, int] = {}
-    for mv in board.legal_moves:
-        capturer = board.piece_at(mv.from_square)
-        if capturer is None:
-            continue
-        v = _PIECE_VALUE[capturer.piece_type]
-        if mv.to_square not in cheapest or v < cheapest[mv.to_square]:
-            cheapest[mv.to_square] = v
-
-    worst = 0
-    for sq, attacker_value in cheapest.items():
-        piece = board.piece_at(sq)
-        if piece is None or piece.color != user_colour:
-            continue
-        if piece.piece_type in (chess.PAWN, chess.KING):
-            continue
-        value = _PIECE_VALUE[piece.piece_type]
-        defended = bool(board.attackers(user_colour, sq))
-        loss = max(0, value - attacker_value) if defended else value
-        worst = max(worst, loss)
-    return worst - captured_value
-
-
-def _captured_value(fen_before: str | None, uci: str | None) -> int:
-    """Value of the piece the move captured (0 if none or unknown)."""
-    if not fen_before or not uci:
-        return 0
-    try:
-        board = chess.Board(fen_before + " 0 1")
-        move = chess.Move.from_uci(uci)
-    except (ValueError, IndexError):
-        return 0
-    if board.is_en_passant(move):
-        return _PIECE_VALUE[chess.PAWN]
-    victim = board.piece_at(move.to_square)
-    if victim is None or victim.color == board.turn:
-        return 0
-    return _PIECE_VALUE[victim.piece_type]
-
-
-def _is_hung_piece_blunder(fen_after: str, user_is_white: bool, captured_value: int = 0) -> bool:
-    """Heuristic: after the user's move, can the opponent win a piece (net at
-    least ``HUNG_MIN_NET_LOSS``, after what the move itself captured)?
-
-    Replaces a plain "more attackers than defenders" count, which called an
-    ordinary trade (a bishop taking a knight and being recaptured) a hung
-    piece, called a knight attacked by a queen and a rook but defended by a
-    pawn hung, and missed a defended knight attacked by a pawn.
-
-    fen_after is a fen_key (no halfmove/fullmove). Append placeholders so
-    python-chess accepts it.
-    """
-    try:
-        board = chess.Board(fen_after + " 0 1")
-    except (ValueError, IndexError):
-        return False
-    user_colour = chess.WHITE if user_is_white else chess.BLACK
-    if board.turn == user_colour:
-        return False
-    return _hung_net_loss(board, user_colour, captured_value) >= HUNG_MIN_NET_LOSS
-
-
 async def _detect_blunder_pattern(
     session: AsyncSession,
     player_id: uuid.UUID,
@@ -1985,30 +1877,25 @@ async def _detect_blunder_pattern(
     time_class: str | None = None,
     tentative: list[dict] | None = None,
 ) -> list[dict]:
-    """Are the user's blunders mostly hung pieces (basic safety failures)?"""
+    """Are the user's blunders mostly hung pieces (basic safety failures)?
+
+    A blunder (or miss) hung a piece when the opponent could win at least
+    ``HUNG_MIN_NET_LOSS`` net right after it: the value stored per move at
+    classification (``GameMove.hung_piece_loss``, ``analysis/hung_piece.py``),
+    so no board is built here."""
     filters = [
         GameMove.is_user_move.is_(True),
         # A miss can also be a hung-piece blunder (you were winning, hung a
         # piece, gave back the win). Include both for the heuristic check.
-        GameMove.classification.in_(("blunder", "miss")),
+        GameMove.classification.in_(HUNG_PIECE_GRADES),
         Game.player_id == player_id,
         Game.analyzed_at.isnot(None),
     ]
     filters += _window(since, until, time_class)
 
-    before = aliased(Position)
     rows = (await session.execute(
-        select(
-            GameMove.game_id,
-            GameMove.ply,
-            GameMove.uci,
-            before.fen_key.label("fen_before"),
-            Position.fen_key.label("fen_after"),
-            Game.user_color,
-        )
+        select(GameMove.game_id, GameMove.ply, GameMove.hung_piece_loss)
         .join(Game, GameMove.game_id == Game.id)
-        .join(Position, GameMove.position_after_id == Position.id)
-        .join(before, GameMove.position_before_id == before.id)
         .where(and_(*filters))
         # Newest games first, so the examples are recent ones.
         .order_by(Game.played_at.desc(), GameMove.ply)
@@ -2022,8 +1909,7 @@ async def _detect_blunder_pattern(
     hung_games: set[uuid.UUID] = set()
     samples: list[dict[str, Any]] = []
     for r in rows:
-        captured = _captured_value(r.fen_before, r.uci)
-        if _is_hung_piece_blunder(r.fen_after, r.user_color == "white", captured):
+        if r.hung_piece_loss is not None and r.hung_piece_loss >= HUNG_MIN_NET_LOSS:
             hung += 1
             if len(samples) < 3 and r.game_id not in hung_games:
                 samples.append({"game_id": str(r.game_id), "move_ply": r.ply})
@@ -3199,7 +3085,7 @@ async def get_recommendations(
         ),
         lambda p: _detect_missed_wins(
             session, player_id, since=p.since, until=p.until,
-            time_class=p.time_class, tentative=sink(p),
+            time_class=p.time_class, tentative=sink(p), queries=q(p),
         ),
         lambda p: _detect_endgame_pattern(
             session, player_id, since=p.since, until=p.until,

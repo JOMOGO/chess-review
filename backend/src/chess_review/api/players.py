@@ -27,6 +27,7 @@ from chess_review.models import (
     PracticeAttempt,
     PracticeDailyItem,
     PracticeDailyNoSet,
+    WonPosition,
 )
 from chess_review.schemas import (
     AccountOut,
@@ -403,9 +404,10 @@ async def remove_account(
 ) -> AccountRemovalResult:
     """Remove an account from the player together with the player's games
     from that source and everything that hangs on them: moves, motifs,
-    endgame entries, practice attempts and daily-set positions (a day whose
-    whole set goes is kept as a day without a set, so the streak is not
-    broken by it). The way out when a wrong account was linked.
+    endgame entries, won positions, practice attempts and daily-set
+    positions (a day whose whole set goes is kept as a day without a set,
+    so the streak is not broken by it). The way out when a wrong account
+    was linked.
 
     409 for the player's last account and while a job of the player is
     pending or running. A copy of the database is made first
@@ -478,6 +480,7 @@ async def _delete_account_games(
     moves = select(GameMove.id).where(GameMove.game_id.in_(games))
     await session.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(moves)))
     await session.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(games)))
+    await session.execute(delete(WonPosition).where(WonPosition.game_id.in_(games)))
     await session.execute(delete(GameMove).where(GameMove.game_id.in_(games)))
     await session.execute(delete(Game).where(Game.player_id == player_id, Game.provider == provider))
 

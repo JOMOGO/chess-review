@@ -19,6 +19,8 @@ from chess_review.analysis.game_classification import (
 from chess_review.analytics import recommendations as rec
 from chess_review.models import Game, GameMove, Player, Position
 
+from conftest import store_facts
+
 _SANS = ["e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5", "c3", "Nf6", "d3", "d6"]
 
 
@@ -130,6 +132,7 @@ async def _missed_wins_game(
             position_before_id=pos_id, position_after_id=pos_id,
             is_user_move=(i % 2 == 0), eval_after_cp=cp, cp_loss=0, classification="good",
         ))
+    await store_facts(session, game)
 
 
 async def test_missed_wins_ignore_one_ply_spikes_and_unknown_results(session: AsyncSession) -> None:

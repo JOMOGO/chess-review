@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from chess_review.analysis import hung_piece
 from chess_review.analytics import recommendations as rec
 from chess_review.db import Base
 from chess_review.models import EndgameReach, Game, GameMove, MoveTactic, Player, Position
@@ -713,17 +714,30 @@ _HUNG_CASES = [
 ]
 
 
+def _is_hung(fen_before: str | None, fen_after: str, uci: str | None, user_white: bool) -> bool:
+    """The detector's reading of the stored value."""
+    loss = hung_piece.hung_piece_loss(fen_before, fen_after, uci, user_white)
+    return loss is not None and loss >= rec.HUNG_MIN_NET_LOSS
+
+
 @pytest.mark.parametrize("moves,fen,user_white,hung", _HUNG_CASES)
 def test_hung_piece_heuristic(moves: list[str], fen: str | None, user_white: bool, hung: bool) -> None:
     before, after = _after(moves, fen)
-    captured = rec._captured_value(fen_key(before), after.peek().uci())
-    assert rec._is_hung_piece_blunder(fen_key(after), user_white, captured) is hung
+    assert _is_hung(fen_key(before), fen_key(after), after.peek().uci(), user_white) is hung
 
 
 def test_captured_value() -> None:
     before, after = _after(["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Bxc6"])
-    assert rec._captured_value(fen_key(before), after.peek().uci()) == 320
+    assert hung_piece.captured_value(fen_key(before), after.peek().uci()) == 320
     # Without the capture credit the bishop on c6 is simply lost.
-    assert rec._is_hung_piece_blunder(fen_key(after), True, 0) is True
-    assert rec._captured_value(None, "e2e4") == 0
-    assert rec._captured_value(fen_key(chess.Board()), "e2e4") == 0
+    assert _is_hung(None, fen_key(after), after.peek().uci(), True) is True
+    assert hung_piece.captured_value(None, "e2e4") == 0
+    assert hung_piece.captured_value(fen_key(chess.Board()), "e2e4") == 0
+
+
+def test_hung_piece_loss_needs_the_opponent_to_move() -> None:
+    _, after = _after(["Nd5"], "6k1/1b3ppp/8/8/8/2N5/5PPP/6K1 w - - 0 1")
+    # Judged from Black's side the side to move is the "user": not judged.
+    assert hung_piece.hung_piece_loss(None, fen_key(after), "c3d5", False) is None
+    assert hung_piece.hung_piece_loss(None, "not a fen", "c3d5", True) is None
+    assert hung_piece.hung_piece_loss(None, fen_key(after), "c3d5", True) == 320

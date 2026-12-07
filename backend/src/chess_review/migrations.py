@@ -39,6 +39,8 @@ from chess_review.analysis.game_classification import (
     finding_rows,
     is_forced,
     missing_positions,
+    store_game_facts,
+    won_position_rows,
 )
 from chess_review.analytics.accuracy import ACCURACY_COLUMNS, game_accuracy_values
 from chess_review.config import settings
@@ -58,6 +60,7 @@ from chess_review.models import (
     PlayerAccount,
     Position,
     PositionEval,
+    WonPosition,
 )
 from chess_review.util.time_control import move_times, parse_time_control
 
@@ -124,21 +127,35 @@ async def _has_accuracy_columns(conn: AsyncConnection) -> bool:
     return set(ACCURACY_COLUMNS) <= {r[1] for r in rows}
 
 
+async def _has_game_facts(conn: AsyncConnection) -> bool:
+    """The stored recommendation facts exist (step 22: the ``won_positions``
+    table and ``game_moves.hung_piece_loss``). The shared helpers below run
+    in older steps too, on a database step 22 has not reached yet."""
+    moves = {r[1] for r in (await conn.execute(text("PRAGMA table_info(game_moves)"))).all()}
+    won = (await conn.execute(text("PRAGMA table_info(won_positions)"))).all()
+    return "hung_piece_loss" in moves and bool(won)
+
+
 async def _reset_games(conn: AsyncConnection, game_ids: Sequence[uuid.UUID]) -> None:
     """Mark games unanalyzed and drop everything derived from their evals,
     so the startup recovery re-analyzes them from scratch."""
     game_values: dict[str, Any] = {"analyzed_at": None}
     if await _has_accuracy_columns(conn):
         game_values.update(dict.fromkeys(ACCURACY_COLUMNS))
+    move_values: dict[str, Any] = dict.fromkeys(
+        ("eval_before_cp", "eval_after_cp", "cp_loss", "classification", "phase"),
+    )
+    facts = await _has_game_facts(conn)
+    if facts:
+        move_values["hung_piece_loss"] = None
     for chunk in _chunks(list(game_ids)):
         move_ids = select(GameMove.id).where(GameMove.game_id.in_(chunk))
         await conn.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(move_ids)))
         await conn.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(chunk)))
+        if facts:
+            await conn.execute(delete(WonPosition).where(WonPosition.game_id.in_(chunk)))
         await conn.execute(
-            update(GameMove).where(GameMove.game_id.in_(chunk)).values(
-                eval_before_cp=None, eval_after_cp=None, cp_loss=None,
-                classification=None, phase=None,
-            )
+            update(GameMove).where(GameMove.game_id.in_(chunk)).values(**move_values)
         )
         await conn.execute(update(Game).where(Game.id.in_(chunk)).values(**game_values))
 
@@ -315,6 +332,7 @@ async def _reclassify_batch(
     move_updates: list[dict[str, Any]] = []
     motif_rows: list[dict[str, Any]] = []
     reach_rows: list[dict[str, Any]] = []
+    won_rows: list[dict[str, Any]] = []
     accuracy_updates: list[dict[str, Any]] = []
     classified_game_ids: list[uuid.UUID] = []
     failed: list[uuid.UUID] = []
@@ -335,6 +353,7 @@ async def _reclassify_batch(
         m_rows, r_rows = finding_rows(g.id, result, g.user_result)
         motif_rows.extend(m_rows)
         reach_rows.extend(r_rows)
+        won_rows.extend(won_position_rows(g.id, result.won_position))
         for m in moves:
             if old_by_move[m.id] != (m.classification, m.cp_loss):
                 changed += 1
@@ -345,18 +364,28 @@ async def _reclassify_batch(
                 "b_cp_loss": m.cp_loss,
                 "b_classification": m.classification,
                 "b_phase": m.phase,
+                "b_hung_piece_loss": m.hung_piece_loss,
             })
 
+    # The stored recommendation facts only once step 22 has created them; an
+    # older database gets them from step 22 itself.
+    facts = await _has_game_facts(conn)
     gm = GameMove.__table__
     if move_updates:
+        values: dict[str, Any] = {
+            "eval_before_cp": bindparam("b_eval_before_cp"),
+            "eval_after_cp": bindparam("b_eval_after_cp"),
+            "cp_loss": bindparam("b_cp_loss"),
+            "classification": bindparam("b_classification"),
+            "phase": bindparam("b_phase"),
+        }
+        if facts:
+            values["hung_piece_loss"] = bindparam("b_hung_piece_loss")
+        else:
+            for u in move_updates:
+                del u["b_hung_piece_loss"]
         await conn.execute(
-            update(gm).where(gm.c.id == bindparam("b_id")).values(
-                eval_before_cp=bindparam("b_eval_before_cp"),
-                eval_after_cp=bindparam("b_eval_after_cp"),
-                cp_loss=bindparam("b_cp_loss"),
-                classification=bindparam("b_classification"),
-                phase=bindparam("b_phase"),
-            ),
+            update(gm).where(gm.c.id == bindparam("b_id")).values(**values),
             move_updates,
         )
     if accuracy_updates and await _has_accuracy_columns(conn):
@@ -365,10 +394,14 @@ async def _reclassify_batch(
         move_ids = select(GameMove.id).where(GameMove.game_id.in_(chunk))
         await conn.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(move_ids)))
         await conn.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(chunk)))
+        if facts:
+            await conn.execute(delete(WonPosition).where(WonPosition.game_id.in_(chunk)))
     if motif_rows:
         await conn.execute(insert(MoveTactic), motif_rows)
     if reach_rows:
         await conn.execute(insert(EndgameReach), reach_rows)
+    if won_rows and facts:
+        await conn.execute(insert(WonPosition), won_rows)
 
     return len(classified_game_ids), changed, failed
 
@@ -1446,6 +1479,54 @@ async def _step21_lichess_opening_names(conn: AsyncConnection) -> str:
     return f"{len(changes)} Lichess opening name(s) rewritten"
 
 
+# --- step 22 -------------------------------------------------------------------
+
+# Same definition ``Base.metadata.create_all`` gives ``WonPosition``.
+_STEP22_TABLE = """
+CREATE TABLE IF NOT EXISTS won_positions (
+    game_id CHAR(32) NOT NULL,
+    won_from_ply INTEGER NOT NULL,
+    slip_ply INTEGER NOT NULL,
+    PRIMARY KEY (game_id),
+    FOREIGN KEY(game_id) REFERENCES games (id)
+)
+"""
+
+
+async def _step22_store_won_positions_and_hung_pieces(conn: AsyncConnection) -> str:
+    """Store, for every analysed game, what the missed-wins and hung-piece
+    recommendations used to recompute from every move on each request: the
+    user's first won position (``won_positions``, one row per game that had
+    one) and, per user blunder or miss, the material left hanging
+    (``game_moves.hung_piece_loss``, a new column). Computed from the stored
+    moves and positions with the functions the classification now uses
+    (``game_classification.store_game_facts``), so the recommendations say
+    exactly what they said before. No grade, eval, note, bookmark or
+    practice row changes; unanalysed games get nothing."""
+    added = await _add_columns(conn, "game_moves", (("hung_piece_loss", "INTEGER"),))
+    if added is None:
+        return "no game_moves table"
+    await conn.execute(text(_STEP22_TABLE))
+    await conn.execute(delete(WonPosition))
+    await conn.execute(
+        update(GameMove).where(GameMove.hung_piece_loss.isnot(None)).values(hung_piece_loss=None)
+    )
+    game_ids = (await conn.execute(
+        select(Game.id).where(Game.analyzed_at.isnot(None)).order_by(Game.id)
+    )).scalars().all()
+    won = hung = 0
+    for chunk in _chunks(game_ids):
+        w, h = await store_game_facts(conn, chunk)
+        won += w
+        hung += h
+    logger.info(
+        "Migration 22: %d analysed game(s): %d with a won position, %d blunder/miss "
+        "move(s) given a hung-piece value",
+        len(game_ids), won, hung,
+    )
+    return f"{len(game_ids)} game(s): {won} won position(s), {hung} hung-piece value(s)"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1468,6 +1549,7 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (19, "record-analysis-settings", _step19_record_analysis_settings),
     (20, "add-player-accounts", _step20_add_player_accounts),
     (21, "lichess-opening-names", _step21_lichess_opening_names),
+    (22, "store-won-positions-and-hung-pieces", _step22_store_won_positions_and_hung_pieces),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

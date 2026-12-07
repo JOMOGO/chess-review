@@ -32,6 +32,7 @@ import pytest  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
+from chess_review.analysis.game_classification import store_game_facts  # noqa: E402
 from chess_review.analytics.accuracy import game_accuracy_values  # noqa: E402
 from chess_review.analytics.cache import insights_cache  # noqa: E402
 from chess_review.db import Base, async_session, engine  # noqa: E402
@@ -125,6 +126,18 @@ async def store_accuracy(session: AsyncSession, *games: Game) -> None:
         )).scalars().all()
         for column, value in game_accuracy_values(moves).items():
             setattr(game, column, value)
+    await session.flush()
+
+
+async def store_facts(session: AsyncSession, *games: Game) -> None:
+    """Store each analysed game's recommendation facts (its won position
+    and the hung-piece value of its blunders and misses) from its stored
+    moves, with the routine migration 22 uses (``store_game_facts``, the
+    same functions as the classification). Fixtures that write classified
+    moves directly call this, because the detectors read the stored
+    values."""
+    await session.flush()
+    await store_game_facts(session, [g.id for g in games])
     await session.flush()
 
 
