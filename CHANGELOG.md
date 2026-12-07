@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-07
+
 ### Added
 - **One player, two accounts.** A chess.com account and a Lichess account can be combined into one player: every statistic, recommendation and the practice positions then count the games of both. Link the other site's account under *Settings → Games* ("Link your Lichess account"); the app checks the name at that site, links it and starts importing its games. The import page points there for someone who already has a player. One import fetches the new games of both accounts, each from where its own previous import stopped. If one site can't be reached, or does not know the name, the games of the other are still imported and the progress panel says which account failed. Entering either username on the import page opens the same player.
 - **Settings → Games lists the player's accounts**: site, username, number of games and last import.
