@@ -95,6 +95,29 @@ export function parseTypedMove(fen: string, raw: string): TypedMove {
   return { error: 'illegal' }
 }
 
+/** The initial position as a position key (see `fenKey`). */
+export const START_FEN_KEY = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -'
+
+/**
+ * A position's key as the backend stores it (`util/fen.py::fen_key`): the
+ * FEN without the move counters. chess.js, like python-chess, only writes
+ * an en passant square when the capture is legal, so the keys agree.
+ */
+export function fenKey(fen: string): string {
+  return fen.split(' ').slice(0, 4).join(' ')
+}
+
+/** A full FEN for a position key (counters added), for the board and chess.js. */
+export function keyFen(key: string): string {
+  return key.split(' ').length === 4 ? `${key} 0 1` : key
+}
+
+/** The UCI of a SAN move in a position; null when it is not legal there. */
+export function sanToUci(fen: string, san: string): string | null {
+  const move = sanMove(fen, san)
+  return move ? move.from + move.to + (move.promotion ?? '') : null
+}
+
 function sanMove(fen: string, san: string): Move | null {
   try {
     return new Chess(fen).move(san)

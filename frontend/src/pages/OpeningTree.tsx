@@ -1,9 +1,13 @@
 import { useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
-import { getOpeningTree, type TimeClassFilter, type TimeRange } from '../api/client'
+import {
+  deleteRepertoireMove, getOpeningTree, getRepertoire, setRepertoireMove,
+  type RepertoireColor, type RepertoireEntry, type TimeClassFilter, type TimeRange,
+} from '../api/client'
 import type { OpeningTreeNode } from '../api/client'
+import { START_FEN_KEY, keyFen, sanToUci } from '../lib/chessMoves'
 import { scoreColor } from '../lib/openings'
 import WdlBar from '../components/WdlBar'
 import SegmentedControl from '../components/SegmentedControl'
@@ -72,6 +76,51 @@ export default function OpeningTree({
       ),
   })
 
+  // The repertoire of the colour in view (entries only): marks on the
+  // player's moves, and the toggle that sets or removes one. Not cached by
+  // the backend, so a change shows at once.
+  const queryClient = useQueryClient()
+  const repColor: RepertoireColor | null = colorFilter === 'all' ? null : colorFilter
+  const repertoire = useQuery({
+    queryKey: ['repertoire', playerId, repColor, 'entries'],
+    queryFn: () => getRepertoire(playerId, repColor ?? 'white', { report: false }),
+    enabled: repColor !== null,
+  })
+  const repByKey = useMemo(
+    () => new Map((repertoire.data?.entries ?? []).map((e) => [e.fen_key, e])),
+    [repertoire.data],
+  )
+  const [announcement, setAnnouncement] = useState('')
+  const [markError, setMarkError] = useState<string | null>(null)
+  const mark = useMutation({
+    mutationFn: async (action: MarkAction): Promise<string> => {
+      if (action.kind === 'unset') {
+        await deleteRepertoireMove(playerId, action.entry.id)
+        return `${action.label} is no longer your repertoire move.`
+      }
+      const uci = sanToUci(keyFen(action.parentKey), action.san)
+      if (!uci || !repColor) throw new Error(`${action.label} can't be marked here.`)
+      const { replaced } = await setRepertoireMove(playerId, {
+        color: repColor, fen_key: action.parentKey, move_uci: uci,
+      })
+      return replaced
+        ? `${action.label} is now your repertoire move here, instead of ${replaced.san}.`
+        : `${action.label} is now your repertoire move here.`
+    },
+    onSuccess: (text) => {
+      setMarkError(null)
+      setAnnouncement(text)
+      return queryClient.invalidateQueries({ queryKey: ['repertoire', playerId] })
+    },
+    onError: (e) => {
+      setAnnouncement('')
+      setMarkError(`Could not change your repertoire: ${e.message}`)
+    },
+  })
+  const marks: TreeMarks | null = repColor && repertoire.isSuccess
+    ? { color: repColor, byKey: repByKey, busy: mark.isPending, onMark: (a) => mark.mutate(a) }
+    : null
+
   const nodes = useMemo(() => query.data?.nodes ?? [], [query.data])
   // Fen keys from the root down to the selected node (first match), so its
   // branch opens and only that occurrence shows the board.
@@ -114,6 +163,20 @@ export default function OpeningTree({
         </div>
       </div>
 
+      {marks && nodes.length > 0 && (
+        <p className="text-xs mb-2 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
+          Build your repertoire here: the star button beside each of your moves marks it as the move
+          you intend to play in that position. One move per position: marking another replaces it,
+          pressing it again unmarks it. A marked move says &ldquo;your move&rdquo;; a move you
+          played instead says &ldquo;leaves repertoire&rdquo;. The Repertoire view shows where your
+          games leave it.
+        </p>
+      )}
+      <div role="status" aria-live="polite" className="sr-only">{announcement}</div>
+      {markError && (
+        <p role="alert" className="text-sm mb-2" style={{ color: 'var(--text-danger)' }}>{markError}</p>
+      )}
+
       {nodes.length === 0 ? (
         <AnalysisEmpty playerId={playerId}>
           No opening data in this range and tempo at min ≥ {minVisits} games. Try
@@ -126,6 +189,8 @@ export default function OpeningTree({
               key={node.fen_key}
               node={node}
               depth={0}
+              parentKey={START_FEN_KEY}
+              marks={marks}
               defaultExpanded
               showCpl={colorFilter !== 'all'}
               path={selectedPath[0] === node.fen_key ? selectedPath : null}
@@ -199,9 +264,30 @@ function findPath(nodes: OpeningTreeNode[], key: string): string[] | null {
   return null
 }
 
+type MarkAction =
+  | { kind: 'set'; parentKey: string; san: string; label: string }
+  | { kind: 'unset'; entry: RepertoireEntry; label: string }
+
+/** The repertoire of the colour in view, for marking the tree's moves. */
+interface TreeMarks {
+  color: RepertoireColor
+  /** Entries by the position before the move. */
+  byKey: Map<string, RepertoireEntry>
+  busy: boolean
+  onMark: (action: MarkAction) => void
+}
+
+/** "1. e4" or "1... e5" for the move at this depth (depth 0 = ply 1). */
+function moveLabel(depth: number, san: string): string {
+  const number = Math.floor(depth / 2) + 1
+  return `${number}${depth % 2 === 0 ? '.' : '...'} ${san}`
+}
+
 function TreeNode({
   node,
   depth,
+  parentKey,
+  marks,
   defaultExpanded = false,
   showCpl,
   path,
@@ -211,6 +297,10 @@ function TreeNode({
 }: {
   node: OpeningTreeNode
   depth: number
+  /** The position before this node's move (the initial position at depth 0). */
+  parentKey: string
+  /** Null when no single colour is in view (or the repertoire is loading). */
+  marks: TreeMarks | null
   defaultExpanded?: boolean
   showCpl: boolean
   /** The selected path when this node is on it (path[depth] is this node). */
@@ -227,11 +317,22 @@ function TreeNode({
   // (user_move_count > 0) AND (b) we're filtered to one colour so the user's
   // role at each depth is unambiguous.
   const hasCpl = showCpl && node.user_move_count > 0
+  // With one colour in view, the moves at even depths are White's: the
+  // player's own moves are those of the colour in view.
+  const userMove = marks !== null && (depth % 2 === 0) === (marks.color === 'white')
+  const entry = marks && userMove ? marks.byKey.get(parentKey) : undefined
+  const isMine = entry !== undefined && entry.after_fen_key === node.fen_key
+  const leaves = entry !== undefined && !isMine
+  const label = moveLabel(depth, node.san)
 
   // Each level is indented one step from its parent (the children render
-  // inside this box): 12 px below 640, 20 px from there.
+  // inside this box): 12 px below 640, 20 px from there. The row's grid
+  // follows the width of the row itself (its own container), without the
+  // repertoire button beside it.
   return (
-    <div className={`@container ${depth > 0 ? 'pl-3 sm:pl-5' : ''}`}>
+    <div className={depth > 0 ? 'pl-3 sm:pl-5' : ''}>
+      <div className="flex items-stretch gap-1">
+      <div className="@container min-w-0 flex-1">
       <button
         onClick={() => {
           // Select the node (board + link to its games) and open or close
@@ -239,7 +340,7 @@ function TreeNode({
           if (hasChildren) setOpen((o) => (selected ? !o : true))
           onSelect(selected ? null : node.fen_key)
         }}
-        className={`${TREE_ROW_CLASS} ${selected ? 'border-indigo-500' : ''}`}
+        className={`${TREE_ROW_CLASS} h-full ${selected ? 'border-indigo-500' : ''}`}
         style={{
           background: 'var(--bg-card)',
           borderColor: selected ? '#6366f1' : 'var(--border)',
@@ -250,8 +351,24 @@ function TreeNode({
         <span className="[grid-area:caret] text-center" style={{ color: 'var(--text-muted)' }} aria-hidden>
           {hasChildren ? (open ? '▾' : '▸') : '·'}
         </span>
-        <span className="[grid-area:san] font-mono" style={{ color: 'var(--text-primary)' }}>
-          {node.san}
+        <span className="[grid-area:san]" style={{ color: 'var(--text-primary)' }}>
+          <span className="font-mono whitespace-nowrap">{node.san}</span>
+          {isMine && (
+            <span
+              className="ml-1.5 inline-block rounded border px-1 text-[11px] leading-4"
+              style={{ borderColor: 'var(--accent-bg)', color: 'var(--text-primary)' }}
+            >
+              <span aria-hidden>★ </span>your move
+            </span>
+          )}
+          {leaves && (
+            <span
+              className="ml-1.5 inline-block text-[11px] leading-4"
+              style={{ color: 'var(--warning)' }}
+            >
+              <span aria-hidden>↳ </span>leaves repertoire
+            </span>
+          )}
         </span>
         <span className="[grid-area:games] text-sm whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
           {node.visit_count} games
@@ -266,6 +383,40 @@ function TreeNode({
           {Math.round(node.score_rate * 100)}%
         </span>
       </button>
+      </div>
+      {marks && userMove ? (
+        <button
+          type="button"
+          aria-pressed={isMine}
+          aria-label={`${label}: your repertoire move`}
+          title={isMine
+            ? `${label} is your repertoire move here. Click to unmark it.`
+            : entry
+              ? `Make ${label} your repertoire move here, instead of ${entry.san}`
+              : `Mark ${label} as your repertoire move in this position`}
+          // Not `disabled` while a change is saved: that would drop the
+          // keyboard focus. A press then does nothing.
+          aria-disabled={marks.busy || undefined}
+          onClick={() => {
+            if (marks.busy) return
+            marks.onMark(isMine && entry
+              ? { kind: 'unset', entry, label }
+              : { kind: 'set', parentKey, san: node.san, label })
+          }}
+          className="w-9 shrink-0 rounded border text-base transition-colors hover:border-indigo-500 aria-disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
+          style={{
+            background: isMine ? 'var(--accent-bg)' : 'var(--bg-card)',
+            borderColor: isMine ? 'var(--accent-bg)' : 'var(--border)',
+            color: isMine ? 'var(--on-accent)' : 'var(--text-secondary)',
+          }}
+        >
+          <span aria-hidden>{isMine ? '★' : '☆'}</span>
+        </button>
+      ) : marks !== null && (
+        // Keeps the columns of the opponent's rows in line with the player's.
+        <span className="w-9 shrink-0" aria-hidden />
+      )}
+      </div>
       {selected && (
         <div
           className="flex flex-wrap items-start gap-4 rounded border px-3 py-3 mt-1 ml-3 sm:ml-5"
@@ -301,6 +452,8 @@ function TreeNode({
           key={child.fen_key}
           node={child}
           depth={depth + 1}
+          parentKey={node.fen_key}
+          marks={marks}
           showCpl={showCpl}
           path={onPath && path[depth + 1] === child.fen_key ? path : null}
           onSelect={onSelect}

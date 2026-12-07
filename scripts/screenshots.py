@@ -99,7 +99,8 @@ Nothing real is touched:
   ``steps`` (see ``STEPS_HELP``) before the picture; the report lists every
   step and whether it worked, and a shot whose steps did not finish is
   rejected. These steps write to the database copy (a started set stays
-  started for the following widths), never to the original.
+  started for the following widths, a repertoire move played on the board
+  stays in the copy's repertoire), never to the original.
 
 Not photographed: ``/`` (redirects to the dashboard of the stored player)
 and ``/players/:id/opening-stats`` (an old address that redirects to the
@@ -202,6 +203,7 @@ PAGES: tuple[Page, ...] = (
          needs_game=True, fold=True),
     Page("openings-list", "/players/{player}/openings?view=list", "Openings"),
     Page("openings-tree", "/players/{player}/openings?view=tree", "Openings"),
+    Page("openings-repertoire", "/players/{player}/openings?view=repertoire", "Openings"),
     Page("phases", "/players/{player}/phases", "Phase Performance"),
     Page("time-pressure", "/players/{player}/time", "Time Pressure"),
     Page("accuracy", "/players/{player}/accuracy", "Accuracy Trend"),
@@ -251,6 +253,29 @@ PAGES: tuple[Page, ...] = (
         {"click": "main button[aria-expanded='false']"},
         {"click": "main button[aria-expanded='false']"},
     )),
+    # The repertoire (Openings, ?view=repertoire). First a move marked in the
+    # tree with its star button (on an empty repertoire this makes one: White's
+    # first move; at each further width the next unmarked move replaces it), so
+    # the states after it have an entry on any copy. Then a position's details
+    # open, Black's lines, a line on its board, and a move of yours on the
+    # board where another one is set (the question whether to replace it; with
+    # no move set there the move is added instead). The tree with Black's
+    # marks. Repertoire changes write to the copy only.
+    Page("state-openings-tree-mark", "/players/{player}/openings?view=tree", "Openings", steps=(
+        {"click": "main button[aria-pressed='false']", "text": ["your repertoire move"],
+         "after": 1500},
+    )),
+    Page("state-repertoire-open", "/players/{player}/openings?view=repertoire", "Openings",
+         steps=({"click": "main button[aria-expanded='false']", "text": ["Details"],
+                 "optional": True},)),
+    Page("state-repertoire-black", "/players/{player}/openings?view=repertoire&color=black",
+         "Openings"),
+    Page("state-repertoire-line",
+         "/players/{player}/openings?view=repertoire&line=e2e4,e7e5,g1f3,b8c6", "Openings"),
+    Page("state-repertoire-replace", "/players/{player}/openings?view=repertoire", "Openings",
+         steps=({"click_move": True},)),
+    Page("state-openings-tree-black", "/players/{player}/openings?view=tree&color=black",
+         "Openings"),
     Page("state-games-result-menu", "/players/{player}/games", "Games", steps=(
         {"click": "main button", "text": ["Result"]},
     )),
@@ -299,7 +324,8 @@ STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
   {"type": CSS, "value": "..", "submit": bool, ...}: type the value into that input (and
       submit its form, as Enter does);
   {"click_move": true}: click pieces until one shows legal targets (GameReview's
-      click-to-move marks), then the first target: opens a variation;
+      click-to-move marks, also on the repertoire's board), then the first target:
+      opens a variation, or plays a move on the repertoire's board;
   "info": true: the step is for an InfoTip "i" button (other steps never take one);
   common keys: "optional" (a missing element is not a failure), "after" (ms to wait
       afterwards, default 500). A step waits up to 4 s for its element."""

@@ -654,7 +654,7 @@ async def test_step22_backfills_an_older_database(session: AsyncSession) -> None
         await conn.execute(text("DROP TABLE won_positions"))
         await conn.execute(text("ALTER TABLE game_moves DROP COLUMN hung_piece_loss"))
         await conn.execute(text("PRAGMA user_version = 21"))
-    assert await migrations.run_migrations(app_engine) == 22
+    assert await migrations.run_migrations(app_engine) == migrations.LATEST_VERSION
     assert {g: await _facts(g) for g in expected} == expected
     async with async_session() as s:
         assert await rec.get_recommendations(s, player.id) == recs_before

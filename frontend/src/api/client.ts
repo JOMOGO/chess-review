@@ -378,6 +378,49 @@ export function getOpeningTree(
   return request<{ nodes: OpeningTreeNode[] }>(`/players/${playerId}/insights/opening-tree${qs}`);
 }
 
+// Repertoire: the move you intend to play per position and colour (not
+// cached by the backend, so a change shows at once). With `report` (the
+// default) also what your games of that colour did at each position within
+// the range and tempo; `report: false` gives the entries only.
+export function getRepertoire(
+  playerId: string,
+  color: RepertoireColor,
+  opts: { range?: TimeRange; timeClass?: TimeClassFilter; report?: boolean } = {},
+) {
+  const qs = buildQs(
+    `color=${color}`,
+    rangeQs(opts.range),
+    timeClassQs(opts.timeClass),
+    opts.report === false ? 'report=false' : undefined,
+  );
+  return request<Repertoire>(`/players/${playerId}/repertoire${qs}`);
+}
+
+/** Set (or replace) the move you intend to play in a position. 422 when the
+ * move is not legal there or `color` is not to move. */
+export function setRepertoireMove(
+  playerId: string,
+  move: { color: RepertoireColor; fen_key: string; move_uci: string },
+) {
+  return request<{ entry: RepertoireEntry; replaced: { move_uci: string; san: string } | null }>(
+    `/players/${playerId}/repertoire/moves`,
+    { method: 'PUT', body: JSON.stringify(move) },
+  );
+}
+
+export function deleteRepertoireMove(playerId: string, entryId: string) {
+  return request<{ deleted: number }>(`/players/${playerId}/repertoire/moves/${entryId}`, {
+    method: 'DELETE',
+  });
+}
+
+/** Remove every move of one colour's repertoire. */
+export function clearRepertoire(playerId: string, color: RepertoireColor) {
+  return request<{ deleted: number }>(`/players/${playerId}/repertoire?color=${color}`, {
+    method: 'DELETE',
+  });
+}
+
 export function getPhasePerformance(
   playerId: string,
   range?: TimeRange,
@@ -1033,6 +1076,87 @@ export interface OpeningTreeNode {
   losses: number;
   score_rate: number;
   children: OpeningTreeNode[];
+}
+
+export type RepertoireColor = 'white' | 'black';
+
+/** Games and their results; `score_rate` is null without a decided game. */
+export interface RepertoireTally {
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  score_rate: number | null;
+}
+
+/** A game that left the repertoire: `ply` is the ply of the move played
+ * instead (the review opens on it). */
+export interface RepertoireGame {
+  game_id: string;
+  played_at: string;
+  opponent: string;
+  provider: Provider;
+  result: string;
+  ply: number;
+}
+
+export interface RepertoireAlternative extends RepertoireTally {
+  uci: string;
+  san: string;
+  /** Most recent first, at most five. */
+  recent: RepertoireGame[];
+}
+
+export interface RepertoirePositionReport {
+  /** Games in which you were to move here (followed + left). */
+  reached: number;
+  followed: RepertoireTally;
+  left: number;
+  alternatives: RepertoireAlternative[];
+}
+
+export interface RepertoireEntry {
+  id: string;
+  color: RepertoireColor;
+  /** The position before your move (FEN without the move counters). */
+  fen_key: string;
+  /** A full FEN of that position, to draw it. */
+  fen: string;
+  move_uci: string;
+  san: string;
+  /** The position after your move: the opening tree's node of that move. */
+  after_fen_key: string | null;
+  /** SAN moves from the start to this position; null when it does not
+   * connect to the start through your other entries. */
+  path: string[] | null;
+  /** The entry the line comes from (null for the first, or unconnected). */
+  parent: string | null;
+  /** The ply of your move (null when not connected). */
+  ply: number | null;
+  created_at: string;
+  updated_at: string;
+  /** Only when the report was asked for. */
+  report?: RepertoirePositionReport;
+}
+
+export interface RepertoireTotals {
+  /** Your games with this colour (with moves) in the range and tempo. */
+  games: number;
+  /** Games that reached a position of the repertoire. */
+  reached: number;
+  /** Of those, games that followed every repertoire move they met. */
+  followed: number;
+  /** Games that left it (each counted once, where it first left). */
+  left: number;
+  top_leaves: { fen_key: string; left: number; reached: number }[];
+}
+
+export interface Repertoire {
+  color: RepertoireColor;
+  report_max_ply: number;
+  /** Lines first (by ply), then entries that do not connect. */
+  entries: RepertoireEntry[];
+  totals: RepertoireTotals | null;
 }
 
 export interface PhasePerformance {

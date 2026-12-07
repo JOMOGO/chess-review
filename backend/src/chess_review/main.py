@@ -19,6 +19,7 @@ from chess_review.api.games import router as games_router
 from chess_review.api.insights import router as insights_router
 from chess_review.api.players import router as players_router
 from chess_review.api.practice import router as practice_router
+from chess_review.api.repertoire import router as repertoire_router
 from chess_review.api.settings import router as settings_router
 from chess_review.api.updates import router as updates_router
 from chess_review.config import settings
@@ -185,6 +186,7 @@ app.include_router(settings_router, prefix="/api")
 app.include_router(updates_router, prefix="/api")
 app.include_router(export_router, prefix="/api")
 app.include_router(practice_router, prefix="/api")
+app.include_router(repertoire_router, prefix="/api")
 
 
 @app.get("/api/health", response_model=HealthResponse)

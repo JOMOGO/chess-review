@@ -463,3 +463,21 @@ class PracticeDailyOutcomeRequest(BaseModel):
         if not 0 <= value <= 20:
             raise ValueError("tries must be between 0 and 20.")
         return value
+
+
+class RepertoireMoveRequest(BaseModel):
+    """``PUT /api/players/{id}/repertoire/moves``: the move the player
+    intends to play (UCI) in a position (a ``fen_key`` or a full FEN, with
+    ``color`` to move) when playing ``color``. Replaces the move stored for
+    that position and colour, if any."""
+
+    color: Literal["white", "black"]
+    fen_key: str
+    move_uci: str
+
+    @field_validator("fen_key", "move_uci")
+    @classmethod
+    def _bounded(cls, value: str) -> str:
+        if len(value) > 120:
+            raise ValueError("too long.")
+        return value

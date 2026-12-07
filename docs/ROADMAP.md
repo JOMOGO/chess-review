@@ -44,6 +44,9 @@ Shipped in v2.3.0. The app downloads the universal Stockfish 19 build (checked a
 ### A layout that follows the window ✓
 Shipped in v2.4.0. Every page works from 400 px wide, and data pages use a wide screen up to about 1800 px; the board grows with the window. Below 768 px the navigation folds into a menu. The window remembers its size and position.
 
+### Opening repertoire ✓
+The move you intend to play in each position, per colour (`repertoire_moves`, migration 23), set from the Move Tree or on a board in the new *Repertoire* view of the Openings page, also for moves never played. The view shows the lines from the start and, over every imported game, where the games followed the repertoire and where they left it: with which moves, their score beside the score of the intended move, and links to those games at that move. Positions match by `fen_key`, so transpositions count. The repertoire is the player's own data and survives re-analysis, resets and the removal of an account.
+
 ### Missed wins and hung pieces stored per game ✓
 The missed-wins and hung-piece recommendations no longer read every move and build a board per blunder on each request: the user's first won position per game (`won_positions`) and the material a blunder or miss left hanging (`game_moves.hung_piece_loss`) are stored where the game is classified, and migration 22 fills them for analysed games. The recommendations say exactly what they said before.
 
@@ -67,7 +70,11 @@ The missed-wins and hung-piece recommendations no longer read every move and bui
 
 ### Practice and progress
 - Progress over time: whether a weakness shrinks after practising it.
-- An opening repertoire: the moves you intend to play, and where your games left them.
+
+### Repertoire, left open
+- Importing and exporting a repertoire as PGN.
+- More than one intended move per position (a main move and an alternative).
+- A recommendation from the repertoire (for instance a position where the games leave it often and score worse), under the significance rules of the other recommendations.
 
 ### Engine and analysis
 - Recommendations on a large account: the first visit after a start still takes seconds. The largest part left is the tactic-blindspot item: for every opponent error it checks whether your reply position was forced and detects the motifs of the engine's line (`analytics/punishment.py`, shared with the Tactics page), cached only in memory. Estimated at about 15 s on a real account of 8,000 games (a multiplied copy shows only 2.5 s, because its copies share positions). Storing those motifs per game would freeze them at the eval used at classification, where today the deepest stored eval of the position is read. Phase weakness and opening leaks take about 1.5 s and 1 s more on such an account.

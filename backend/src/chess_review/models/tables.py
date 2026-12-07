@@ -474,6 +474,42 @@ class PracticeDailyNoSet(Base):
     )
 
 
+class RepertoireMove(Base):
+    """One move of the player's opening repertoire: the move the player
+    intends to play (``move_uci``, standard UCI) in a position (``fen_key``,
+    the position *before* the move, with the player to move) when playing
+    ``color`` ("white" or "black"). At most one per position and colour.
+
+    User-written data that belongs to the player (the person), not to any
+    game: only the repertoire endpoints (``api/repertoire.py``) write it.
+    Imports, analysis, re-analysis, resets by a migration and removing an
+    account leave it alone. Created by migration 23 on existing databases.
+    """
+
+    __tablename__ = "repertoire_moves"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_new_uuid)
+    player_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("players.id"), nullable=False
+    )
+    color: Mapped[str] = mapped_column(Text, nullable=False)
+    fen_key: Mapped[str] = mapped_column(Text, nullable=False)
+    move_uci: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    __table_args__ = (
+        Index(
+            "ux_repertoire_moves_player_color_fen", "player_id", "color", "fen_key",
+            unique=True,
+        ),
+    )
+
+
 class ImportJob(Base):
     __tablename__ = "import_jobs"
 

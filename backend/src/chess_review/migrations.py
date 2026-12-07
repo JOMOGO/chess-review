@@ -1527,6 +1527,48 @@ async def _step22_store_won_positions_and_hung_pieces(conn: AsyncConnection) -> 
     return f"{len(game_ids)} game(s): {won} won position(s), {hung} hung-piece value(s)"
 
 
+# --- step 23 -------------------------------------------------------------------
+
+# Same definition ``Base.metadata.create_all`` gives ``RepertoireMove``.
+_STEP23_TABLE = """
+CREATE TABLE IF NOT EXISTS repertoire_moves (
+    id CHAR(32) NOT NULL,
+    player_id CHAR(32) NOT NULL,
+    color TEXT NOT NULL,
+    fen_key TEXT NOT NULL,
+    move_uci TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
+    FOREIGN KEY(player_id) REFERENCES players (id)
+)
+"""
+_STEP23_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_repertoire_moves_player_color_fen "
+    "ON repertoire_moves (player_id, color, fen_key)"
+)
+# The repertoire report (analytics/repertoire.py) reads the user's moves at
+# the repertoire's positions through ix_game_moves_game_ply (per game, plies
+# up to a cap; EXPLAIN QUERY PLAN of the statement it sends). With an index
+# on game_moves(position_before_id) an equivalent query, timed on a copy with
+# 8,058 games, was no faster (0.14 s against 0.15 s), so it is not added.
+
+
+async def _step23_add_repertoire_moves_table(conn: AsyncConnection) -> str:
+    """Create ``repertoire_moves`` (the player's opening repertoire: one
+    intended move per position and colour) with its unique index. Like
+    steps 14, 16 and 17: the lifespan's ``create_all`` normally created it
+    already, and the step is a no-op then. Nothing is filled in: the
+    repertoire is written by the player only."""
+    existed = bool((await conn.execute(text("PRAGMA table_info(repertoire_moves)"))).all())
+    await conn.execute(text(_STEP23_TABLE))
+    await conn.execute(text(_STEP23_INDEX))
+    logger.info(
+        "Migration 23: repertoire_moves %s", "already present" if existed else "created",
+    )
+    return "table already present" if existed else "table created"
+
+
 MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (1, "reset-games-with-missing-evals", _step1_reset_games_with_missing_evals),
     (2, "fix-mate-sign-and-reclassify", _step2_fix_mate_sign_and_reclassify),
@@ -1550,6 +1592,7 @@ MIGRATIONS: list[tuple[int, str, MigrationStep]] = [
     (20, "add-player-accounts", _step20_add_player_accounts),
     (21, "lichess-opening-names", _step21_lichess_opening_names),
     (22, "store-won-positions-and-hung-pieces", _step22_store_won_positions_and_hung_pieces),
+    (23, "add-repertoire-moves-table", _step23_add_repertoire_moves_table),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

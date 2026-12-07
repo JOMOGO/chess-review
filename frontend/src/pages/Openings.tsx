@@ -9,21 +9,25 @@ import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import OpeningStats from './OpeningStats'
 import OpeningTree from './OpeningTree'
+import Repertoire from './Repertoire'
 
-type View = 'list' | 'tree'
+type View = 'list' | 'tree' | 'repertoire'
 
 /**
  * Umbrella page for openings analysis. Owns the page header and the shared
  * controls (time range, view tabs); delegates the actual content to either
- * the win-rate list (OpeningStats) or the move tree (OpeningTree).
+ * the win-rate list (OpeningStats), the move tree (OpeningTree) or the
+ * repertoire (Repertoire).
  *
- * The active tab is persisted to the URL via ?view=list|tree so the back
- * button works and links are shareable.
+ * The active tab is persisted to the URL via ?view=list|tree|repertoire so
+ * the back button works and links are shareable. The tree and the
+ * repertoire share ?color=.
  */
 export default function Openings() {
   const { id } = useParams<{ id: string }>()
   const [params, setParams] = useSearchParams()
-  const view: View = params.get('view') === 'tree' ? 'tree' : 'list'
+  const rawView = params.get('view')
+  const view: View = rawView === 'tree' || rawView === 'repertoire' ? rawView : 'list'
   const setView = (v: View) => {
     const next = new URLSearchParams(params)
     next.set('view', v)
@@ -45,7 +49,9 @@ export default function Openings() {
       <p className="mb-4 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
         {view === 'list'
           ? 'Performance by named opening. Click a row to see those games.'
-          : "Every move you've reached in the opening, stacked by shared lines. Click a node to expand."}
+          : view === 'tree'
+            ? "Every move you've reached in the opening, stacked by shared lines. Click a node to expand."
+            : 'The moves you intend to play, and where your games left them.'}
       </p>
 
       <div className="filter-row mb-5">
@@ -76,8 +82,10 @@ export default function Openings() {
 
       {view === 'list' ? (
         <OpeningStats playerId={id} range={range} timeClass={timeClass} />
-      ) : (
+      ) : view === 'tree' ? (
         <OpeningTree playerId={id} range={range} timeClass={timeClass} />
+      ) : (
+        <Repertoire playerId={id} range={range} timeClass={timeClass} onShowTree={() => setView('tree')} />
       )}
     </div>
   )
@@ -93,6 +101,7 @@ function ViewTabs({ value, onChange }: { value: View; onChange: (v: View) => voi
       options={[
         { value: 'list', label: 'Win Rates', title: 'List by named opening' },
         { value: 'tree', label: 'Move Tree', title: 'Tree of shared lines' },
+        { value: 'repertoire', label: 'Repertoire', title: 'The moves you intend to play' },
       ]}
     />
   )
