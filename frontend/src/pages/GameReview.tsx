@@ -24,6 +24,7 @@ import { CLASS_DESCRIPTIONS, CLASS_ICONS, CLASS_ORDER } from '../lib/classificat
 import { boardColor, classChartColor, classColor, type BoardColor } from '../lib/palette'
 import { resultPhrase, formatDate } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
+import { BackIcon } from '../lib/icons'
 
 const PHASE_COLORS: Record<string, string> = {
   opening: '#3b82f6',
@@ -578,8 +579,9 @@ export default function GameReview() {
         <p className="text-sm mb-4" style={{ color: 'var(--text-secondary)' }}>
           There is no game with this address in the local database.
         </p>
-        <Link to={backFrom ?? '/'} className="text-sm text-indigo-400 hover:text-indigo-300">
-          ← Back
+        <Link to={backFrom ?? '/'} className="text-sm text-indigo-400 hover:text-indigo-300 inline-flex items-center gap-1">
+          <BackIcon aria-hidden className="size-4 shrink-0" />
+          Back
         </Link>
       </div>
     )
@@ -689,7 +691,8 @@ export default function GameReview() {
             className="inline-flex items-center gap-1 hover:text-indigo-400 transition-colors whitespace-nowrap"
             style={{ color: 'var(--text-secondary)' }}
           >
-            ← Back
+            <BackIcon aria-hidden className="size-4 shrink-0" />
+            Back
           </Link>
         ) : (
           <button
@@ -697,7 +700,8 @@ export default function GameReview() {
             className="inline-flex items-center gap-1 hover:text-indigo-400 transition-colors whitespace-nowrap"
             style={{ color: 'var(--text-secondary)' }}
           >
-            ← Back
+            <BackIcon aria-hidden className="size-4 shrink-0" />
+            Back
           </button>
         )}
         <span style={{ color: 'var(--text-muted)' }}>&middot;</span>

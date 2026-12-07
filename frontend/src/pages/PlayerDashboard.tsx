@@ -1,7 +1,8 @@
 import { useEffect, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { BookOpen, Clock, Crown, Dumbbell, Flag, Hourglass, List, Sparkles, Target, Trophy, Zap, type LucideIcon } from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
+import { PLACE_ICON } from '../lib/icons'
 import {
   listGames, startImport, isApiError,
   getAccuracyTrend, saveBookmarkedPgn, getPracticeDaily, startPracticeDaily,
@@ -303,7 +304,7 @@ export default function PlayerDashboard() {
         }}
       >
         <div className="flex items-center gap-3">
-          <Sparkles className="w-6 h-6 text-indigo-400" strokeWidth={1.75} />
+          <PLACE_ICON.recommendations className="w-6 h-6 text-indigo-400" strokeWidth={1.75} aria-hidden />
           <div>
             <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
               What should you train?
@@ -318,15 +319,15 @@ export default function PlayerDashboard() {
       <PracticeCard playerId={id!} />
 
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-8">
-        <NavCard to={`/players/${id}/games`} Icon={List} label="Games" desc={`${totalGames} games`} />
-        <NavCard to={`/players/${id}/accuracy`} Icon={Target} label="Accuracy" desc="Trend over time" />
-        <NavCard to={`/players/${id}/openings`} Icon={BookOpen} label="Openings" desc="Win rates & move tree" />
-        <NavCard to={`/players/${id}/phases`} Icon={Hourglass} label="Phases" desc="Opening / Middle / End" />
-        <NavCard to={`/players/${id}/time`} Icon={Clock} label="Time Pressure" desc="CPL vs clock" />
-        <NavCard to={`/players/${id}/ratings`} Icon={Trophy} label="By Rating" desc="vs opponent strength" />
-        <NavCard to={`/players/${id}/tactics`} Icon={Zap} label="Tactics" desc="Forks, pins, missed mates" />
-        <NavCard to={`/players/${id}/endgames`} Icon={Crown} label="Endgames" desc="Conversion of won endgames" />
-        <NavCard to={`/players/${id}/endings`} Icon={Flag} label="Game Endings" desc="On time, resigned, drawn" />
+        <NavCard to={`/players/${id}/games`} Icon={PLACE_ICON.games} label="Games" desc={`${totalGames} games`} />
+        <NavCard to={`/players/${id}/accuracy`} Icon={PLACE_ICON.accuracy} label="Accuracy" desc="Trend over time" />
+        <NavCard to={`/players/${id}/openings`} Icon={PLACE_ICON.openings} label="Openings" desc="Win rates & move tree" />
+        <NavCard to={`/players/${id}/phases`} Icon={PLACE_ICON.phases} label="Phases" desc="Opening / Middle / End" />
+        <NavCard to={`/players/${id}/time`} Icon={PLACE_ICON.time} label="Time Pressure" desc="CPL vs clock" />
+        <NavCard to={`/players/${id}/ratings`} Icon={PLACE_ICON.ratings} label="By Rating" desc="vs opponent strength" />
+        <NavCard to={`/players/${id}/tactics`} Icon={PLACE_ICON.tactics} label="Tactics" desc="Forks, pins, missed mates" />
+        <NavCard to={`/players/${id}/endgames`} Icon={PLACE_ICON.endgames} label="Endgames" desc="Conversion of won endgames" />
+        <NavCard to={`/players/${id}/endings`} Icon={PLACE_ICON.endings} label="Game Endings" desc="On time, resigned, drawn" />
       </div>
 
       {bookmarkedQuery.isError ? (
@@ -473,7 +474,7 @@ function NavCard({ to, Icon, label, desc }: { to: string; Icon: LucideIcon; labe
       className="min-w-0 rounded-lg p-3 sm:p-4 border hover:border-indigo-500 transition-colors group"
       style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}
     >
-      <Icon className="w-6 h-6 mb-1 text-indigo-400 group-hover:scale-110 transition-transform" strokeWidth={1.75} />
+      <Icon className="w-6 h-6 mb-1 text-indigo-400 group-hover:scale-110 transition-transform" strokeWidth={1.75} aria-hidden />
       <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>{label}</p>
       <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>{desc}</p>
     </Link>
@@ -531,7 +532,7 @@ function PracticeCard({ playerId }: { playerId: string }) {
       aria-labelledby="practice-card-heading"
     >
       <div className="flex items-center gap-3 flex-wrap">
-        <Dumbbell className="w-6 h-6 text-indigo-400 shrink-0" strokeWidth={1.75} aria-hidden />
+        <PLACE_ICON.practice className="w-6 h-6 text-indigo-400 shrink-0" strokeWidth={1.75} aria-hidden />
         <div className="flex-1 min-w-[14rem]">
           <h2 id="practice-card-heading" className="font-semibold" style={{ color: 'var(--text-primary)' }}>
             Practice your own mistakes

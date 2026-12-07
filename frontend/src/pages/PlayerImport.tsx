@@ -11,6 +11,7 @@ import {
   isProvider, otherProvider, playerProviders, providerName, providersName, PROVIDERS,
 } from '../lib/provider'
 import { formatDate } from '../lib/format'
+import { BackIcon } from '../lib/icons'
 import SegmentedControl from '../components/SegmentedControl'
 import QueryError from '../components/QueryError'
 
@@ -199,10 +200,11 @@ export default function PlayerImport() {
       {current && (
         <Link
           to={`/players/${current.id}`}
-          className="mt-6 text-sm hover:text-indigo-400"
+          className="mt-6 text-sm hover:text-indigo-400 inline-flex items-center gap-1"
           style={{ color: 'var(--text-secondary)' }}
         >
-          ← Back to {current.username}
+          <BackIcon aria-hidden className="size-4 shrink-0" />
+          Back to {current.username}
         </Link>
       )}
 

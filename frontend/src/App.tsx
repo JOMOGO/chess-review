@@ -33,6 +33,8 @@ import { useTheme } from './lib/useTheme'
 import { playerProviders, providersName } from './lib/provider'
 import { PageWidthContext, pageFrameClass } from './lib/pageWidth'
 import type { PageWidth } from './lib/pageWidth'
+import { Activity, ChevronDown, Menu as MenuIcon, Moon, Sun } from 'lucide-react'
+import { PLACE_ICON } from './lib/icons'
 
 // Module-level so React StrictMode's double mount can't send two requests.
 let autoImportInFlight = false
@@ -260,7 +262,8 @@ function NavMenu({ version, ready }: { version: string | undefined; ready: boole
     }
   }, [open])
 
-  const item = 'block px-3 py-2 rounded-md text-sm hover:bg-raised'
+  const item = 'flex items-center gap-2 px-3 py-2 rounded-md text-sm hover:bg-raised'
+  const icon = 'size-4 shrink-0'
   return (
     <div className="md:hidden">
       <button
@@ -272,7 +275,9 @@ function NavMenu({ version, ready }: { version: string | undefined; ready: boole
         className="h-8 px-2.5 rounded-lg flex items-center gap-1.5 border text-sm transition-colors"
         style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }}
       >
-        Menu <span aria-hidden className="text-xs">{open ? '▴' : '▾'}</span>
+        <MenuIcon aria-hidden className="size-4 shrink-0" />
+        Menu
+        <ChevronDown aria-hidden className={`size-3.5 shrink-0 ${open ? 'rotate-180' : ''}`} />
       </button>
       <div
         ref={panelRef}
@@ -287,15 +292,19 @@ function NavMenu({ version, ready }: { version: string | undefined; ready: boole
       >
         {saved && (
           <Link to={`/players/${saved.id}`} className={item} style={{ color: 'var(--text-primary)' }}>
-            {saved.username}{' '}
-            <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              <span className="sr-only">on </span>{sources}
+            <PLACE_ICON.dashboard aria-hidden className={icon} />
+            <span className="min-w-0">
+              {saved.username}{' '}
+              <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                <span className="sr-only">on </span>{sources}
+              </span>
             </span>
           </Link>
         )}
         {saved && pathname !== '/import' && (
           <Link to="/import" className={item} style={{ color: 'var(--text-secondary)' }}
             title="Import or open another player">
+            <PLACE_ICON.players aria-hidden className={icon} />
             Switch player
           </Link>
         )}
@@ -303,6 +312,7 @@ function NavMenu({ version, ready }: { version: string | undefined; ready: boole
           <Link to="/settings" className={item}
             aria-current={pathname === '/settings' ? 'page' : undefined}
             style={{ color: pathname === '/settings' ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
+            <PLACE_ICON.settings aria-hidden className={icon} />
             Settings
           </Link>
         )}
@@ -345,6 +355,7 @@ function PlayerNav({ ready }: { ready: boolean }) {
     <span className="flex items-center gap-3 text-sm">
       <Link to={`/players/${saved.id}`} style={{ color: 'var(--text-secondary)' }}
         className="hover:opacity-80 inline-flex items-baseline gap-1.5">
+        <PLACE_ICON.dashboard aria-hidden className="size-4 shrink-0 self-center" />
         {saved.username}
         <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
           <span className="sr-only">on </span>{sources}
@@ -352,8 +363,9 @@ function PlayerNav({ ready }: { ready: boolean }) {
       </Link>
       {pathname !== '/import' && (
         <Link to="/import" style={{ color: 'var(--text-muted)' }}
-          className="text-xs hover:text-indigo-400"
+          className="text-xs hover:text-indigo-400 inline-flex items-center gap-1"
           title="Import or open another player">
+          <PLACE_ICON.players aria-hidden className="size-3.5 shrink-0" />
           Switch player
         </Link>
       )}
@@ -367,9 +379,10 @@ function SettingsLink() {
     <Link
       to="/settings"
       aria-current={pathname === '/settings' ? 'page' : undefined}
-      className="text-xs hover:text-indigo-400"
+      className="text-xs hover:text-indigo-400 inline-flex items-center gap-1"
       style={{ color: pathname === '/settings' ? 'var(--text-primary)' : 'var(--text-muted)' }}
     >
+      <PLACE_ICON.settings aria-hidden className="size-3.5 shrink-0" />
       Settings
     </Link>
   )
@@ -391,7 +404,9 @@ function ThemeToggle() {
       }}
       title={label}
     >
-      <span aria-hidden>{theme === 'dark' ? '☀' : '☽'}</span>
+      {theme === 'dark'
+        ? <Sun aria-hidden className="size-4" />
+        : <Moon aria-hidden className="size-4" />}
     </button>
   )
 }
@@ -417,7 +432,7 @@ function ToastToggle() {
       style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }}
       title="Show analysis progress"
     >
-      <span aria-hidden>♛</span>
+      <Activity aria-hidden className="size-4" />
       <span aria-hidden className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-indigo-500 rounded-full animate-pulse" />
     </button>
   )
