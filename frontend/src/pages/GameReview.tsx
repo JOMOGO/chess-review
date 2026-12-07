@@ -1336,7 +1336,7 @@ function VariationBar({ variation, onJump, onReturn }: {
         <button
           type="button"
           onClick={onReturn}
-          className="text-[11px] px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white transition-colors"
+          className="btn-primary btn-sm"
         >
           <span aria-hidden>↩</span> Return to game
         </button>
@@ -1357,7 +1357,11 @@ function VariationBar({ variation, onJump, onReturn }: {
               style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             >
               {(isWhite || j === 0) && (
-                <span style={{ color: 'var(--text-muted)' }}>{num}.{isWhite ? '' : '..'} </span>
+                // On the active move's indigo tint the muted colour drops below
+                // 4.5:1 (4.10:1 on a card); the secondary one keeps it.
+                <span style={{ color: active ? 'var(--text-secondary)' : 'var(--text-muted)' }}>
+                  {num}.{isWhite ? '' : '..'}{' '}
+                </span>
               )}
               {vm.san}
             </button>

@@ -47,15 +47,14 @@ export default class ErrorBoundary extends Component<
         <div className="flex gap-2 mt-4">
           <button
             onClick={() => this.setState({ error: null })}
-            className="px-3 py-1.5 border rounded text-sm hover:border-indigo-500 transition-colors"
-            style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }}
+            className="btn-secondary"
           >
             ↻ Try again
           </button>
           <Link
             to={this.props.dashboardHref}
             onClick={() => this.setState({ error: null })}
-            className="px-3 py-1.5 bg-indigo-600 text-white rounded text-sm hover:bg-indigo-700"
+            className="btn-primary"
           >
             Back to the dashboard
           </Link>

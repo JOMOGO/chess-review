@@ -15,7 +15,7 @@ export default function NotFound() {
       </p>
       <Link
         to={saved ? `/players/${saved.id}` : '/'}
-        className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm hover:bg-indigo-700"
+        className="btn-primary"
       >
         {saved ? 'Back to the dashboard' : 'Go to the start page'}
       </Link>

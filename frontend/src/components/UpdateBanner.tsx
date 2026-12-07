@@ -100,7 +100,7 @@ export default function UpdateBanner() {
         <div className="flex items-center gap-2">
           <button
             onClick={update}
-            className="px-2.5 py-1 rounded text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white"
+            className="btn-primary btn-sm"
           >
             {data.can_self_install ? 'Update now' : 'Download'}
           </button>

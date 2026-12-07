@@ -230,8 +230,7 @@ export default function PlayerDashboard() {
                 type="button"
                 onClick={() => forceImportMutation.mutate()}
                 disabled={forceImportMutation.isPending || anyImportRunning}
-                className="px-4 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-medium
-                           hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="btn-primary"
               >
                 {forceImportMutation.isPending ? 'Starting…' : `↓ Download games from ${source}`}
               </button>
@@ -510,15 +509,15 @@ function PracticeCard({ playerId }: { playerId: string }) {
   if (d) {
     if (d.started && allDone) {
       status = <>Today&apos;s set is done: {d.first_try} of {n} right at once.</>
-      action = <Link to={todayHref} className={CARD_BUTTON} style={CARD_BUTTON_STYLE}>See today&apos;s result</Link>
+      action = <Link to={todayHref} className="btn-secondary">See today&apos;s result</Link>
     } else if (d.started) {
       status = <>{d.done} of {n} done today.</>
-      action = <Link to={todayHref} className={CARD_PRIMARY} style={CARD_PRIMARY_STYLE}>Continue today&apos;s {n === 10 ? '10' : n}</Link>
+      action = <Link to={todayHref} className="btn-primary">Continue today&apos;s {n === 10 ? '10' : n}</Link>
     } else if (n > 0) {
       status = <>{n === 10 ? 'Ten positions' : `${n} position${n === 1 ? '' : 's'}`} ready for today.</>
       action = (
         <button type="button" onClick={() => start.mutate()} disabled={start.isPending}
-          className={CARD_PRIMARY} style={CARD_PRIMARY_STYLE}>
+          className="btn-primary">
           {start.isPending ? 'Picking positions…' : `Start today's ${n === 10 ? '10' : n}`}
         </button>
       )
@@ -568,8 +567,3 @@ function PracticeCard({ playerId }: { playerId: string }) {
     </section>
   )
 }
-
-const CARD_PRIMARY = 'px-4 py-1.5 rounded text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-50'
-const CARD_PRIMARY_STYLE = { background: 'var(--accent-bg)', color: 'var(--on-accent)' }
-const CARD_BUTTON = 'px-3 py-1.5 rounded border text-sm transition-colors hover:border-indigo-500'
-const CARD_BUTTON_STYLE = { borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }

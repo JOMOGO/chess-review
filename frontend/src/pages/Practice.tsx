@@ -79,10 +79,10 @@ const MATE_SCALE_CP = 5000
 
 const FOCUS =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]'
-const BUTTON = `px-3 py-1.5 rounded border text-sm transition-colors hover:border-indigo-500 disabled:opacity-50 disabled:hover:border-[var(--border)] ${FOCUS}`
-const BUTTON_STYLE = { borderColor: 'var(--border)', color: 'var(--text-secondary)', background: 'var(--bg-card)' }
-const PRIMARY = `px-4 py-1.5 rounded text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-50 ${FOCUS}`
-const PRIMARY_STYLE = { background: 'var(--accent-bg)', color: 'var(--on-accent)' }
+// The shared button styles of index.css: the page's main action, and the
+// buttons beside and around it (same height, so a row lines up).
+const BUTTON = 'btn-secondary'
+const PRIMARY = 'btn-primary'
 const CARD_STYLE = { background: 'var(--bg-card)', borderColor: 'var(--border)' }
 // The width of the board's column in a puzzle: its grid column, at most 80%
 // of the window height, rounded down to whole multiples of 8 px. A browser
@@ -586,7 +586,7 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
             You have practised every position and none is due again yet.
           </p>
           <button type="button" onClick={() => query.refetch()} disabled={query.isFetching}
-            className={`${BUTTON} mt-3`} style={BUTTON_STYLE}>
+            className={`${BUTTON} mt-3`}>
             {query.isFetching ? 'Checking…' : 'Check again'}
           </button>
         </div>
@@ -618,7 +618,7 @@ function DailyPractice({ playerId, announce }: { playerId: string; announce: (te
             restart the app.
           </p>
           <button type="button" onClick={() => start.mutate()} disabled={start.isPending}
-            className={PRIMARY} style={PRIMARY_STYLE}>
+            className={PRIMARY}>
             {start.isPending ? 'Picking positions…' : `Start today's ${available === daily.size ? '10' : available}`}
           </button>
           {start.isError && (
@@ -935,7 +935,7 @@ function DailySummary({
                       </span>
                     </span>
                     <span className="flex items-center gap-3 ml-auto">
-                      <button type="button" onClick={() => onReplay(it)} className={BUTTON} style={BUTTON_STYLE}>
+                      <button type="button" onClick={() => onReplay(it)} className={BUTTON}>
                         Try again
                       </button>
                       <Link
@@ -954,7 +954,7 @@ function DailySummary({
         )}
 
         {onPrevious && (
-          <button type="button" onClick={onPrevious} className={BUTTON} style={BUTTON_STYLE}
+          <button type="button" onClick={onPrevious} className={BUTTON}
             title="Look back at the positions of today's set, from the last one; they are only shown, nothing is saved">
             ← Look back at the positions
           </button>
@@ -1175,11 +1175,11 @@ function PracticeSession({
           </p>
         )}
         <div className="flex items-center gap-2 flex-wrap mt-3">
-          <button type="button" onClick={loadMore} disabled={loadingMore} className={BUTTON} style={BUTTON_STYLE}>
+          <button type="button" onClick={loadMore} disabled={loadingMore} className={BUTTON}>
             {loadingMore ? 'Checking…' : queue.due === 0 ? 'Check again' : 'Load them'}
           </button>
           {onPrevious && (
-            <button type="button" onClick={onPrevious} className={BUTTON} style={BUTTON_STYLE}
+            <button type="button" onClick={onPrevious} className={BUTTON}
               title="Look back at the last position of this session; it is only shown, nothing is saved">
               ← Previous position
             </button>
@@ -1632,7 +1632,7 @@ function Puzzle({
       className={quiet
         ? `px-2 py-1.5 rounded text-sm underline-offset-2 hover:underline disabled:opacity-50 disabled:hover:no-underline ${FOCUS}`
         : BUTTON}
-      style={quiet ? { color: 'var(--text-secondary)' } : BUTTON_STYLE}
+      style={quiet ? { color: 'var(--text-secondary)' } : undefined}
       title={onPrevious
         ? 'Look back at the previous position; it is only shown, nothing is saved (shortcut: P)'
         : 'This is the first position'}
@@ -1778,7 +1778,6 @@ function Puzzle({
               aria-label="Previous move of the line"
               title="Previous move of the line"
               className={BUTTON}
-              style={BUTTON_STYLE}
             >
               <span aria-hidden>◀</span>
             </button>
@@ -1792,7 +1791,6 @@ function Puzzle({
               aria-label="Next move of the line"
               title="Next move of the line"
               className={BUTTON}
-              style={BUTTON_STYLE}
             >
               <span aria-hidden>▶</span>
             </button>
@@ -1890,7 +1888,7 @@ function Puzzle({
             <div className="flex items-center gap-2 flex-wrap">
               {previousButton(false)}
               <button ref={nextRef} type="button" onClick={onNext} aria-keyshortcuts="N"
-                title={`${nextLabel} (shortcut: N)`} className={PRIMARY} style={PRIMARY_STYLE}>
+                title={`${nextLabel} (shortcut: N)`} className={PRIMARY}>
                 {nextLabel}
               </button>
               {currentButton}
@@ -1951,7 +1949,7 @@ function Puzzle({
                 aria-disabled={hintUsed ? true : undefined}
                 aria-keyshortcuts="H"
                 className={`${BUTTON} aria-disabled:cursor-default aria-disabled:hover:border-[var(--border)]`}
-                style={hintUsed ? { ...BUTTON_STYLE, color: 'var(--text-muted)' } : BUTTON_STYLE}
+                style={hintUsed ? { color: 'var(--text-muted)' } : undefined}
                 title={hintUsed
                   ? 'The hint is on the board: the piece to move is highlighted'
                   : 'Highlights the piece that has to move; the attempt is saved as one with a hint (shortcut: H)'}
@@ -1965,7 +1963,6 @@ function Puzzle({
                 disabled={!playable || skipBusy}
                 aria-keyshortcuts="S"
                 className={BUTTON}
-                style={BUTTON_STYLE}
                 title="Gives up on this position: it counts as not solved (shortcut: S)"
               >
                 Show solution
@@ -2051,8 +2048,7 @@ function Puzzle({
                       }}
                     />
                     <button type="submit" aria-disabled={!playable ? true : undefined}
-                      className={`${BUTTON} aria-disabled:opacity-50 aria-disabled:hover:border-[var(--border)]`}
-                      style={BUTTON_STYLE}>
+                      className={`${BUTTON} aria-disabled:opacity-50 aria-disabled:hover:border-[var(--border)]`}>
                       Play
                     </button>
                   </div>
@@ -2116,7 +2112,6 @@ function Puzzle({
                 aria-keyshortcuts="N"
                 title={`${nextLabel} (shortcut: N)`}
                 className={PRIMARY}
-                style={PRIMARY_STYLE}
               >
                 {nextLabel}
               </button>

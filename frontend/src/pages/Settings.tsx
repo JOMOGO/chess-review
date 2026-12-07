@@ -175,8 +175,8 @@ const inputStyle = {
 const outlineButton = `px-3 py-1 border border-gray-600 rounded text-xs text-gray-300
   hover:border-indigo-500 hover:text-white disabled:opacity-40 transition-colors whitespace-nowrap`
 
-const primaryButton = `px-4 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-medium
-  hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed`
+// The main action of a card (index.css); at most one per card.
+const primaryButton = 'btn-primary'
 
 // --- analysis quality ---------------------------------------------------------------------------
 
@@ -1113,7 +1113,8 @@ function LinkAccount({ player, provider, onStart, onDone }: {
           type="button"
           onClick={() => void submit()}
           disabled={!username.trim() || pending}
-          className={primaryButton}
+          // Not the primary: the Games card's main action is the re-analysis.
+          className="btn-secondary"
         >
           {pending ? `Checking ${site}…` : 'Link and import'}
         </button>
