@@ -53,8 +53,11 @@ The missed-wins and hung-piece recommendations no longer read every move and bui
 ### Practice progress over time ✓
 On the Practice page a motif or phase of *Your progress* opens over time: the attempts at it per calendar week or month (right with the first move, and the others), beside how often that error happened in your analysed games per period (for a phase your mistakes, blunders and misses in it per 100 of your moves in it; for a motif your errors tagged with it per 100 games, as the analysis marks no chances you took), with a mark at the period of the first attempt. Below that the rate in games played before and since the first attempt: "before" covers as many days as have passed since, at least four weeks, from the first analysed game at the earliest. It describes, it does not test: with fewer than 20 games on either side it shows only the counts, and it never says that practice caused a change. Groups follow the current analysis of the practised move (read at request time, nothing new stored).
 
+### Looks: surfaces, the main action, icons, loading placeholders ✓
+Not yet in a release. In the dark theme the page is darker and a card lighter than it, with blocks and hovered rows inside a card lighter again (`bg-page`, `bg-card`, `bg-raised`); the light theme is as it was. The main action of a screen, panel or dialog has one style (`btn-primary`, at most one per screen), with `btn-secondary` for an action beside it. The navigation bar, its menu and the back links carry icons beside their text, the same icon for the same place as on the dashboard (`lib/icons.ts`). While a page loads it shows placeholders in the shape of its content (`components/Skeleton.tsx`) under its real title and filters, so the page does not jump when the numbers arrive.
+
 ### Seeing the pages before a release ✓
-`scripts/screenshots.py` photographs every page at any set of widths, in both themes and in states other than the default, on a copy of a database. `CHESS_REVIEW_DATA_DIR` moves all app data for a trial run. A test with a real browser cache checks that the new interface shows after an update.
+`scripts/screenshots.py` photographs every page at any set of widths, in both themes and in states other than the default, on a copy of a database; `--loading` photographs the loading state of every page. `CHESS_REVIEW_DATA_DIR` moves all app data for a trial run. A test with a real browser cache checks that the new interface shows after an update.
 
 ### Backend test suite ✓
 `backend/tests/` covers the analytics, the recommendation detectors and their evidence, the migrations, the import and analysis pipeline (without network or Stockfish) and the API errors; CI runs it on every push.
@@ -66,10 +69,10 @@ On the Practice page a motif or phase of *Your progress* opens over time: the at
 - On a narrow window the move list of the game review sits below the cards; moving it up needs more than a CSS reorder to keep the tab order right.
 - Openings list on a very wide screen: a wide gap between the name and the figures.
 
-### Looks (not layout)
-- More contrast between a card and the page in the dark theme.
-- One style for the main action of a screen.
-- Icons in the navigation; loading placeholders in the shape of the content.
+### Looks, left open
+- A page's icon in its heading: three headings carry a typed chess glyph today, so one icon per page there means replacing those.
+- The outlined buttons that are the only action of their panel (retry, Start full import, the repertoire's Replace / Keep question) are not yet `btn-secondary`; only buttons beside a main action were brought to one size.
+- The filter popover of the game list has the same tone as the card it opens over, and stands apart only by its border and shadow.
 
 ### Practice and progress
 - Keep a practised move's motif and phase with the attempt (a migration), so a re-classification no longer moves an attempt out of its group or shifts a group's first attempt: today two of the owner's attempts are on moves since regraded as inaccuracies (their motifs are gone), and a move of a daily set is still a blunder but has lost its motif. A reset game (`_reset_games`) has no phase and no motifs until it is analysed again, so its attempts are in no group meanwhile.
