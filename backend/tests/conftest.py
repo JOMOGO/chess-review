@@ -24,7 +24,7 @@ os.environ["CHESS_REVIEW_DATABASE_URL"] = (
 os.environ["CHESS_REVIEW_LICHESS_CLOUD_ENABLED"] = "false"
 
 import uuid  # noqa: E402
-from collections.abc import AsyncIterator  # noqa: E402
+from collections.abc import AsyncIterator, Iterator  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
 import chess  # noqa: E402
@@ -49,6 +49,28 @@ assert get_app_data_dir().is_relative_to(_TMP_ROOT.resolve()), get_app_data_dir(
 def _empty_insights_cache() -> None:
     """Every test starts without cached insights answers."""
     insights_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def lichess_waits(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
+    """Waits of ``ingestion.lichess`` (the 429 pause, the gap between
+    requests, retries) are recorded instead of waited for, on a fake clock
+    that each wait moves on. Every test starts without a pause, with the
+    smallest gap and no previous response."""
+    from chess_review.ingestion import lichess
+
+    waits: list[float] = []
+    now = [1_000.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += max(seconds, 0.0)
+
+    monkeypatch.setattr(lichess, "_sleep", fake_sleep)
+    monkeypatch.setattr(lichess, "_clock", lambda: now[0])
+    lichess.reset_request_state()
+    yield waits
+    lichess.reset_request_state()
 
 
 @pytest.fixture

@@ -897,8 +897,13 @@ async def cancel_import(
 @router.get("/{player_id}/import/status", response_model=ImportStatusResponse | None)
 async def import_status(
     player_id: uuid.UUID,
+    request: Request,
     session: AsyncSession = Depends(get_session),
-) -> ImportJob | None:
+) -> ImportStatusResponse | None:
+    """The player's current (or latest) job from its row, plus what only
+    the running app knows (``TaskManager.state_for_key``): whether the
+    job's note only informs, and whether the import is waiting for its
+    source right now."""
     # An unfinished job wins over a newer finished one, so the toast never
     # loses sight of work that is still going on.
     stmt = (
@@ -907,5 +912,15 @@ async def import_status(
         .order_by(_active_first(), ImportJob.started_at.desc())
         .limit(1)
     )
-    result = await session.execute(stmt)
-    return result.scalar_one_or_none()
+    job = (await session.execute(stmt)).scalar_one_or_none()
+    if job is None:
+        return None
+    out = ImportStatusResponse.model_validate(job)
+    tm = getattr(request.app.state, "task_manager", None)
+    state = tm.state_for_key(str(job.id)) if tm is not None else None
+    if state is not None:
+        out.note_is_info = bool(job.error) and job.status == "done" and state.note_is_info
+        if job.status in ACTIVE_JOB_STATUSES and state.waiting_until is not None:
+            out.waiting_source = state.waiting_source
+            out.waiting_until = state.waiting_until
+    return out

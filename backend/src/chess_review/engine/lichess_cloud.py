@@ -11,9 +11,11 @@ logger = logging.getLogger(__name__)
 
 CLOUD_EVAL_URL = "https://lichess.org/api/cloud-eval"
 
-# After a 429 no request to lichess.org starts for this long ("waiting one
-# minute before retrying will be sufficient" in the API reference).
-RATE_LIMIT_WAIT_S = 60.0
+# After a 429 no request to lichess.org starts for at least this long
+# ("waiting one minute before retrying will be sufficient" in the API
+# reference); ``ingestion.lichess.rate_limited`` adds Retry-After and a
+# margin.
+RATE_LIMIT_WAIT_S = lichess.RATE_LIMIT_WAIT_S
 
 
 class LichessCloudClient:
@@ -37,9 +39,16 @@ class LichessCloudClient:
         check waits for one lookup at most. Such a skip is not a miss and
         not a failure.
       * **A 429 switches the cloud off for the rest of the job** and pauses
-        every lichess.org request of the process for ``RATE_LIMIT_WAIT_S``
-        (``ingestion.lichess.pause_requests``). While such a pause runs
-        (also one the importer started) the cloud is not asked either.
+        every lichess.org request of the process for at least
+        ``RATE_LIMIT_WAIT_S`` (``ingestion.lichess.rate_limited``, which
+        also logs what Lichess said and widens the importer's spacing).
+        While such a pause runs (also one the importer started) the cloud
+        is not asked either.
+      * Lookups do **not** keep the importer's gap between requests
+        (``ingestion.lichess.MIN_GAP_S``): a game waits for its lookups
+        (up to ``cloud_max_ply`` of them) before its searches, so a second
+        each would hold up the analysis. They do mark the end of their
+        response, so an importer request that follows keeps its distance.
       * Timeouts, connection errors and 5xx answers count towards
         ``_FAIL_LIMIT``: after that many in a row the cloud is off for the
         rest of the job, so lookups that will not be answered don't hold up
@@ -129,9 +138,11 @@ class LichessCloudClient:
             except Exception:
                 self._note_failure()
                 return None
+            finally:
+                lichess.mark_response_end()
 
             if resp.status_code == 429:
-                lichess.pause_requests(RATE_LIMIT_WAIT_S)
+                lichess.rate_limited(resp.headers, resp.content, "a cloud evaluation")
                 self._disable("rate limited by Lichess (HTTP 429)")
                 return None
             if resp.status_code >= 500:

@@ -1,5 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Info } from 'lucide-react'
 import {
   cancelImport, getImportStatus, getHealth, isFinalJobStatus, retryEngine, startImport, startReanalysis,
 } from '../api/client'
@@ -11,6 +12,7 @@ import {
 import type { StoredImport } from '../lib/storage'
 import { invalidatePlayerData } from '../lib/refresh'
 import { tint } from '../lib/palette'
+import { formatTime } from '../lib/format'
 import { providersName } from '../lib/provider'
 import { usePlayerProviders } from '../lib/usePlayerData'
 
@@ -312,6 +314,17 @@ export default function ImportToast() {
   const jobKind = (stored ? status : result)?.kind
   const isReanalysis = jobKind === 'reanalysis'
   const noDownload = isReanalysis || jobKind === 'recovery'
+  // The download waits because its source asked the app to slow down (a
+  // Lichess rate limit, about a minute). Said with the fixed time it goes on,
+  // never as a countdown, so the live region below speaks it once.
+  const waitingAt = isActive && !noDownload && status?.waiting_until
+    ? formatTime(status.waiting_until) : ''
+  const waitingNote = waitingAt
+    ? `${status?.waiting_source ?? 'The site'} asked the app to slow down. Downloading again at ${waitingAt}.`
+    : ''
+  // A finish whose note only informs (a Lichess account without games the
+  // analysis can use): no warning, but the note stays until dismissed.
+  const infoOnly = result?.status === 'done' && !!result.error && !!result.note_is_info
 
   // Read out by screen readers when it changes: job started / finished /
   // failed / cancelled, engine problems. Never the counters, which change
@@ -320,6 +333,8 @@ export default function ImportToast() {
     ? `${isReanalysis ? 'Re-analysis' : 'Import'} failed. ${result.error ?? ''}`
     : result?.status === 'cancelled'
       ? (isReanalysis ? 'Re-analysis cancelled.' : 'Analysis cancelled.')
+      : infoOnly
+        ? `Import finished. ${result!.error}`
       : result?.status === 'done' && result.error
         ? `${isReanalysis ? 'Re-analysis' : 'Import'} finished, with a problem. ${result.error}`
       : result?.status === 'done'
@@ -327,7 +342,9 @@ export default function ImportToast() {
           ? 'Re-analysis complete.'
           : result.total_games === 0 ? 'Up to date: no new games.' : 'Analysis complete.')
         : stored
-          ? (isReanalysis ? 'Re-analyzing games.' : 'Importing and analyzing games.')
+          ? (isReanalysis
+            ? 'Re-analyzing games.'
+            : `Importing and analyzing games.${waitingNote ? ` ${waitingNote}` : ''}`)
           : engineUpdating
             ? 'Updating Stockfish.'
             : health && !engineOk && !engineBusy
@@ -459,15 +476,23 @@ export default function ImportToast() {
                 : `Analyzing ${status!.total_games.toLocaleString()} game${status!.total_games === 1 ? '' : 's'} left from last time`}
             </p>
           ) : (
-            <StepBlock
-              icon="♟"
-              title="Download games"
-              subtitle={source ? `Fetching from ${source}` : 'Fetching games'}
-              current={status!.imported_games}
-              total={status!.total_games}
-              active={!!importing}
-              done={!importing}
-            />
+            <>
+              <StepBlock
+                icon="♟"
+                title="Download games"
+                subtitle={source ? `Fetching from ${source}` : 'Fetching games'}
+                current={status!.imported_games}
+                total={status!.total_games}
+                // Waiting for the source is still the download, not its end.
+                active={!!importing || !!waitingNote}
+                done={!importing && !waitingNote}
+              />
+              {waitingNote && (
+                <p className="text-[11px] pl-5" style={{ color: 'var(--text-secondary)' }}>
+                  {waitingNote}
+                </p>
+              )}
+            </>
           )}
 
           {/* Step 2: Stockfish analysis (runs concurrently).
@@ -628,10 +653,27 @@ export default function ImportToast() {
         </div>
       )}
 
+      {/* Finished, with a note that only informs (a Lichess account without
+          games the analysis can use): no warning colour and nothing to try
+          again, but it stays until dismissed so it can be read. */}
+      {infoOnly && (
+        <div className="border rounded p-2" style={{ borderColor: 'var(--border)' }}>
+          <div className="flex items-center gap-1.5 text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
+            <Info className="size-4 shrink-0" aria-hidden /> Finished
+          </div>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+            {result!.total_games === 0
+              ? 'No new games were downloaded.'
+              : `${result!.imported_games} games · ${result!.analyzed_positions.toLocaleString()} positions`}
+          </p>
+          <p className="text-xs mt-1.5" style={{ color: 'var(--text-secondary)' }}>{result!.error}</p>
+        </div>
+      )}
+
       {/* Finished, but with a note (an account whose source failed while the
           others were imported, months that could not be downloaded, games
           that could not be read): neither a clean success nor a failure. */}
-      {result?.status === 'done' && result.error && (
+      {result?.status === 'done' && result.error && !infoOnly && (
         <div
           className="border rounded p-2"
           style={{ background: tint('var(--warning)', 10), borderColor: tint('var(--warning)', 30), color: 'var(--warning)' }}

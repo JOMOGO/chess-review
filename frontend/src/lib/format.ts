@@ -221,6 +221,13 @@ export function formatDateTime(value: string | Date | null | undefined): string 
   return d ? `${formatDate(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ''
 }
 
+/** The time of day as hh:mm ("14:32", 24-hour clock), in the PC's local
+ * time; empty when unknown. */
+export function formatTime(value: string | Date | null | undefined): string {
+  const d = toDate(value)
+  return d ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ''
+}
+
 /** How finely a time axis is labelled (see timeAxisTicks). */
 export type TimeTickUnit = 'day' | 'month' | 'year'
 

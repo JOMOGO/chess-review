@@ -2,7 +2,8 @@
 
     python scripts/screenshots.py <database.db> [--out DIR] [--player NAME]
         [--widths 400,768,1280,1920,2560] [--themes dark] [--only SLUGS]
-        [--engine working|missing] [--mock-job] [--mock-update] [--states] [--loading]
+        [--engine working|missing] [--mock-job [running|lichess-wait|lichess-empty]]
+        [--mock-update] [--states] [--loading]
 
 Starts the backend with the built frontend (``frontend/dist``; run ``npm run
 build`` first) on a free port, photographs every page with headless
@@ -57,9 +58,13 @@ Nothing real is touched:
   the Settings page shows its time estimates. The report says so.
   ``--engine missing`` leaves the app's "engine missing" state as it is.
 * ``--mock-job`` shows a running import in the progress card (the launch
-  page stores the job, the wrapper answers its status); ``--mock-update``
-  makes the update check report a newer version, so the update notice
-  shows. Both are for checking where those cards sit.
+  page stores the job, the wrapper answers its status). ``--mock-job
+  lichess-wait`` shows the download waiting because Lichess asked the app
+  to slow down; ``--mock-job lichess-empty`` a finished import of a Lichess
+  account without games the analysis can use (the informational ending,
+  for a made-up account). ``--mock-update`` makes the update check report a
+  newer version, so the update notice shows. These are for checking where
+  those cards sit and how they read.
 * No outside requests. The server's ``HTTP(S)_PROXY`` and Edge's
   ``--proxy-server`` point at small local listeners of this script that
   record every connection attempt and refuse it (the update check at
@@ -158,7 +163,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -921,14 +926,41 @@ def _frame_page(query: str) -> tuple[int, bytes]:
     return 200, page.encode("utf-8")
 
 
-def _mock_job_status() -> dict[str, Any]:
-    now = datetime.now(timezone.utc).isoformat()
+MOCK_JOBS = ("running", "lichess-wait", "lichess-empty")
+
+
+def _mock_job_status(kind: str = "running") -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    if kind == "lichess-wait":
+        return {
+            "id": MOCK_JOB_ID, "status": "running", "total_games": 0, "imported_games": 0,
+            "analyzed_positions": 0, "total_positions": 0, "analyzed_games": 0,
+            "cache_hits": 0, "cloud_hits": 0, "tablebase_hits": 0, "engine_hits": 0,
+            "deep_analyzed_positions": 0, "deep_total_positions": 0, "error": None,
+            "started_at": now.isoformat(), "completed_at": None, "kind": "import",
+            "note_is_info": False, "waiting_source": "Lichess",
+            "waiting_until": (now + timedelta(seconds=45)).isoformat(),
+        }
+    if kind == "lichess-empty":
+        return {
+            "id": MOCK_JOB_ID, "status": "done", "total_games": 0, "imported_games": 0,
+            "analyzed_positions": 0, "total_positions": 0, "analyzed_games": 0,
+            "cache_hits": 0, "cloud_hits": 0, "tablebase_hits": 0, "engine_hits": 0,
+            "deep_analyzed_positions": 0, "deep_total_positions": 0,
+            "error": (
+                "Lichess has 1 game played by alice, and it started from a set-up position, "
+                "which the analysis can't use. The 76 games uploaded to Lichess for analysis "
+                "are not games played there and are not imported."
+            ),
+            "started_at": now.isoformat(), "completed_at": now.isoformat(), "kind": "import",
+            "note_is_info": True, "waiting_source": None, "waiting_until": None,
+        }
     return {
         "id": MOCK_JOB_ID, "status": "running", "total_games": 1840, "imported_games": 1840,
         "analyzed_positions": 41250, "total_positions": 152400, "analyzed_games": 512,
         "cache_hits": 18200, "cloud_hits": 6400, "tablebase_hits": 950, "engine_hits": 15700,
         "deep_analyzed_positions": 1210, "deep_total_positions": 3380, "error": None,
-        "started_at": now, "completed_at": None, "kind": "import",
+        "started_at": now.isoformat(), "completed_at": None, "kind": "import",
     }
 
 
@@ -1029,7 +1061,8 @@ def serve(port: int, blocked_log: Path, options: dict[str, Any]) -> None:
                 return
             if method == "GET":
                 if options.get("mock_job") and IMPORT_STATUS.match(path):
-                    await respond(send, 200, json.dumps(_mock_job_status()).encode(),
+                    body = json.dumps(_mock_job_status(str(options["mock_job"]))).encode()
+                    await respond(send, 200, body,
                                   "application/json")
                     return
                 if options.get("mock_update") and path == "/api/update-check":
@@ -1602,8 +1635,11 @@ def main(argv: list[str]) -> int:
                         help="comma-separated: dark, light (default: both)")
     parser.add_argument("--engine", choices=("working", "missing"), default="working",
                         help="show a working engine (simulated, default) or the missing one")
-    parser.add_argument("--mock-job", action="store_true",
-                        help="show a running import in the progress card")
+    parser.add_argument("--mock-job", nargs="?", const="running", default=None,
+                        choices=MOCK_JOBS,
+                        help="show a job in the progress card: a running import (default), "
+                             "lichess-wait (waiting for Lichess) or lichess-empty (a finished "
+                             "import of a Lichess account without usable games)")
     parser.add_argument("--mock-update", action="store_true",
                         help="make the update check report a newer version")
     parser.add_argument("--keep-temp", action="store_true",
@@ -1679,7 +1715,12 @@ def main(argv: list[str]) -> int:
                         + (f" (shown as {SIMULATED_ENGINE}, ready: simulated by the server "
                            "wrapper)" if args.engine == "working" else " (shown as missing)"))
         if args.mock_job:
-            run.info.append("SIMULATED: a running import in the progress card")
+            run.info.append({
+                "running": "SIMULATED: a running import in the progress card",
+                "lichess-wait": "SIMULATED: an import waiting for Lichess in the progress card",
+                "lichess-empty": "SIMULATED: a finished import of a Lichess account without "
+                                 "usable games in the progress card",
+            }[args.mock_job])
         if args.mock_update:
             run.info.append("SIMULATED: the update check reports version 9.9.9")
 

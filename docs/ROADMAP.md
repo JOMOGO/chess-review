@@ -90,8 +90,7 @@ Shipped in v2.6.0. In the dark theme the page is darker and a card lighter than 
 - The packaged app does not close its window within 20 s when the smoke test asks it to on a GitHub runner; the test stops it by force and notes it.
 
 ### Lichess import refinements
-- Use a personal Lichess API token when the user gives one (30 games/s instead of 20; 60 for your own games).
-- Skip runs of empty months on a full import of an old account (today every month since the account was created is one request).
+- Use a personal Lichess API token when the user gives one (30 games/s instead of 25; 60 for your own games).
 - Bring the PGN `Termination` header reading (migration 10) in line with Lichess's texts if games ever arrive without the export's `status`.
 
 ### Combined accounts, left open

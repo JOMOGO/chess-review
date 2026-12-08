@@ -119,21 +119,17 @@ class _Cloud:
 
 
 @pytest.fixture(autouse=True)
-def _clean_lichess_state(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """No stream counted and no 429 pause from another test; retries and
-    pauses are recorded instead of waited for."""
-    waits: list[float] = []
-
-    async def fake_sleep(seconds: float) -> None:
-        waits.append(seconds)
-
+def _clean_lichess_state(
+    monkeypatch: pytest.MonkeyPatch, lichess_waits: list[float],
+) -> list[float]:
+    """No stream counted and no 429 pause from another test; retries,
+    pauses and gaps are recorded instead of waited for (conftest's
+    ``lichess_waits``)."""
     monkeypatch.setattr(lichess, "_export_streams", 0)
     monkeypatch.setattr(lichess, "_importer_waiting", 0)
-    monkeypatch.setattr(lichess, "_pause_until", 0.0)
-    monkeypatch.setattr(lichess, "_sleep", fake_sleep)
     monkeypatch.setattr(LichessClient, "retry_delays", (0.0, 0.0, 0.0))
     monkeypatch.setattr(ChessComClient, "retry_delays", (0.0, 0.0, 0.0))
-    return waits
+    return lichess_waits
 
 
 @pytest.fixture
@@ -144,9 +140,12 @@ def router() -> Iterator[respx.MockRouter]:
 
 # --- the cloud client ------------------------------------------------------------------
 
-async def test_one_request_at_a_time_across_jobs(router: respx.MockRouter) -> None:
+async def test_one_request_at_a_time_across_jobs(
+    router: respx.MockRouter, _clean_lichess_state: list[float],
+) -> None:
     """Two jobs (two clients) with lookups in parallel: lichess.org sees
-    one request at a time."""
+    one request at a time, and the lookups do not wait the importer's gap
+    between requests."""
     cloud = _Cloud(router, delay=0.01)
     first, second = LichessCloudClient(), LichessCloudClient()
     try:
@@ -159,6 +158,7 @@ async def test_one_request_at_a_time_across_jobs(router: respx.MockRouter) -> No
         await second.close()
     assert cloud.route.call_count == 12
     assert cloud.max_in_flight == 1
+    assert _clean_lichess_state == []
 
 
 async def test_no_lookup_while_a_stream_runs_and_no_miss_counted(
@@ -242,6 +242,8 @@ async def test_a_429_switches_the_cloud_off_and_pauses_lichess(
     finally:
         await client.close()
         await other_job.close()
+    # The pause is the minute plus the margin, and the importer's gap grew.
+    assert lichess.current_gap() == 2 * lichess.MIN_GAP_S
     # The importer waits out the same pause before its next request.
     router.get(f"{BASE_URL}/api/user/{USER}").mock(
         return_value=httpx.Response(200, json={"id": USER.lower(), "username": USER}),

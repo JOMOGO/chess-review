@@ -33,6 +33,14 @@ class JobState:
     deep_done: int = 0
     deep_total: int = 0
     error: str | None = None
+    # ``error`` only informs (an account without usable games), it is no
+    # problem with the job: the progress card shows it without a warning.
+    note_is_info: bool = False
+    # While the import sits out a source's request to slow down (a Lichess
+    # 429 pause, not the short gap between requests): the source's name and
+    # the moment (UTC) it goes on. Cleared when a request got an answer.
+    waiting_source: str | None = None
+    waiting_until: datetime | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
     # Set by ``TaskManager.cancel`` before the task is cancelled, so a task
@@ -60,6 +68,8 @@ class TaskManager:
         self._jobs: dict[uuid.UUID, JobState] = {}
         self._finished: list[uuid.UUID] = []
         self._keys: dict[str, uuid.UUID] = {}
+        # Keys of finished jobs whose state is still kept (``state_for_key``).
+        self._finished_keys: dict[str, uuid.UUID] = {}
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._max_concurrent = max_concurrent
@@ -125,6 +135,14 @@ class TaskManager:
         """The id of the job enqueued under ``job_key``, while it is known."""
         return self._keys.get(job_key)
 
+    def state_for_key(self, job_key: str) -> JobState | None:
+        """The state of the job enqueued under ``job_key``: while it is
+        queued or running, and afterwards as long as its state is kept
+        (the last ``_FINISHED_KEPT`` jobs). None when unknown (say, after a
+        restart)."""
+        job_id = self._keys.get(job_key) or self._finished_keys.get(job_key)
+        return self._jobs.get(job_id) if job_id is not None else None
+
     async def cancel(self, job_key: str, *, timeout: float = CANCEL_WAIT_S) -> bool:
         """Cancel the job enqueued under ``job_key`` and wait (up to
         ``timeout``) until it has stopped. Returns ``False`` when no such
@@ -188,8 +206,13 @@ class TaskManager:
         """Drop the finished job's task and key; keep its state for the last
         ``_FINISHED_KEPT`` jobs only, so ``_jobs`` doesn't grow forever."""
         self._tasks.pop(job.id, None)
-        if job.key is not None and self._keys.get(job.key) == job.id:
-            del self._keys[job.key]
+        if job.key is not None:
+            if self._keys.get(job.key) == job.id:
+                del self._keys[job.key]
+            self._finished_keys[job.key] = job.id
         self._finished.append(job.id)
         while len(self._finished) > _FINISHED_KEPT:
-            self._jobs.pop(self._finished.pop(0), None)
+            dropped = self._finished.pop(0)
+            self._jobs.pop(dropped, None)
+            for key in [k for k, v in self._finished_keys.items() if v == dropped]:
+                del self._finished_keys[key]

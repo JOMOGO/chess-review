@@ -798,6 +798,13 @@ export interface ImportStatus {
   started_at: string;
   completed_at: string | null;
   kind: ImportJobKind | null;
+  /** `error` only informs (say, a Lichess account without games the analysis
+   * can use): a finish without a warning. False when the app doesn't know. */
+  note_is_info?: boolean;
+  /** While the import waits because its source asked it to slow down: the
+   * source ("Lichess") and the moment (UTC) it goes on. */
+  waiting_source?: string | null;
+  waiting_until?: string | null;
 }
 
 export interface GameListParams {

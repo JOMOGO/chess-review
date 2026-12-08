@@ -9,13 +9,18 @@ A source does three things:
 * ``iter_batches(username, since)``: the games played since ``since`` (all
   of them when ``None``), newest first, as a sequence of
   :class:`GameBatch`. Every source keeps the same promises: network errors
-  are retried; a period that still fails comes out as a batch with
-  ``games=None`` (reported as skipped, and the player's import watermark is
-  held at its start, see ``taskqueue.tasks.import_watermark``); only a few
-  batches are in memory at once; the importer can stop between batches
-  (``aclosing`` closes the generator, which stops any download in flight).
-  Failing before any game can be listed (an unknown user, the source
-  unreachable) raises.
+  are retried; a part that still fails comes out as a batch with
+  ``games=None``. chess.com works per archive month: such a month is
+  reported as skipped, the others are still fetched, and the account's
+  import watermark is held at the start of the oldest skipped month (see
+  ``taskqueue.tasks.import_watermark``). Lichess reads one range newest
+  first: a request that fails ends the range, and its batch carries
+  ``stopped_at`` (everything older was not read), so the account's
+  watermark does not move at all. Only a few batches are in memory at
+  once; the importer can stop between batches (``aclosing`` closes the
+  generator, which stops any download in flight). Failing before any game
+  can be listed (an unknown user, the source unreachable, a lasting rate
+  limit) raises.
 * ``game_id(raw)`` and ``parse_game(raw, username)``: the id of one raw
   game (to recognise stored games without parsing them) and the game in the
   importer's internal form (see ``ingestion.pgn_parser``). ``parse_game``
@@ -88,10 +93,13 @@ class GameBatch:
     """A slice of a player's games. ``label`` names the period, as
     ``"YYYY/MM"`` where the source works per month (the import watermark
     reads it); ``games`` is None when the period could not be downloaded
-    after the retries."""
+    after the retries. ``stopped_at`` (with ``games=None``) says the
+    download stopped there: the games created before it were not read, and
+    the account's watermark must not move."""
 
     label: str
     games: list[dict[str, Any]] | None
+    stopped_at: datetime | None = None
 
 
 class GameSource(Protocol):

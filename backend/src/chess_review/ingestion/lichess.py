@@ -6,34 +6,57 @@ ND-JSON (one JSON object per line) with ``Accept: application/x-ndjson``;
 ``since``/``until`` (ms since the epoch) bound the period, ``max`` the
 number of games, ``clocks=true`` puts the clock readings in the PGN as
 ``[%clk h:mm:ss]`` comments, ``opening=true`` adds the opening, and
-``pgnInJson=true`` puts the full PGN in a ``pgn`` field. Anonymous
-requests are streamed at 20 games per second. Only one request at a time;
-after a 429, wait a minute before the next one. Every request must carry a
-``User-Agent`` naming the application.
+``pgnInJson=true`` puts the full PGN in a ``pgn`` field; ``since``
+defaults to the account's creation date. The reference describes the
+export as one streamed download of all of a user's games. Anonymous
+requests are streamed at 25 games per second. "Only make one request at a
+time"; after a 429, "in most cases waiting one minute before retrying will
+be sufficient, but some limits may require longer. Reduce your request
+frequency before retrying." Every request must carry a ``User-Agent``
+naming the application. ``GET /api/user/{username}`` gives the account's
+``count``: ``all`` (games played on Lichess) and ``import`` (PGNs the user
+uploaded to Lichess for analysis; the export does not return those).
 
 How the import uses it (:meth:`LichessClient.iter_batches`):
 
-* The history is cut into calendar months, newest first, from the start of
-  the import (the previous import minus a day, or the account's creation
-  date for a full import) up to now. Each month is a batch labelled
-  ``YYYY/MM`` like a chess.com archive month, so the import watermark and
-  the "skipped months" report work the same for both sources.
-* A month is read in requests of at most ``chunk_size`` games, each read
-  line by line and closed before its games are handed to the importer (no
-  connection is held open while games are stored, and at most one chunk is
-  in memory). The next request of the month continues below the oldest
-  game received (``until``); duplicates at the boundary are dropped.
+* The account lookup comes first (it also tells an unknown name). When its
+  ``count.all`` is 0 nothing else is asked.
+* Then one range, from the start of the import (the previous import minus
+  a day, or the account's creation date for a full import) up to now, read
+  newest first in requests of at most ``chunk_size`` games. Each request
+  is read line by line and closed before its games are handed to the
+  importer (no connection is held open while games are stored, and at most
+  one chunk is in memory). The next request continues below the oldest game
+  received (``until``); duplicates at the boundary are dropped. An empty
+  account costs one export request, N games about N / ``chunk_size``.
 * Every request is retried after a network error, a 5xx or an unreadable
-  line; a 429 makes every request of this process wait
-  ``rate_limit_wait_s`` (a minute) first. A month that still fails is
-  reported as skipped and the import goes on with the next one.
+  line. A request that still fails ends the range there: the batch
+  ``games=None`` with ``stopped_at`` (the games older than that were not
+  read; the importer leaves the account's watermark where it was, so the
+  next import reads the range again).
+* A 429 is logged with what Lichess said (the start of its body,
+  ``Retry-After``, any rate-limit headers) and pauses every request of this
+  process for ``max(RATE_LIMIT_WAIT_S, Retry-After)`` plus
+  ``RATE_LIMIT_MARGIN_S``, counted from the 429's arrival
+  (:func:`rate_limited`). A request that gets a 429 again after that pause
+  gives up with :class:`LichessRateLimitedError` (a ``SourceError``): the
+  account's import stops with a note instead of grinding on.
+* Spacing: an importer request (the export and the account lookup) starts
+  at least ``_gap_s`` after the previous lichess.org response ended
+  (``MIN_GAP_S``, doubled by every 429 up to ``MAX_GAP_S`` for the rest of
+  the process: "reduce your request frequency"). The cloud evaluations do
+  not wait for the gap (up to ``cloud_max_ply`` lookups per game would
+  each wait a second); they stop for the job at their first 429 anyway.
+* While the importer sits out a 429 pause it tells its job
+  (``LichessClient.on_wait``: the moment it goes on, then ``None`` after
+  the next request that got an answer), so the progress card can say so.
 * One request at a time for the whole process (a lock per event loop), so
   two players' imports never ask Lichess at once. The cloud evaluations
   (``engine/lichess_cloud.py``) go to lichess.org as well and share this
   lock and the 429 pause (:func:`request_slot`, :func:`requests_paused`,
-  :func:`pause_requests`).
+  :func:`rate_limited`).
 * While an export stream runs (:meth:`LichessClient.iter_batches`, from the
-  account lookup to the last month) the cloud asks nothing at all
+  account lookup to the last request) the cloud asks nothing at all
   (:func:`export_streaming`): its positions go to the local engine instead
   of queueing behind the stream for the lock.
 * An incremental import also asks once for the player's correspondence
@@ -53,7 +76,7 @@ import json
 import logging
 import time
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -87,6 +110,29 @@ EARLIEST_MS = 1_356_998_400_070
 # Upper bound for a server-supplied Retry-After.
 _MAX_RETRY_AFTER_S = 300.0
 
+# After a 429 no request to lichess.org starts for at least this long ("in
+# most cases waiting one minute before retrying will be sufficient"), or
+# for the Retry-After Lichess gives when that is longer, plus a margin so
+# the next request does not arrive just as the limit lifts.
+RATE_LIMIT_WAIT_S = 60.0
+RATE_LIMIT_MARGIN_S = 3.0
+
+# The least time between the end of one lichess.org response and the start
+# of the next importer request, and how far 429s can stretch it.
+MIN_GAP_S = 1.0
+MAX_GAP_S = 10.0
+
+# How much of a 429's body is logged.
+_LOGGED_BODY_BYTES = 500
+
+LIMITED_MESSAGE = (
+    "Lichess is limiting requests from this PC right now; the games are fetched "
+    "at the next import. Try again in a few minutes."
+)
+LIMITED_CHECK_MESSAGE = (
+    "Lichess is limiting requests from this PC right now. Try again in a few minutes."
+)
+
 # Statuses of games that never became a real game (or are not finished;
 # ``ongoing=false`` should keep those out anyway).
 _NOT_PLAYED_STATUSES = frozenset({"aborted", "noStart", "created", "started"})
@@ -110,9 +156,20 @@ class LichessPlayerNotFoundError(LichessError, source.PlayerNotFoundError):
     """Lichess has no (open) account with this username."""
 
 
+class LichessRateLimitedError(LichessError):
+    """Lichess answered 429 again after the pause: a lasting limit. The
+    import of the account stops (the next import fetches the rest)."""
+
+
 async def _sleep(seconds: float) -> None:
     """All waits of this module go through here (tests replace it)."""
     await asyncio.sleep(seconds)
+
+
+def _clock() -> float:
+    """The clock of the pause and the spacing (tests replace it together
+    with ``_sleep``)."""
+    return time.monotonic()
 
 
 # One request at a time per process (per event loop: tests run each on its
@@ -120,7 +177,32 @@ async def _sleep(seconds: float) -> None:
 _locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
     weakref.WeakKeyDictionary()
 )
-_pause_until = 0.0  # time.monotonic()
+_pause_until = 0.0  # _clock()
+# The spacing of importer requests (see the module docstring): the current
+# gap, and when the last lichess.org response ended (``_clock()``; None
+# before the first).
+_gap_s = MIN_GAP_S
+_last_end: float | None = None
+
+
+def reset_request_state() -> None:
+    """Forget pauses, gaps and the last response (tests)."""
+    global _pause_until, _gap_s, _last_end
+    _pause_until = 0.0
+    _gap_s = MIN_GAP_S
+    _last_end = None
+
+
+def current_gap() -> float:
+    """The present least time between two importer requests."""
+    return _gap_s
+
+
+def mark_response_end() -> None:
+    """A lichess.org response has ended (read or failed): the next importer
+    request keeps its distance from now."""
+    global _last_end
+    _last_end = _clock()
 
 
 def _request_lock() -> asyncio.Lock:
@@ -140,13 +222,45 @@ def request_slot() -> asyncio.Lock:
 
 def requests_paused() -> bool:
     """Whether a 429 from lichess.org paused every request (for a minute)."""
-    return _pause_until > time.monotonic()
+    return _pause_until > _clock()
 
 
 def pause_requests(seconds: float) -> None:
     """No request to lichess.org starts for ``seconds`` (after a 429)."""
     global _pause_until
-    _pause_until = max(_pause_until, time.monotonic() + seconds)
+    _pause_until = max(_pause_until, _clock() + seconds)
+
+
+def _retry_after_value(headers: Mapping[str, str]) -> float:
+    raw = headers.get("Retry-After", "")
+    try:
+        return min(max(float(raw), 0.0), _MAX_RETRY_AFTER_S)
+    except ValueError:
+        return 0.0
+
+
+def rate_limited(headers: Mapping[str, str], body: bytes, what: str) -> float:
+    """Lichess answered 429 to ``what`` (a short name of the request, no
+    query): log what it said, pause every request of this process for
+    ``max(RATE_LIMIT_WAIT_S, Retry-After) + RATE_LIMIT_MARGIN_S`` from now,
+    and double the gap between importer requests (up to ``MAX_GAP_S``).
+    Returns the pause in seconds."""
+    global _gap_s
+    wait = max(RATE_LIMIT_WAIT_S, _retry_after_value(headers)) + RATE_LIMIT_MARGIN_S
+    pause_requests(wait)
+    _gap_s = min(MAX_GAP_S, _gap_s * 2)
+    limits = ", ".join(
+        f"{name}: {value}" for name, value in headers.items()
+        if name.lower().startswith(("x-ratelimit", "ratelimit"))
+    )
+    text = " ".join(body[:_LOGGED_BODY_BYTES].decode("utf-8", errors="replace").split())
+    logger.warning(
+        "Lichess answered 429 (rate limit) to %s; Retry-After: %s; %s; body: %r. "
+        "Every Lichess request waits %.0fs; gap between requests now %.0fs",
+        what, headers.get("Retry-After") or "none", limits or "no rate-limit headers",
+        text, wait, _gap_s,
+    )
+    return wait
 
 
 # Importer requests waiting for ``request_slot``. Cloud lookups waiting for
@@ -197,50 +311,31 @@ def _from_ms(ms: Any) -> datetime | None:
     return None
 
 
-def _month_start(ts: datetime) -> datetime:
-    return datetime(ts.year, ts.month, 1, tzinfo=timezone.utc)
-
-
-def _previous_month(ts: datetime) -> datetime:
-    return datetime(ts.year - 1, 12, 1, tzinfo=timezone.utc) if ts.month == 1 else (
-        datetime(ts.year, ts.month - 1, 1, tzinfo=timezone.utc)
-    )
-
-
-def month_periods(start_ms: int, end_ms: int) -> list[tuple[str, int, int]]:
-    """``(label, since_ms, until_ms)`` per calendar month (UTC) from
-    ``start_ms`` to ``end_ms``, newest first; the first and last month are
-    cut at the bounds. Both ends are inclusive (the reference does not say;
-    a game on the boundary that comes back twice is dropped by its id)."""
-    if end_ms < start_ms:
-        return []
-    start = _from_ms(start_ms) or datetime.fromtimestamp(0, tz=timezone.utc)
-    end = _from_ms(end_ms) or start
-    periods: list[tuple[str, int, int]] = []
-    month = _month_start(end)
-    upper = end_ms
-    while True:
-        lower = max(_ms(month), start_ms)
-        periods.append((f"{month.year:04d}/{month.month:02d}", lower, upper))
-        if _ms(month) <= start_ms:
-            break
-        # The previous month ends one millisecond before this one starts,
-        # so a game created on the boundary is asked for once.
-        upper = _ms(month) - 1
-        month = _previous_month(month)
-    return periods
+def _count(user: dict[str, Any], key: str) -> int | None:
+    """``count.<key>`` of a ``GET /api/user`` answer; None when absent."""
+    counts = user.get("count")
+    if isinstance(counts, dict):
+        value = counts.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return None
 
 
 def _is_retryable_status(status: int) -> bool:
     return status == 429 or status >= 500
 
 
-def _retry_after(resp: httpx.Response) -> float:
-    raw = resp.headers.get("Retry-After", "")
+async def _read_start(resp: httpx.Response, limit: int) -> bytes:
+    """Up to about ``limit`` bytes of a streamed body (what a 429 says)."""
+    data = b""
     try:
-        return min(max(float(raw), 0.0), _MAX_RETRY_AFTER_S)
-    except ValueError:
-        return 0.0
+        async for chunk in resp.aiter_bytes():
+            data += chunk
+            if len(data) >= limit:
+                break
+    except httpx.HTTPError:
+        pass
+    return data[:limit]
 
 
 def _describe(exc: BaseException | None) -> str:
@@ -265,15 +360,22 @@ class LichessClient:
     # Waits before each retry of a failed request (timeout, connection
     # error, 5xx, unreadable line). Four attempts in total.
     retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
-    # After a 429 no request starts for this long ("waiting one minute
-    # before retrying will be sufficient" in the reference).
-    rate_limit_wait_s: float = 60.0
+    # 429s one request may get. After the first it sits out the pause
+    # (:func:`rate_limited`) and tries again; another 429 after a minute's
+    # silence is a lasting limit, and the request gives up
+    # (:class:`LichessRateLimitedError`).
+    rate_limit_attempts: int = 2
     # The username check has someone waiting on a form.
     check_retry_delays: tuple[float, ...] = (1.0,)
     check_timeout_s: float = 10.0
-    # Games per export request: about five seconds of the anonymous stream
-    # (20 games/s), so the request lock is never held for long.
-    chunk_size: int = 100
+    # Games per export request. 200 games are about eight seconds of the
+    # anonymous stream (25 games/s) and well under a megabyte of JSON in
+    # memory: half the requests of 100 per chunk, while the request lock
+    # (which a username check may be waiting for) is never held long, the
+    # first games reach the progress card after seconds, and a stream that
+    # breaks off costs one chunk's download again. A cancel does not wait
+    # for the chunk: it stops the stream in flight.
+    chunk_size: int = 200
     # How far before the start of an incremental import correspondence
     # games are looked for (see the module docstring).
     correspondence_lookback: timedelta = timedelta(days=365)
@@ -284,62 +386,96 @@ class LichessClient:
             follow_redirects=True,
             headers={"User-Agent": settings.lichess_user_agent},
         )
+        # Told the moment (UTC) the importer goes on while it sits out a
+        # 429 pause, and None once a request got an answer again
+        # (``taskqueue.tasks`` shows it on the job's progress card).
+        self.on_wait: Callable[[datetime | None], None] | None = None
+        # ``count.all`` (games played on Lichess) and ``count.import``
+        # (games uploaded to Lichess for analysis) of the account, from the
+        # lookup at the start of ``iter_batches``; None when not given.
+        self.played_games: int | None = None
+        self.uploaded_games: int | None = None
 
     async def close(self) -> None:
         await self._client.aclose()
 
     # --- requests -------------------------------------------------------------------
 
-    async def _wait_for_rate_limit(self) -> None:
-        delay = _pause_until - time.monotonic()
-        if delay > 0:
+    async def _wait_turn(self) -> None:
+        """Inside the request slot: sit out a 429 pause (telling
+        ``on_wait`` when it ends), then keep the gap after the previous
+        response."""
+        while True:
+            delay = _pause_until - _clock()
+            if delay <= 0:
+                break
+            if self.on_wait is not None:
+                self.on_wait(datetime.now(timezone.utc) + timedelta(seconds=delay))
             await _sleep(delay)
+        if _last_end is not None:
+            gap = _last_end + _gap_s - _clock()
+            if gap > 0:
+                await _sleep(gap)
 
-    def _rate_limited(self, resp: httpx.Response) -> float:
-        wait = max(self.rate_limit_wait_s, _retry_after(resp))
-        pause_requests(wait)
-        logger.warning("Lichess answered 429 (rate limit); waiting %.0fs", wait)
-        return wait
+    def _answered(self) -> None:
+        if self.on_wait is not None:
+            self.on_wait(None)
 
     async def _send(
         self,
         url: str,
         *,
+        what: str,
         params: dict[str, str] | None = None,
         ndjson: bool = False,
         retry_delays: tuple[float, ...] | None = None,
         timeout: float | None = None,
     ) -> Any:
-        """GET ``url``, retrying transient failures, one request at a time.
+        """GET ``url``, retrying transient failures, one request at a time
+        and spaced (see the module docstring). ``what`` names the request
+        in the log.
 
         Returns the decoded JSON, or for ``ndjson`` the list of objects of
         the streamed response (read line by line). Raises
-        ``httpx.HTTPStatusError`` at once for a non-retryable status (404)
-        and the last error once the retries are used up.
+        ``httpx.HTTPStatusError`` at once for a non-retryable status (404),
+        :class:`LichessRateLimitedError` when a 429 comes again after the
+        pause, and the last error once the retries are used up.
         """
         delays = self.retry_delays if retry_delays is None else retry_delays
         headers = {"Accept": "application/x-ndjson" if ndjson else "application/json"}
         last_exc: Exception | None = None
+        limited = 0
+        after_429 = False
         for attempt in range(len(delays) + 1):
-            if attempt:
+            if attempt and not after_429:
+                # (After a 429 the pause in ``_wait_turn`` is the wait.)
                 delay = delays[attempt - 1]
                 logger.warning(
                     "Lichess request failed (%s); retry %d/%d in %.0fs: %s",
-                    _describe(last_exc), attempt, len(delays), delay, url,
+                    _describe(last_exc), attempt, len(delays), delay, what,
                 )
                 await _sleep(delay)
+            after_429 = False
             async with _importer_slot():
-                await self._wait_for_rate_limit()
+                await self._wait_turn()
                 try:
                     async with self._client.stream(
                         "GET", url, params=params, headers=headers,
                         timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
                     ) as resp:
                         if resp.status_code == 429:
-                            self._rate_limited(resp)
+                            body = await _read_start(resp, _LOGGED_BODY_BYTES)
+                            rate_limited(resp.headers, body, what)
+                            limited += 1
                             last_exc = httpx.HTTPStatusError(
                                 "HTTP 429", request=resp.request, response=resp,
                             )
+                            if limited >= self.rate_limit_attempts:
+                                logger.warning(
+                                    "Lichess answered 429 %d times to %s; giving up", limited, what,
+                                )
+                                raise LichessRateLimitedError(LIMITED_MESSAGE) from last_exc
+                            after_429 = True
                             continue
                         if _is_retryable_status(resp.status_code):
                             last_exc = httpx.HTTPStatusError(
@@ -347,16 +483,20 @@ class LichessClient:
                             )
                             continue
                         if resp.status_code >= 400:
+                            self._answered()
                             raise httpx.HTTPStatusError(
                                 f"HTTP {resp.status_code}", request=resp.request, response=resp,
                             )
                         if not ndjson:
                             body = await resp.aread()
-                            return json.loads(body)
+                            data = json.loads(body)
+                            self._answered()
+                            return data
                         items: list[Any] = []
                         async for line in resp.aiter_lines():
                             if line.strip():
                                 items.append(json.loads(line))
+                        self._answered()
                         return items
                 except httpx.TransportError as e:  # timeouts, dropped connections
                     last_exc = e
@@ -364,6 +504,8 @@ class LichessClient:
                 except ValueError as e:  # truncated or non-JSON body / line
                     last_exc = e
                     continue
+                finally:
+                    mark_response_end()
         assert last_exc is not None
         raise last_exc
 
@@ -372,16 +514,22 @@ class LichessClient:
 
         Raises ``LichessPlayerNotFoundError`` for an unknown user (404;
         assumed, the reference documents only the 200) or a closed account
-        (``disabled``), and ``LichessError`` when Lichess can't be reached.
+        (``disabled``), ``LichessRateLimitedError`` under a lasting rate
+        limit, and ``LichessError`` when Lichess can't be reached.
         """
         url = f"{BASE_URL}/api/user/{username}"
         try:
             if quick:
                 data = await self._send(
-                    url, retry_delays=self.check_retry_delays, timeout=self.check_timeout_s,
+                    url, what="the account lookup",
+                    retry_delays=self.check_retry_delays, timeout=self.check_timeout_s,
                 )
             else:
-                data = await self._send(url)
+                data = await self._send(url, what="the account lookup")
+        except LichessRateLimitedError as e:
+            if quick:
+                raise LichessRateLimitedError(LIMITED_CHECK_MESSAGE) from e
+            raise
         except httpx.HTTPStatusError as e:
             if e.response.status_code in (404, 410):
                 raise LichessPlayerNotFoundError(
@@ -419,8 +567,9 @@ class LichessClient:
     ) -> list[dict[str, Any]]:
         """One export request: at most ``chunk_size`` finished games created
         in ``[since_ms, until_ms]``, newest first. Raises
-        ``LichessPlayerNotFoundError`` on a 404 and ``LichessError`` once
-        the retries are used up."""
+        ``LichessPlayerNotFoundError`` on a 404, ``LichessRateLimitedError``
+        under a lasting rate limit and ``LichessError`` once the retries are
+        used up."""
         params = {
             "since": str(since_ms),
             "until": str(until_ms),
@@ -441,7 +590,7 @@ class LichessClient:
             params["perfType"] = perf_type
         url = f"{BASE_URL}/api/games/user/{username}"
         try:
-            items = await self._send(url, params=params, ndjson=True)
+            items = await self._send(url, what="the games export", params=params, ndjson=True)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
                 raise LichessPlayerNotFoundError(
@@ -453,7 +602,7 @@ class LichessClient:
             raise LichessError(_describe(e)) from e
         return [g for g in items if isinstance(g, dict)]
 
-    async def _iter_period(
+    async def _iter_range(
         self,
         username: str,
         label: str,
@@ -462,8 +611,11 @@ class LichessClient:
         *,
         perf_type: str | None = None,
     ) -> AsyncGenerator[GameBatch, None]:
-        """The games of one period in chunks of ``chunk_size``; a final
-        ``games=None`` batch when the period could not be read in full."""
+        """The games created in ``[since_ms, until_ms]``, newest first, in
+        requests of ``chunk_size``. When a request still fails after its
+        retries the range ends with a ``games=None`` batch whose
+        ``stopped_at`` is where it stopped (the older games were not read).
+        An unknown user and a lasting rate limit raise."""
         until = until_ms
         seen: set[str] = set()
         while True:
@@ -471,11 +623,15 @@ class LichessClient:
                 games = await self.fetch_games(
                     username, since_ms, until, perf_type=perf_type,
                 )
-            except LichessPlayerNotFoundError:
+            except (LichessPlayerNotFoundError, LichessRateLimitedError):
                 raise
             except LichessError as e:
-                logger.warning("Skipping Lichess period %s: %s", label, e)
-                yield GameBatch(label=label, games=None)
+                stopped = _from_ms(until) or datetime.now(timezone.utc)
+                logger.warning(
+                    "Lichess download of %s stopped at %s UTC: %s",
+                    label, f"{stopped:%Y-%m-%d %H:%M}", e,
+                )
+                yield GameBatch(label=label, games=None, stopped_at=stopped)
                 return
             new = [g for g in games if str(g.get("id", "")) not in seen]
             seen.update(str(g.get("id", "")) for g in games)
@@ -498,9 +654,8 @@ class LichessClient:
         self, username: str, since: datetime | None = None,
     ) -> AsyncGenerator[GameBatch, None]:
         """The player's finished games created since ``since`` (all games
-        when ``None``), newest first, one calendar month at a time (see the
-        module docstring). While this runs, :func:`export_streaming` is
-        true."""
+        when ``None``), newest first, in chunks (see the module docstring).
+        While this runs, :func:`export_streaming` is true."""
         global _export_streams
         _export_streams += 1
         try:
@@ -514,6 +669,11 @@ class LichessClient:
         self, username: str, since: datetime | None,
     ) -> AsyncGenerator[GameBatch, None]:
         user = await self.get_user(username)
+        self.played_games = _count(user, "all")
+        self.uploaded_games = _count(user, "import")
+        if self.played_games == 0:
+            logger.info("Lichess has no games played by %s; nothing to download", username)
+            return
         now_ms = _ms(datetime.now(timezone.utc))
         created = user.get("createdAt")
         start_ms = EARLIEST_MS
@@ -521,17 +681,19 @@ class LichessClient:
             start_ms = max(start_ms, created)
         if since is not None:
             start_ms = max(start_ms, _ms(since))
-        periods = month_periods(start_ms, now_ms)
         logger.info(
-            "Fetching %d Lichess month(s) for %s (newest first)", len(periods), username,
+            "Fetching the Lichess games of %s created since %s UTC (newest first, %d per request)",
+            username, f"{_from_ms(start_ms) or datetime.now(timezone.utc):%Y-%m-%d %H:%M}",
+            self.chunk_size,
         )
-        for label, lower, upper in periods:
-            async for batch in self._iter_period(username, label, lower, upper):
-                yield batch
-        if since is not None:
+        stopped = False
+        async for batch in self._iter_range(username, "games", start_ms, now_ms):
+            stopped = stopped or batch.games is None
+            yield batch
+        if since is not None and not stopped:
             lower = max(EARLIEST_MS, _ms(since - self.correspondence_lookback))
             if lower < start_ms:
-                async for batch in self._iter_period(
+                async for batch in self._iter_range(
                     username, "correspondence games", lower, start_ms,
                     perf_type="correspondence",
                 ):

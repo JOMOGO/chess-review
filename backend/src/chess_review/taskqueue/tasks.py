@@ -153,6 +153,16 @@ def _skipped_months_message(months: Sequence[str], source_name: str = "chess.com
     )
 
 
+def stopped_download_message(source_name: str, stopped_at: datetime) -> str:
+    """The job's note about a source read as one range (Lichess) whose
+    download stopped part-way: the older games were not read, and the
+    account's watermark stayed where it was."""
+    return (
+        f"The {source_name} download stopped at {stopped_at:%m-%Y}; "
+        "the rest is fetched at the next import."
+    )
+
+
 # How each reason a game was not imported reads in the job's note.
 _SKIP_PHRASES: dict[str, str] = {
     pgn_parser.SKIP_VARIANT: "in another chess variant",
@@ -183,6 +193,63 @@ def skipped_games_message(reasons: Counter[str], variants: Counter[str]) -> str 
     return f"Skipped {total} game(s) the analysis can't use: {'; '.join(parts)}."
 
 
+# One game the analysis can't use, per reason, as the end of "and it ...".
+_SKIP_PHRASES_ONE: dict[str, str] = {
+    pgn_parser.SKIP_VARIANT: "it is in another chess variant",
+    pgn_parser.SKIP_SETUP: "it started from a set-up position",
+    pgn_parser.SKIP_ABORTED: "it was aborted or never started",
+    pgn_parser.SKIP_UNREADABLE: "it could not be read",
+    pgn_parser.SKIP_NOT_PLAYER: "it does not have this player on either side",
+}
+
+
+def lichess_empty_account_message(
+    username: str,
+    skips: Counter[str],
+    variants: Counter[str],
+    *,
+    played: int | None,
+    uploaded: int | None,
+) -> str:
+    """The job's note for a Lichess account whose import stored no game
+    (and none was stored before): what Lichess has, in plain words.
+    ``skips``/``variants`` are the account's games the analysis can't use
+    (the games the export returned); ``played`` and ``uploaded`` are the
+    account's ``count.all`` and ``count.import``."""
+    total = sum(skips.values())
+    if total == 0:
+        first = (
+            f"Lichess has no games played by {username}." if played in (0, None)
+            else f"Lichess has no finished games played by {username}."
+        )
+    elif total == 1:
+        reason = next(r for r in pgn_parser.SKIP_REASONS if skips.get(r))
+        phrase = _SKIP_PHRASES_ONE[reason]
+        if reason == pgn_parser.SKIP_VARIANT and variants:
+            phrase += f" ({next(iter(variants))})"
+        first = (
+            f"Lichess has 1 game played by {username}, and {phrase}, "
+            "which the analysis can't use."
+        )
+    else:
+        detail = (skipped_games_message(skips, variants) or "").split(": ", 1)[-1]
+        first = (
+            f"Lichess has {total} games played by {username}, and the analysis "
+            f"can't use any of them: {detail}"
+        )
+    if not uploaded:
+        return first
+    if uploaded == 1:
+        return (
+            f"{first} The 1 game uploaded to Lichess for analysis is not a game "
+            "played there and is not imported."
+        )
+    return (
+        f"{first} The {uploaded} games uploaded to Lichess for analysis are not "
+        "games played there and are not imported."
+    )
+
+
 def source_failure_message(provider: str, username: str, error: Exception) -> str:
     """The job's note about one account whose import stopped at its source
     (unknown or closed account, source unreachable); the other accounts'
@@ -191,10 +258,13 @@ def source_failure_message(provider: str, username: str, error: Exception) -> st
 
 
 def _job_notes(stats: "_Stats", *, include_incomplete: bool = True) -> list[str]:
+    """The job's notes about problems (shown as "Finished, with a
+    problem"). The informational ones are ``stats.info_notes``."""
     notes: list[str] = []
     if include_incomplete and stats.games_incomplete:
         notes.append(_incomplete_message(stats.games_incomplete, stats.games_rejected))
     notes.extend(stats.source_failures)
+    notes.extend(stats.stopped_downloads)
     for source_name, months in stats.skipped_months_by_source.items():
         if months:
             notes.append(_skipped_months_message(months, source_name))
@@ -421,6 +491,13 @@ class _Stats:
         # Notes about accounts whose import stopped at the source
         # (``source_failure_message``); the other accounts went on.
         self.source_failures: list[str] = []
+        # Notes about a download read as one range that stopped part-way
+        # (``stopped_download_message``; Lichess).
+        self.stopped_downloads: list[str] = []
+        # Notes that inform without reporting a problem: a Lichess account
+        # without a game the analysis can use
+        # (``lichess_empty_account_message``).
+        self.info_notes: list[str] = []
         # Games not imported, per reason (``pgn_parser.SKIP_REASONS``), and
         # the variants among them. ``reported_*`` only count the games that
         # ended after the previous import (all of them in a first or full
@@ -537,7 +614,11 @@ async def _import_and_analyze_locked(
             job = (await session.execute(select(ImportJob).where(ImportJob.id == jid))).scalar_one()
             if analysis_enabled:
                 job.status = "done"
-                job.error = " ".join(_job_notes(stats)) or None
+                problems = _job_notes(stats)
+                job.error = " ".join([*problems, *stats.info_notes]) or None
+                # Only notes that inform: a finish without a warning. Kept
+                # in memory (``JobState``); no column holds it.
+                progress.note_is_info = bool(stats.info_notes) and not problems
             else:
                 # A skipped analysis ends as failed with an explicit reason
                 # rather than as a plain "done", so the UI shows why.
@@ -545,6 +626,7 @@ async def _import_and_analyze_locked(
                 job.error = " ".join([
                     ENGINE_UNAVAILABLE_MESSAGE.format(n=stats.imported),
                     *_job_notes(stats, include_incomplete=False),
+                    *stats.info_notes,
                 ])
             progress.error = job.error
             job.total_games = stats.total_games
@@ -898,7 +980,8 @@ async def _import_games(
     accounts together.
 
     An account whose source fails before or while listing its games (an
-    unknown or closed account, the source unreachable: ``SourceError``)
+    unknown or closed account, the source unreachable, a lasting Lichess
+    rate limit: ``SourceError``)
     does not stop the others: what was imported stays, the account's
     watermark does not move, and the job gets a note
     (``source_failure_message``). When every account failed that way the
@@ -958,6 +1041,9 @@ async def _import_games(
                             source_failure_message(account.provider, account.username, e)
                         )
                     finally:
+                        # No "waiting for Lichess" left on the card after
+                        # the account (finished, failed or cancelled).
+                        progress.waiting_source = progress.waiting_until = None
                         await client.close()
 
             if done and len(failures) == len(done):
@@ -999,13 +1085,31 @@ async def _import_account(
     per reason.
 
     The account's ``last_imported_at`` is only advanced when this function
-    runs to the end; it stays at or before the oldest of *its* months that
-    could not be downloaded. The player row follows
+    runs to the end. chess.com: it stays at or before the oldest of *its*
+    months that could not be downloaded. Lichess reads one range newest
+    first; when that download stopped part-way (a batch with
+    ``stopped_at``) everything older was not read, so the watermark does
+    not move at all (a first import stays a first import, an incremental
+    one starts from the same moment again) and the job gets a note
+    (``stopped_download_message``). The player row follows
     (``sync_player_with_accounts``).
+
+    A Lichess account whose first or full import stores no game, with none
+    stored before, gets an informational note saying what Lichess has
+    (``lichess_empty_account_message``) instead of the general note about
+    skipped games. While the Lichess client sits out a rate-limit pause the
+    job's ``progress`` says until when (``waiting_until``).
     """
     provider = account.provider
     username = account.username
     source = provider_name(provider)
+
+    def show_wait(until: datetime | None) -> None:
+        progress.waiting_source = source if until is not None else None
+        progress.waiting_until = until
+
+    if isinstance(client, LichessClient):
+        client.on_wait = show_wait
     previous_import = (
         None if full or account.last_imported_at is None
         else _as_utc(account.last_imported_at)
@@ -1024,12 +1128,23 @@ async def _import_account(
     skipped_before = sum(stats.skipped_games.values())
     seen: set[str] = set()
     skipped_months: list[str] = []
+    # Where a download read as one range stopped (Lichess), if it did.
+    stopped_at: datetime | None = None
+    # This account's reported skips are the difference from these.
+    reported_before = Counter(stats.reported_skips)
+    variants_before = Counter(stats.reported_variants)
 
     # aclosing: when the import stops early (cancelled), the batches
     # still downloading ahead are stopped at once.
     async with aclosing(client.iter_batches(username, since)) as batches:
         async for batch in batches:
             if batch.games is None:
+                if batch.stopped_at is not None:
+                    stopped_at = (
+                        batch.stopped_at if stopped_at is None
+                        else min(stopped_at, batch.stopped_at)
+                    )
+                    continue
                 if batch.label not in skipped_months:
                     skipped_months.insert(0, batch.label)  # oldest first
                     stats.skipped_months.insert(0, batch.label)
@@ -1088,15 +1203,39 @@ async def _import_account(
             ", ".join(f"{k} {v}" for k, v in sorted(stats.skipped_games.items())),
         )
 
+    if stopped_at is not None:
+        stats.stopped_downloads.append(stopped_download_message(source, stopped_at))
+    elif (
+        isinstance(client, LichessClient) and previous_import is None
+        and not skipped_months and new_games == 0
+        and not await _has_games(session, pid, provider)
+    ):
+        # Nothing to analyse from this account: say what Lichess has. This
+        # note explains the account's skipped games itself.
+        account_skips = stats.reported_skips - reported_before
+        account_variants = stats.reported_variants - variants_before
+        stats.info_notes.append(lichess_empty_account_message(
+            username, account_skips, account_variants,
+            played=client.played_games, uploaded=client.uploaded_games,
+        ))
+        stats.reported_skips -= account_skips
+        stats.reported_variants -= account_variants
+
     # Final update. Reaching this line means the import was not
-    # aborted, so the watermark may move.
+    # aborted, so the watermark may move (not after a stopped download:
+    # the games older than where it stopped were not read).
     await _write_import_progress(session, pid, jid, stats)
     progress.total_items = stats.total_games
     row = await session.get(PlayerAccount, account.id)
-    if row is not None:
+    if row is not None and stopped_at is None:
         row.last_imported_at = import_watermark(datetime.now(timezone.utc), skipped_months)
     await sync_player_with_accounts(session, pid)
     await session.commit()
+    if stopped_at is not None:
+        logger.warning(
+            "The %s download for %s stopped at %s UTC; the watermark stays",
+            source, username, f"{stopped_at:%Y-%m-%d %H:%M}",
+        )
     if skipped_months:
         logger.warning(
             "Import from %s for %s skipped %d month(s): %s",
@@ -1261,6 +1400,13 @@ async def _store_game(
     stats.new_games += 1
     stats.imported_positions += game_unique_positions
     return game.id
+
+
+async def _has_games(session: AsyncSession, pid: uuid_mod.UUID, provider: str) -> bool:
+    """Whether the player has any game from ``provider``."""
+    return (await session.execute(
+        select(Game.id).where(Game.player_id == pid, Game.provider == provider).limit(1)
+    )).first() is not None
 
 
 async def _stored_game_ids(

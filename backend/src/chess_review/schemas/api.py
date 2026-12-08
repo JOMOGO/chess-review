@@ -216,6 +216,13 @@ class ImportStatusResponse(BaseModel):
     completed_at: datetime | None
     # import | recovery | reanalysis (NULL on old rows: an import).
     kind: str | None = None
+    # ``error`` only informs (no problem with the job; shown without a
+    # warning). From the running app's memory: False when it is not known.
+    note_is_info: bool = False
+    # While the import sits out a source's request to slow down: the
+    # source ("Lichess") and the moment it goes on.
+    waiting_source: str | None = None
+    waiting_until: datetime | None = None
 
     model_config = {"from_attributes": True}
 

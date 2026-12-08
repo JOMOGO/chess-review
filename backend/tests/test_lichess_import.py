@@ -4,6 +4,7 @@ deduplication. Made-up usernames and short home-made games; no network
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
@@ -27,18 +28,20 @@ from chess_review.ingestion.chesscom import BASE_URL as CHESSCOM_URL
 from chess_review.ingestion.chesscom import ChessComClient
 from chess_review.ingestion.lichess import (
     BASE_URL,
+    LIMITED_CHECK_MESSAGE,
+    LIMITED_MESSAGE,
     LichessClient,
     LichessPlayerNotFoundError,
-    month_periods,
+    LichessRateLimitedError,
     parse_lichess_game,
 )
 from chess_review.ingestion.pgn_parser import GameSkipped
 from chess_review.ingestion.source import game_url
-from chess_review.models import Game, ImportJob, Player
+from chess_review.models import Game, ImportJob, Player, PlayerAccount
 from chess_review.taskqueue import tasks
 from chess_review.taskqueue.manager import JobState
 
-from conftest import make_player, set_watermark
+from conftest import make_account, make_player, set_watermark
 
 USER = "TestPlayer"
 OTHER = "SecondPlayer"
@@ -333,21 +336,6 @@ def test_game_urls() -> None:
     assert game_url("lichess", "../x", "rapid", "black") is None
 
 
-def test_month_periods_newest_first_and_cut_at_the_bounds() -> None:
-    start = datetime(2026, 3, 20, tzinfo=timezone.utc)
-    end = datetime(2026, 5, 10, 12, tzinfo=timezone.utc)
-    periods = month_periods(_ms(start), _ms(end))
-    assert [p[0] for p in periods] == ["2026/05", "2026/04", "2026/03"]
-    assert periods[0][2] == _ms(end) and periods[-1][1] == _ms(start)
-    assert periods[1][1:] == (
-        _ms(datetime(2026, 4, 1, tzinfo=timezone.utc)), _ms(datetime(2026, 5, 1, tzinfo=timezone.utc)) - 1,
-    )
-    # Across a year boundary.
-    assert [p[0] for p in month_periods(
-        _ms(datetime(2025, 12, 31, tzinfo=timezone.utc)), _ms(datetime(2026, 1, 2, tzinfo=timezone.utc)),
-    )] == ["2026/01", "2025/12"]
-
-
 # --- the client against a fake Lichess -----------------------------------------------------
 
 class FakeLichess:
@@ -356,14 +344,18 @@ class FakeLichess:
     creation time (inclusive), ``max``, ``perfType``."""
 
     def __init__(self, router: respx.MockRouter, games: list[dict[str, Any]], *,
-                 username: str = USER, created: datetime | None = None) -> None:
+                 username: str = USER, created: datetime | None = None,
+                 count: dict[str, int] | None = None) -> None:
         self.games = games
         self.requests: list[dict[str, str]] = []
+        user: dict[str, Any] = {
+            "id": username.lower(), "username": username,
+            "createdAt": _ms(created or NOW - timedelta(days=70)),
+        }
+        if count is not None:
+            user["count"] = count
         self.user_route = router.get(f"{BASE_URL}/api/user/{username}").mock(
-            return_value=httpx.Response(200, json={
-                "id": username.lower(), "username": username,
-                "createdAt": _ms(created or NOW - timedelta(days=70)),
-            }),
+            return_value=httpx.Response(200, json=user),
         )
         self.games_route = router.route(
             method="GET", host="lichess.org", path=f"/api/games/user/{username}",
@@ -387,19 +379,14 @@ class FakeLichess:
 
 
 @pytest.fixture(autouse=True)
-def no_waiting(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Retries and the 429 pause are recorded instead of waited for."""
-    waits: list[float] = []
-
-    async def fake_sleep(seconds: float) -> None:
-        waits.append(seconds)
-
-    monkeypatch.setattr(lichess, "_sleep", fake_sleep)
-    monkeypatch.setattr(lichess, "_pause_until", 0.0)
+def no_waiting(monkeypatch: pytest.MonkeyPatch, lichess_waits: list[float]) -> list[float]:
+    """Retries, the 429 pause and the gaps between requests are recorded
+    instead of waited for (conftest's ``lichess_waits``); retries come
+    without a delay of their own."""
     monkeypatch.setattr(LichessClient, "retry_delays", (0.0, 0.0, 0.0))
     monkeypatch.setattr(LichessClient, "check_retry_delays", (0.0,))
     monkeypatch.setattr(ChessComClient, "retry_delays", (0.0, 0.0, 0.0))
-    return waits
+    return lichess_waits
 
 
 @pytest.fixture
@@ -415,76 +402,110 @@ async def _collect(client: LichessClient, since: datetime | None = None) -> list
     return out
 
 
-async def test_export_is_read_in_chunks_per_month(
-    router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch,
+async def test_whole_history_is_one_range_read_in_chunks(
+    router: respx.MockRouter,
 ) -> None:
-    monkeypatch.setattr(LichessClient, "chunk_size", 2)
-    this_month = NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    games = [_game(f"game{i:04d}", created=this_month + timedelta(minutes=i)) for i in range(5)]
-    older = _game("old00001", created=this_month - timedelta(days=20))
-    fake = FakeLichess(router, games + [older], created=this_month - timedelta(days=40))
+    """A full import of an account with games over several months: one
+    range from the creation date, newest first, ``chunk_size`` games per
+    request; each request continues at the oldest game of the one before."""
+    created = NOW - timedelta(days=130)
+    games = [_game(f"rng{i:05d}", created=NOW - timedelta(hours=11 * i + 1)) for i in range(250)]
+    fake = FakeLichess(router, games, created=created)
     client = LichessClient()
     try:
         batches = await _collect(client)
     finally:
         await client.close()
-    # Newest first, at most two per request; the next request continues
-    # from the oldest game of the previous one, which comes back (``until``
-    # is inclusive here) and is dropped as a duplicate.
-    current = f"{this_month.year:04d}/{this_month.month:02d}"
-    assert batches[:4] == [
-        (current, ["game0004", "game0003"]),
-        (current, ["game0002"]),
-        (current, ["game0001"]),
-        (current, ["game0000"]),
-    ]
-    assert ["old00001"] in [b[1] for b in batches]
-    first, second = fake.requests[0], fake.requests[1]
-    assert first["max"] == "2" and first["sort"] == "dateDesc"
-    assert int(second["until"]) == games[3]["createdAt"]
-    # The full import starts at the account's creation date: two months.
-    assert {r["since"] for r in fake.requests} >= {str(_ms(this_month - timedelta(days=40)))}
-    assert len({b[0] for b in batches}) == 2
+    assert LichessClient.chunk_size == 200
+    # Two requests for 250 games: 200, then the rest (the boundary game
+    # comes back, ``until`` being inclusive, and is dropped).
+    assert len(fake.requests) == 2
+    first, second = fake.requests
+    assert first["max"] == "200" and first["sort"] == "dateDesc"
+    assert first["since"] == second["since"] == str(_ms(created))
+    oldest_of_first = min(g["createdAt"] for g in games[:200])
+    assert int(second["until"]) == oldest_of_first
+    ids = [i for _, batch in batches for i in (batch or [])]
+    assert len(ids) == len(set(ids)) == 250
+    assert ids[0] == "rng00000"  # newest first
+    assert all(label == "games" for label, _ in batches)
 
 
-async def test_a_429_pauses_every_request_for_a_minute(
-    router: respx.MockRouter, no_waiting: list[float],
+async def test_a_429_is_logged_with_what_lichess_said(
+    router: respx.MockRouter, no_waiting: list[float], caplog: pytest.LogCaptureFixture,
 ) -> None:
     router.get(f"{BASE_URL}/api/user/{USER}").mock(side_effect=[
-        httpx.Response(429),
+        httpx.Response(
+            429, text="Too many requests. Try again later.",
+            headers={"Retry-After": "90", "X-RateLimit-Remaining": "0"},
+        ),
         httpx.Response(200, json={"id": "testplayer", "username": USER}),
     ])
     client = LichessClient()
+    caplog.set_level(logging.WARNING, logger="chess_review.ingestion.lichess")
     try:
-        await client.check_player(USER)
+        await client.get_user(USER)
     finally:
         await client.close()
-    assert any(w >= 59 for w in no_waiting), no_waiting
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Too many requests. Try again later." in logged
+    assert "Retry-After: 90" in logged and "x-ratelimit-remaining: 0" in logged.lower()
+    # The pause runs from the 429: Retry-After (longer than a minute) plus
+    # the margin; the retry then went through.
+    assert max(no_waiting) >= 90 + lichess.RATE_LIMIT_MARGIN_S
+    assert lichess.current_gap() == 2 * lichess.MIN_GAP_S
 
 
-async def test_a_month_that_keeps_failing_is_skipped(router: respx.MockRouter) -> None:
+async def test_requests_are_spaced_and_a_429_widens_the_gap(
+    router: respx.MockRouter, no_waiting: list[float],
+) -> None:
+    ok = httpx.Response(200, json={"id": "testplayer", "username": USER})
+    router.get(f"{BASE_URL}/api/user/{USER}").mock(side_effect=[ok, ok, httpx.Response(429), ok, ok])
+    client = LichessClient()
+    try:
+        await client.get_user(USER)   # the first request: no wait
+        await client.get_user(USER)   # one gap after the first response
+        await client.get_user(USER)   # a gap, a 429, the pause, then the retry
+        await client.get_user(USER)   # the wider gap
+    finally:
+        await client.close()
+    pause = lichess.RATE_LIMIT_WAIT_S + lichess.RATE_LIMIT_MARGIN_S
+    assert no_waiting == [lichess.MIN_GAP_S, lichess.MIN_GAP_S, pause, 2 * lichess.MIN_GAP_S]
+
+
+async def test_the_check_gives_up_after_a_second_429(router: respx.MockRouter) -> None:
+    route = router.get(f"{BASE_URL}/api/user/{USER}").mock(return_value=httpx.Response(429))
+    client = LichessClient()
+    try:
+        with pytest.raises(LichessRateLimitedError) as exc:
+            await client.check_player(USER)
+    finally:
+        await client.close()
+    assert str(exc.value) == LIMITED_CHECK_MESSAGE
+    assert route.call_count == 2
+
+
+async def test_a_request_that_keeps_failing_ends_the_range(router: respx.MockRouter) -> None:
     created = NOW - timedelta(days=40)
     router.get(f"{BASE_URL}/api/user/{USER}").mock(return_value=httpx.Response(
         200, json={"id": "testplayer", "username": USER, "createdAt": _ms(created)},
     ))
-    calls: list[str] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.params["since"])
-        if len(calls) <= 4:  # the newest month fails every attempt
-            return httpx.Response(503)
-        return httpx.Response(200, content=(json.dumps(_game("ok000001", created=created)) + "\n").encode())
-
-    router.route(method="GET", host="lichess.org", path=f"/api/games/user/{USER}").mock(side_effect=answer)
+    route = router.route(method="GET", host="lichess.org", path=f"/api/games/user/{USER}").mock(
+        return_value=httpx.Response(503),
+    )
     client = LichessClient()
     try:
-        batches = await _collect(client)
+        batches = []
+        async for batch in client.iter_batches(USER):
+            batches.append(batch)
     finally:
         await client.close()
-    current = f"{NOW.year:04d}/{NOW.month:02d}"
-    assert batches[0] == (current, None)
-    assert ("ok000001" in sum((b[1] or [] for b in batches), []))
-    assert len(set(calls[:4])) == 1  # one month, four attempts
+    # Four attempts, then the range ends where it stopped (here: at once).
+    assert route.call_count == 4
+    assert len(batches) == 1 and batches[0].games is None
+    assert batches[0].stopped_at is not None
+    # ``until`` of the first request: the moment the import started.
+    assert abs((batches[0].stopped_at - datetime.now(timezone.utc)).total_seconds()) < 60
 
 
 async def test_unknown_or_closed_user(router: respx.MockRouter) -> None:
@@ -511,18 +532,23 @@ async def _lichess_player(session: AsyncSession, username: str = USER) -> Player
 
 
 async def _run_import(
-    player: Player, *, full: bool = False,
+    player: Player, *, full: bool = False, progress: JobState | None = None,
+    job_id: uuid.UUID | None = None,
 ) -> tuple[tasks._Stats, list[str]]:
     """``tasks._import_games`` for the player: every account through its
     own source client (respx answers them)."""
     async with async_session() as s:
         job = ImportJob(player_id=player.id, status="running")
+        if job_id is not None:
+            job.id = job_id
         s.add(job)
         await s.commit()
         jid = job.id
     stats = tasks._Stats()
     queue: asyncio.Queue[str] = asyncio.Queue()
-    await tasks._import_games(player.id, jid, stats, JobState(), queue, full=full)
+    await tasks._import_games(
+        player.id, jid, stats, progress or JobState(), queue, full=full,
+    )
     items = []
     while not queue.empty():
         items.append(queue.get_nowait())
@@ -685,6 +711,295 @@ async def test_import_and_analyze_picks_the_source_from_the_account(
     monkeypatch.setattr(tasks, "_import_account", fake_account)
     await tasks.import_and_analyze(str(player.id), job_id=str(job.id), sf_pool=_Pool(), progress=JobState())
     assert seen == [("LichessClient", USER)]
+
+
+# --- one range: stops, the watermark, lasting limits, empty accounts ------------------------
+
+NAME = "alice"
+
+
+class _EmptyPool:
+    """An engine pool that is available but never asked: these imports
+    store no game, so the analysis has nothing to do."""
+
+    available = True
+    pool_size = 1
+
+
+async def _account(pid: uuid.UUID, provider: str) -> PlayerAccount:
+    async with async_session() as s:
+        return (await s.execute(
+            select(PlayerAccount).where(
+                PlayerAccount.player_id == pid, PlayerAccount.provider == provider,
+            )
+        )).scalar_one()
+
+
+async def _job_row(jid: uuid.UUID) -> ImportJob:
+    async with async_session() as s:
+        job = await s.get(ImportJob, jid)
+        assert job is not None
+        return job
+
+
+async def _new_job(session: AsyncSession, player: Player) -> ImportJob:
+    job = ImportJob(player_id=player.id, status="pending")
+    session.add(job)
+    await session.commit()
+    return job
+
+
+def _failing_after(fake: FakeLichess, ok_requests: int) -> list[int]:
+    """Let the fake export answer ``ok_requests`` requests, then fail every
+    attempt with a 503 (the games stay where they are for a later import).
+    Returns the list of statuses sent."""
+    sent: list[int] = []
+    answer = fake.answer
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        if len([s for s in sent if s == 200]) >= ok_requests:
+            sent.append(503)
+            return httpx.Response(503)
+        sent.append(200)
+        return answer(request)
+
+    fake.games_route.mock(side_effect=flaky)
+    return sent
+
+
+async def test_empty_account_costs_one_lookup_and_ends_with_a_clear_note(
+    session: AsyncSession, router: respx.MockRouter,
+) -> None:
+    player = await _lichess_player(session, NAME)
+    job = await _new_job(session, player)
+    fake = FakeLichess(router, [], username=NAME, created=NOW - timedelta(days=2000),
+                       count={"all": 0, "import": 0})
+    progress = JobState()
+    await asyncio.wait_for(tasks.import_and_analyze(
+        str(player.id), job_id=str(job.id), sf_pool=_EmptyPool(), progress=progress,
+    ), 10)
+    assert fake.user_route.call_count == 1
+    assert fake.requests == []  # count.all is 0: no export request at all
+    stored = await _job_row(job.id)
+    assert stored.status == "done"
+    assert stored.error == f"Lichess has no games played by {NAME}."
+    assert progress.note_is_info  # informs; no problem with the import
+    assert (await _account(player.id, "lichess")).last_imported_at is not None
+
+
+async def test_empty_account_without_counts_costs_one_export_request(
+    session: AsyncSession, router: respx.MockRouter,
+) -> None:
+    player = await _lichess_player(session, NAME)
+    await session.commit()
+    fake = FakeLichess(router, [], username=NAME, created=NOW - timedelta(days=2000))
+    stats, _ = await _run_import(player)
+    assert fake.user_route.call_count == 1 and len(fake.requests) == 1
+    assert stats.info_notes == [f"Lichess has no games played by {NAME}."]
+    assert tasks._job_notes(stats) == []
+
+
+async def test_the_owners_case_replayed(
+    session: AsyncSession, router: respx.MockRouter, no_waiting: list[float],
+) -> None:
+    """An account created about six years ago with one game played there,
+    from a set-up position, and 76 games uploaded for analysis: a lookup
+    and one export request, no long waits, and a note that says so."""
+    player = await _lichess_player(session, NAME)
+    job = await _new_job(session, player)
+    created = NOW - timedelta(days=71 * 30)
+    setup = _game("setup001", created=NOW - timedelta(days=900), variant="fromPosition",
+                  white=NAME)
+    fake = FakeLichess(router, [setup], username=NAME, created=created,
+                       count={"all": 1, "import": 76})
+    progress = JobState()
+    await asyncio.wait_for(tasks.import_and_analyze(
+        str(player.id), job_id=str(job.id), sf_pool=_EmptyPool(), progress=progress,
+    ), 10)
+    assert fake.user_route.call_count == 1 and len(fake.requests) == 1
+    assert fake.requests[0]["since"] == str(_ms(created))
+    assert all(w <= lichess.MIN_GAP_S for w in no_waiting), no_waiting
+    stored = await _job_row(job.id)
+    assert stored.status == "done"
+    assert stored.error == (
+        f"Lichess has 1 game played by {NAME}, and it started from a set-up position, "
+        "which the analysis can't use. The 76 games uploaded to Lichess for analysis are "
+        "not games played there and are not imported."
+    )
+    assert progress.note_is_info
+
+
+async def test_empty_account_note_names_every_reason_and_only_on_a_first_import(
+    session: AsyncSession, router: respx.MockRouter,
+) -> None:
+    player = await _lichess_player(session, NAME)
+    await session.commit()
+    games = [
+        _game("c960aaaa", created=NOW - timedelta(days=3), variant="chess960", white=NAME),
+        _game("setupbbb", created=NOW - timedelta(days=4), variant="fromPosition", white=NAME),
+        _game("setupccc", created=NOW - timedelta(days=5), variant="fromPosition", white=NAME),
+    ]
+    FakeLichess(router, games, username=NAME, created=NOW - timedelta(days=10),
+                count={"all": 3, "import": 1})
+    stats, _ = await _run_import(player)
+    assert stats.info_notes == [
+        f"Lichess has 3 games played by {NAME}, and the analysis can't use any of them: "
+        "1 in another chess variant (chess960); 2 from a set-up starting position. "
+        "The 1 game uploaded to Lichess for analysis is not a game played there and is "
+        "not imported."
+    ]
+    # Not said twice: the general note about skipped games leaves them out.
+    assert tasks._job_notes(stats) == []
+    # The next (incremental) import says nothing: the card stays quiet.
+    again, _ = await _run_import(player)
+    assert again.info_notes == [] and tasks._job_notes(again) == []
+
+
+async def test_a_download_that_stops_keeps_the_watermark_full_import(
+    session: AsyncSession, router: respx.MockRouter,
+) -> None:
+    player = await _lichess_player(session, NAME)
+    await session.commit()
+    games = [_game(f"stp{i:05d}", created=NOW - timedelta(hours=7 * i + 1), white=NAME)
+             for i in range(250)]
+    fake = FakeLichess(router, games, username=NAME, created=NOW - timedelta(days=120))
+    _failing_after(fake, ok_requests=1)
+
+    stats, _ = await _run_import(player)
+
+    assert len(await _games_of(player.id)) == 200
+    oldest = datetime.fromtimestamp(min(g["createdAt"] for g in games[:200]) / 1000, tz=timezone.utc)
+    assert tasks._job_notes(stats) == [
+        f"The Lichess download stopped at {oldest:%m-%Y}; the rest is fetched at the next import."
+    ]
+    assert stats.info_notes == []
+    # A first import stays a first import: the next one reads the whole range.
+    assert (await _account(player.id, "lichess")).last_imported_at is None
+
+    fake.games_route.mock(side_effect=fake.answer)
+    fake.requests.clear()
+    stats, _ = await _run_import(player)
+    assert tasks._job_notes(stats) == []
+    stored = await _games_of(player.id)
+    assert len(stored) == len({g.provider_game_id for g in stored}) == 250
+    assert fake.requests[0]["since"] == str(_ms(NOW - timedelta(days=120)))
+    assert (await _account(player.id, "lichess")).last_imported_at is not None
+
+
+async def test_a_download_that_stops_keeps_the_watermark_incremental_import(
+    session: AsyncSession, router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(LichessClient, "chunk_size", 2)
+    player = await _lichess_player(session, NAME)
+    mark = NOW - timedelta(days=5)
+    await set_watermark(session, player, mark)
+    await session.commit()
+    games = [_game(f"inc{i:05d}", created=NOW - timedelta(hours=10 * i + 1), white=NAME)
+             for i in range(5)]
+    fake = FakeLichess(router, games, username=NAME, created=NOW - timedelta(days=300))
+    _failing_after(fake, ok_requests=1)
+
+    stats, _ = await _run_import(player)
+    window = str(_ms(mark - timedelta(days=1)))
+    assert {r["since"] for r in fake.requests} == {window}
+    assert "download stopped at" in " ".join(tasks._job_notes(stats))
+    # Unchanged, so the next import starts from the same moment again.
+    held = (await _account(player.id, "lichess")).last_imported_at
+    assert held is not None and tasks._as_utc(held) == mark
+
+    fake.games_route.mock(side_effect=fake.answer)
+    fake.requests.clear()
+    await _run_import(player)
+    assert fake.requests[0]["since"] == window
+    assert sorted(g.provider_game_id for g in await _games_of(player.id)) == sorted(
+        g["id"] for g in games
+    )
+
+
+async def test_a_lichess_stop_holds_only_its_own_watermark(
+    session: AsyncSession, router: respx.MockRouter,
+) -> None:
+    from test_import_flow import _raw
+
+    player = await make_player(session, "ccname")
+    await make_account(session, player, "lichess", NAME)
+    await session.commit()
+    month = f"{CHESSCOM_URL}/player/ccname/games/2026/05"
+    router.get(f"{CHESSCOM_URL}/player/ccname/games/archives").mock(
+        return_value=httpx.Response(200, json={"archives": [month]}),
+    )
+    raw = _raw("8001", ["e4", "e5"], datetime(2026, 5, 3, tzinfo=timezone.utc))
+    raw["pgn"] = raw["pgn"].replace("testplayer", "ccname")
+    router.get(month).mock(return_value=httpx.Response(200, json={"games": [raw]}))
+    fake = FakeLichess(router, [_game("li000001", white=NAME)], username=NAME,
+                       created=NOW - timedelta(days=30))
+    _failing_after(fake, ok_requests=0)
+
+    stats, _ = await _run_import(player)
+
+    assert [(g.provider, g.provider_game_id) for g in await _games_of(player.id)] == [
+        ("chesscom", "8001"),
+    ]
+    assert (await _account(player.id, "chesscom")).last_imported_at is not None
+    assert (await _account(player.id, "lichess")).last_imported_at is None
+    assert "The Lichess download stopped at" in " ".join(tasks._job_notes(stats))
+
+
+async def test_a_lasting_rate_limit_stops_the_account_not_the_job(
+    session: AsyncSession, router: respx.MockRouter, no_waiting: list[float],
+) -> None:
+    from test_import_flow import _raw
+    from test_lichess_cloud_gate import _FakeEnginePool
+
+    player = await make_player(session, "ccname")
+    await make_account(session, player, "lichess", NAME)
+    job = await _new_job(session, player)
+    month = f"{CHESSCOM_URL}/player/ccname/games/2026/05"
+    router.get(f"{CHESSCOM_URL}/player/ccname/games/archives").mock(
+        return_value=httpx.Response(200, json={"archives": [month]}),
+    )
+    raw = _raw("8001", ["e4", "e5"], datetime(2026, 5, 3, tzinfo=timezone.utc))
+    raw["pgn"] = raw["pgn"].replace("testplayer", "ccname")
+    router.get(month).mock(return_value=httpx.Response(200, json={"games": [raw]}))
+    fake = FakeLichess(router, [_game("li000001", white=NAME)], username=NAME,
+                       created=NOW - timedelta(days=30))
+    fake.games_route.mock(return_value=httpx.Response(429))
+
+    progress = JobState()
+    await asyncio.wait_for(tasks.import_and_analyze(
+        str(player.id), job_id=str(job.id), sf_pool=_FakeEnginePool(), progress=progress,
+    ), 10)
+
+    # Two export requests (the second after the pause), then it stops.
+    assert fake.games_route.call_count == LichessClient.rate_limit_attempts == 2
+    pause = lichess.RATE_LIMIT_WAIT_S + lichess.RATE_LIMIT_MARGIN_S
+    assert [w for w in no_waiting if w > lichess.MAX_GAP_S] == [pause]
+    stored = await _job_row(job.id)
+    assert stored.status == "done" and not progress.note_is_info
+    assert stored.error == f"The import from Lichess ({NAME}) stopped: {LIMITED_MESSAGE}"
+    assert [g.provider_game_id for g in await _games_of(player.id)] == ["8001"]
+    assert (await _account(player.id, "lichess")).last_imported_at is None
+    assert (await _account(player.id, "chesscom")).last_imported_at is not None
+    assert progress.waiting_until is None and progress.waiting_source is None
+
+
+async def test_a_lasting_rate_limit_on_the_only_account_fails_the_job(
+    session: AsyncSession, router: respx.MockRouter,
+) -> None:
+    player = await _lichess_player(session, NAME)
+    job = await _new_job(session, player)
+    router.get(f"{BASE_URL}/api/user/{NAME}").mock(return_value=httpx.Response(429))
+
+    class _NoAnalysis:
+        available = False
+
+    with pytest.raises(LichessRateLimitedError):
+        await tasks.import_and_analyze(
+            str(player.id), job_id=str(job.id), sf_pool=_NoAnalysis(), progress=JobState(),
+        )
+    stored = await _job_row(job.id)
+    assert stored.status == "failed" and stored.error is not None
+    assert LIMITED_MESSAGE in stored.error
 
 
 # --- deduplication per player ----------------------------------------------------------
@@ -889,3 +1204,123 @@ async def test_game_endpoints_name_the_source_and_link_to_it(
     detail = (await http.get(f"/api/games/{listing[0]['id']}")).json()
     assert detail["source_url"] == "https://lichess.org/abcd1234/black"
     assert detail["provider"] == "lichess"
+
+
+class _TaskManagerStub:
+    """What ``import_status`` asks of the app's ``TaskManager``."""
+
+    def __init__(self) -> None:
+        self.states: dict[str, JobState] = {}
+
+    def state_for_key(self, job_key: str) -> JobState | None:
+        return self.states.get(job_key)
+
+
+def _status_app(tm: _TaskManagerStub) -> httpx.AsyncClient:
+    app = FastAPI()
+    app.include_router(players_api.router, prefix="/api")
+    app.state.task_manager = tm
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+async def test_the_waiting_note_shows_during_a_pause_and_goes_after(
+    session: AsyncSession, router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    player = await _lichess_player(session, NAME)
+    await session.commit()
+    fake = FakeLichess(router, [_game("wait0001", white=NAME, created=NOW - timedelta(days=1))],
+                       username=NAME, created=NOW - timedelta(days=30))
+    answer, sent = fake.answer, []
+
+    def first_429(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(429) if len(sent) == 1 else answer(request)
+
+    fake.games_route.mock(side_effect=first_429)
+    # The pause blocks until the test lets it go; gaps pass at once.
+    paused, release = asyncio.Event(), asyncio.Event()
+    now = [5_000.0]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += seconds
+        if seconds > lichess.MAX_GAP_S:
+            paused.set()
+            await release.wait()
+
+    monkeypatch.setattr(lichess, "_sleep", sleep)
+    monkeypatch.setattr(lichess, "_clock", lambda: now[0])
+    tm = _TaskManagerStub()
+    progress = JobState(status="running")
+    jid = uuid.uuid4()
+    tm.states[str(jid)] = progress
+    url = f"/api/players/{player.id}/import/status"
+    async with _status_app(tm) as http:
+        task = asyncio.create_task(_run_import(player, progress=progress, job_id=jid))
+        try:
+            await asyncio.wait_for(paused.wait(), 5)
+            during = (await http.get(url)).json()
+        finally:
+            release.set()
+        await asyncio.wait_for(task, 5)
+        after = (await http.get(url)).json()
+    assert during["status"] == "running" and during["waiting_source"] == "Lichess"
+    until = datetime.fromisoformat(during["waiting_until"])
+    assert until.tzinfo is not None
+    assert timedelta(seconds=55) < until - datetime.now(timezone.utc) < timedelta(seconds=70)
+    assert after["waiting_until"] is None and after["waiting_source"] is None
+    assert [g.provider_game_id for g in await _games_of(player.id)] == ["wait0001"]
+
+
+async def test_the_wait_ends_with_the_next_answer(router: respx.MockRouter) -> None:
+    router.get(f"{BASE_URL}/api/user/{USER}").mock(side_effect=[
+        httpx.Response(429), httpx.Response(200, json={"id": "testplayer", "username": USER}),
+    ])
+    seen: list[datetime | None] = []
+    client = LichessClient()
+    client.on_wait = seen.append
+    try:
+        await client.get_user(USER)
+    finally:
+        await client.close()
+    assert len(seen) == 2 and seen[0] is not None and seen[1] is None
+
+
+async def test_status_says_whether_the_note_only_informs(
+    session: AsyncSession,
+) -> None:
+    player = await _lichess_player(session, NAME)
+    job = ImportJob(player_id=player.id, status="done",
+                    error=f"Lichess has no games played by {NAME}.")
+    session.add(job)
+    await session.commit()
+    tm = _TaskManagerStub()
+    url = f"/api/players/{player.id}/import/status"
+    async with _status_app(tm) as http:
+        # Not known in memory (say, after a restart): shown as a warning.
+        assert (await http.get(url)).json()["note_is_info"] is False
+        tm.states[str(job.id)] = JobState(status="done", note_is_info=True)
+        body = (await http.get(url)).json()
+    assert body["note_is_info"] is True and body["waiting_until"] is None
+
+
+async def test_a_finished_job_stays_findable_by_its_key() -> None:
+    from chess_review.taskqueue.manager import TaskManager
+
+    async def job(*, progress: JobState) -> None:
+        progress.note_is_info = True
+
+    tm = TaskManager()
+    await tm.start()
+    try:
+        await tm.enqueue(job, job_key="k1")
+        for _ in range(200):
+            state = tm.state_for_key("k1")
+            if state is not None and state.status == "done":
+                break
+            await asyncio.sleep(0.005)
+        assert tm.find("k1") is None  # no longer cancellable
+        state = tm.state_for_key("k1")
+        assert state is not None and state.status == "done" and state.note_is_info
+        assert tm.state_for_key("unknown") is None
+    finally:
+        await tm.stop()

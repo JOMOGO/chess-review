@@ -533,6 +533,9 @@ async def test_import_status_prefers_active_job(session: AsyncSession) -> None:
                            started_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
     session.add_all([active, newer_done])
     await session.commit()
+    # An app without a task manager (say, in a test): the row alone.
+    request: Any = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
     async with async_session() as s:
-        shown = await players_api.import_status(player.id, session=s)
+        shown = await players_api.import_status(player.id, request, session=s)
     assert shown is not None and shown.id == active.id
+    assert shown.waiting_until is None and shown.note_is_info is False
