@@ -180,6 +180,20 @@ export function removeAccount(playerId: string, accountId: string) {
   });
 }
 
+// What removing the player would delete (everything of it), and whether it can
+// be removed now.
+export function getPlayerRemoval(playerId: string) {
+  return request<PlayerRemovalPreview>(`/players/${playerId}/removal`);
+}
+
+// Removes the player and all of its data (accounts, games, notes, bookmarks,
+// practice history, daily sets, repertoire) after a copy of the database. 409
+// while a job of the player runs; 500 when no copy could be made (nothing
+// removed). The last player may be removed too.
+export function removePlayer(playerId: string) {
+  return request<PlayerRemovalResult>(`/players/${playerId}`, { method: 'DELETE' });
+}
+
 // Every player in the local database, most recently imported first
 // (never-imported players last).
 export function listPlayers() {
@@ -717,6 +731,34 @@ export interface AccountRemovalPreview {
 /** What was deleted, the player as it is now, and the copy made first. */
 export interface AccountRemovalResult extends AccountRemovalPreview {
   player: Player;
+  /** The database copy made before deleting; null for a database that is not a file. */
+  backup_path: string | null;
+}
+
+/** What removing a player would delete (all of it), and whether it can be
+ * removed now. */
+export interface PlayerRemovalPreview {
+  /** The player as it is (name, accounts). */
+  player: Player;
+  accounts: number;
+  games: number;
+  analyzed_games: number;
+  games_with_notes: number;
+  bookmarked_games: number;
+  practice_attempts: number;
+  /** Days with a daily practice set ("Today's 10"), and their positions. */
+  daily_sets: number;
+  daily_items: number;
+  repertoire_moves: number;
+  /** Finished import and analysis jobs. */
+  import_jobs: number;
+  /** False while a job of the player runs; `reason` then says why. */
+  can_remove: boolean;
+  reason: string | null;
+}
+
+/** What was deleted (`player` as it was) and the copy made first. */
+export interface PlayerRemovalResult extends PlayerRemovalPreview {
   /** The database copy made before deleting; null for a database that is not a file. */
   backup_path: string | null;
 }

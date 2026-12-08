@@ -11,8 +11,8 @@ from the ``(player_id, analyzed_at)`` index alone). An import adds games, an
 analysis sets ``analyzed_at`` (to the current time), and a reset clears it;
 each changes the fingerprint, so a stale answer is never served after the
 data changed, whoever changed it. Games are only deleted when an account
-is removed from a player (``api/players.py``), which clears the whole
-cache.
+is removed from a player or a player is removed (``api/players.py``),
+which clears the whole cache.
 Classifications, motifs and endgame rows only change together with
 ``analyzed_at``.
 

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -23,6 +23,8 @@ interface ImportPageState {
   playerGone?: boolean
   username?: string
   provider?: string
+  // Set by Settings after the user removed a player (the backup made first).
+  removed?: { username: string; backupPath: string | null }
 }
 
 const SOURCE_OPTIONS = PROVIDERS.map((p) => ({ value: p, label: providerName(p) }))
@@ -112,6 +114,8 @@ export default function PlayerImport() {
           to import your games again.
         </p>
       )}
+
+      {navState?.removed && <RemovedNotice {...navState.removed} />}
 
       <div className="mb-3">
         <SegmentedControl
@@ -211,6 +215,24 @@ export default function PlayerImport() {
 
       <KnownPlayers currentId={current?.id} />
     </div>
+  )
+}
+
+// What the removal of a player did (Settings → Remove player brings the user
+// here). It takes the focus, so a screen reader reads it after the move.
+function RemovedNotice({ username, backupPath }: { username: string; backupPath: string | null }) {
+  const ref = useRef<HTMLParagraphElement>(null)
+  useEffect(() => { ref.current?.focus() }, [])
+  return (
+    <p ref={ref} tabIndex={-1} role="status"
+      className="mb-4 text-sm max-w-md text-center focus:outline-none"
+      style={{ color: 'var(--text-secondary)' }}>
+      Removed the player <strong style={{ color: 'var(--text-primary)' }}>{username}</strong> and
+      all its data.{' '}
+      {backupPath
+        ? <>The database as it was before is saved as <code className="[overflow-wrap:anywhere]">{backupPath}</code>.</>
+        : null}
+    </p>
   )
 }
 

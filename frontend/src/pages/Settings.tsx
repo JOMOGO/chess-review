@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  getAccountRemoval, getImportStatus, getReanalysisEstimate, getSettingEstimate, getSettings,
-  isApiError, linkAccount, openSettingsPath, removeAccount, retryEngine,
+  getAccountRemoval, getImportStatus, getPlayerRemoval, getReanalysisEstimate, getSettingEstimate,
+  getSettings, isApiError, linkAccount, openSettingsPath, removeAccount, removePlayer, retryEngine,
   startBenchmark, startImport, startReanalysis, updateSettings, USERNAME_PATTERN,
   type Account, type AccountRemovalResult, type AnalysisProfile, type AppSettings, type Player,
   type ProfileKey, type Provider, type ReanalysisMode, type SettingEstimate, type SettingsUpdate,
@@ -13,10 +13,10 @@ import { LoadingRegion, Skeleton, SkeletonCard, SkeletonText } from '../componen
 import InfoTip from '../components/InfoTip'
 import SegmentedControl from '../components/SegmentedControl'
 import DisclosureArrow from '../components/DisclosureArrow'
-import { setStoredImport } from '../lib/storage'
+import { forgetPlayer, setStoredImport } from '../lib/storage'
 import { useImportRunning, usePlayer, useStoredPlayer } from '../lib/usePlayerData'
 import { playerProviders, providerName, providersName, PROVIDERS, toProvider } from '../lib/provider'
-import { refreshAfterAccountChange } from '../lib/refresh'
+import { dropCachedData, refreshAfterAccountChange } from '../lib/refresh'
 import { formatDateTime, plural } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
 
@@ -903,6 +903,178 @@ function Accounts({ player }: { player: Player }) {
         style={{ color: done?.error ? 'var(--text-danger)' : 'var(--text-secondary)' }}>
         {done?.text}
       </p>
+      <RemovePlayer player={player} />
+    </div>
+  )
+}
+
+// Remove the player with all of its data: the way out for a player entered with
+// a mistyped name, or one no longer wanted. Afterwards the app shows what it
+// shows without a stored player: the import page, with the other players (if
+// any) to pick from.
+function RemovePlayer({ player }: { player: Player }) {
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const [confirming, setConfirming] = useState(false)
+  const [removing, setRemoving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const panelId = useId()
+  const providers = playerProviders(player)
+  // What removing it would delete, asked when the confirmation opens (and
+  // again each time: counts and whether a job runs change).
+  const preview = useQuery({
+    queryKey: ['playerRemoval', player.id],
+    queryFn: () => getPlayerRemoval(player.id),
+    enabled: confirming,
+    staleTime: 0,
+    gcTime: 0,
+  })
+
+  const close = () => {
+    setConfirming(false)
+    setError(null)
+    // Back to the button that opened it.
+    requestAnimationFrame(() => buttonRef.current?.focus())
+  }
+
+  // The confirmation takes the focus when it opens; Escape closes it.
+  useEffect(() => {
+    if (confirming) panelRef.current?.focus()
+  }, [confirming])
+
+  const remove = () => {
+    setRemoving(true)
+    setError(null)
+    removePlayer(player.id)
+      .then((result) => {
+        // In this order: nothing may ask for the removed player any more
+        // (the stored player and its job first, then away from its pages,
+        // then every cached answer).
+        forgetPlayer(player.id)
+        navigate('/', {
+          replace: true,
+          state: { removed: { username: result.player.username, backupPath: result.backup_path } },
+        })
+        dropCachedData(queryClient)
+      })
+      .catch((e: unknown) => {
+        setError(e instanceof Error ? e.message : 'Could not remove the player.')
+        setRemoving(false)
+      })
+  }
+
+  const p = preview.data
+  const accounts = p?.player.accounts ?? player.accounts
+  return (
+    <div className="mt-3">
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={() => setConfirming(true)}
+        disabled={confirming}
+        aria-expanded={confirming}
+        aria-controls={confirming ? panelId : undefined}
+        aria-label={`Remove player ${player.username}…`}
+        className={outlineButton}
+      >
+        Remove player…
+      </button>
+      {confirming && (
+        <div
+          ref={panelRef}
+          id={panelId}
+          tabIndex={-1}
+          role="group"
+          aria-label={`Remove the player ${player.username}`}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !removing) {
+              e.stopPropagation()
+              close()
+            }
+          }}
+          className="mt-2 rounded border p-2 text-xs focus:outline-none focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+          style={{ borderColor: 'var(--danger)' }}
+        >
+          <div aria-live="polite">
+            {preview.isLoading ? (
+              <p style={{ color: 'var(--text-secondary)' }}>Counting what would be deleted…</p>
+            ) : preview.isError ? (
+              <p style={{ color: 'var(--text-danger)' }}>
+                Could not count what would be deleted: {preview.error.message}
+              </p>
+            ) : p ? (
+              <>
+                <p style={{ color: 'var(--text-primary)' }}>
+                  Remove the player <strong>{p.player.username}</strong> and all its data? This
+                  deletes from Chess Review:
+                </p>
+                <ul className="list-disc pl-5 mt-1 space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  <li className="[overflow-wrap:anywhere]">
+                    {accounts.length > 1
+                      ? <>its accounts: {accounts.map((a, i) => (
+                          <span key={a.id}>{i > 0 && ' and '}{providerName(a.provider)} {a.username}</span>
+                        ))}</>
+                      : `its ${providersName(providers)} account ${accounts[0]?.username ?? player.username}`}
+                  </li>
+                  <li>
+                    {p.games > 0
+                      ? `${plural(p.games, 'game')}${
+                        p.analyzed_games === 0 ? ''
+                          : p.analyzed_games === p.games ? ' with their analysis'
+                            : ` (${num(p.analyzed_games)} analyzed) with their analysis`}`
+                      : 'no games'}
+                  </li>
+                  <li>{p.games_with_notes > 0 ? `your notes on ${plural(p.games_with_notes, 'game')}` : 'no notes'}</li>
+                  <li>{p.bookmarked_games > 0 ? plural(p.bookmarked_games, 'bookmark') : 'no bookmarks'}</li>
+                  <li>{p.practice_attempts > 0 ? plural(p.practice_attempts, 'practice attempt') : 'no practice attempts'}</li>
+                  <li>
+                    {p.daily_sets > 0
+                      ? `your daily practice sets (${plural(p.daily_sets, 'day')}) and your streak`
+                      : 'no daily practice sets'}
+                  </li>
+                  <li>
+                    {p.repertoire_moves > 0
+                      ? `your repertoire (${plural(p.repertoire_moves, 'move')})`
+                      : 'no repertoire'}
+                  </li>
+                </ul>
+                <p className="mt-1" style={{ color: 'var(--text-secondary)' }}>
+                  Other players and their data stay. Before anything is deleted, Chess Review saves
+                  a copy of its database next to it; the removal can&apos;t be undone from inside
+                  the app.{' '}
+                  {providers.length > 1
+                    ? `Nothing changes on ${providersName(providers)} themselves.`
+                    : `Nothing changes on ${providersName(providers)} itself.`}
+                </p>
+                {!p.can_remove && p.reason && (
+                  <p className="mt-1" style={{ color: 'var(--warning)' }}>
+                    <span aria-hidden>⚠ </span>{p.reason}
+                  </p>
+                )}
+              </>
+            ) : null}
+          </div>
+          {error && (
+            <p role="alert" className="mt-1" style={{ color: 'var(--text-danger)' }}>{error}</p>
+          )}
+          <div className="mt-1.5 flex gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={remove}
+              disabled={!p || !p.can_remove || removing}
+              className="px-2 py-1 border rounded disabled:opacity-40 transition-colors [overflow-wrap:anywhere] text-left"
+              style={{ borderColor: 'var(--danger)', color: 'var(--text-danger)' }}
+            >
+              {removing ? 'Removing…' : `Remove ${p?.player.username ?? player.username} and all its data`}
+            </button>
+            <button type="button" onClick={close} disabled={removing} className={outlineButton}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

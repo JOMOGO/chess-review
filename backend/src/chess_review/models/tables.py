@@ -483,7 +483,8 @@ class RepertoireMove(Base):
     User-written data that belongs to the player (the person), not to any
     game: only the repertoire endpoints (``api/repertoire.py``) write it.
     Imports, analysis, re-analysis, resets by a migration and removing an
-    account leave it alone. Created by migration 23 on existing databases.
+    account leave it alone; removing the player deletes it. Created by
+    migration 23 on existing databases.
     """
 
     __tablename__ = "repertoire_moves"

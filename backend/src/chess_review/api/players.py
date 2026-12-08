@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import ColumnElement, and_, case, delete, func, select
+from sqlalchemy import ColumnElement, Select, and_, case, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ from chess_review.models import (
     PracticeAttempt,
     PracticeDailyItem,
     PracticeDailyNoSet,
+    RepertoireMove,
     WonPosition,
 )
 from chess_review.schemas import (
@@ -38,6 +39,8 @@ from chess_review.schemas import (
     ImportStatusResponse,
     LinkAccountRequest,
     PlayerOut,
+    PlayerRemovalPreview,
+    PlayerRemovalResult,
     PlayerSummary,
     ReanalysisEstimate,
 )
@@ -226,7 +229,8 @@ async def get_player(
 
 # Serialises check-then-create in start_import, so two requests arriving
 # together can't both see "no active job" and each start one. Removing an
-# account takes it too, so no job starts while its games are deleted.
+# account or a player takes it too, so no job starts while its games are
+# deleted.
 _start_lock = asyncio.Lock()
 
 
@@ -300,12 +304,28 @@ async def link_account(
     return await player_out(session, player)
 
 
-async def _account_of(
-    session: AsyncSession, player_id: uuid.UUID, account_id: uuid.UUID,
-) -> tuple[Player, PlayerAccount]:
+async def _player_of(session: AsyncSession, player_id: uuid.UUID) -> Player:
     player = await session.get(Player, player_id)
     if player is None:
         raise HTTPException(status_code=404, detail="Player not found")
+    return player
+
+
+async def _still_there(session: AsyncSession, player_id: uuid.UUID) -> None:
+    """404 when the player was removed after the caller looked it up: read
+    again under the start lock (``session.get`` would answer from the
+    session's own copy), so no job is written for a removed player."""
+    found = (await session.execute(
+        select(Player.id).where(Player.id == player_id)
+    )).scalar_one_or_none()
+    if found is None:
+        raise HTTPException(status_code=404, detail="Player not found")
+
+
+async def _account_of(
+    session: AsyncSession, player_id: uuid.UUID, account_id: uuid.UUID,
+) -> tuple[Player, PlayerAccount]:
+    player = await _player_of(session, player_id)
     account = await session.get(PlayerAccount, account_id)
     if account is None or account.player_id != player.id:
         raise HTTPException(status_code=404, detail="Account not found")
@@ -320,6 +340,31 @@ JOB_RUNNING_MESSAGE = (
     "An import or analysis is running for this player. Cancel it or wait until it has "
     "finished, then remove the account."
 )
+PLAYER_JOB_RUNNING_MESSAGE = (
+    "An import or analysis is running for this player. Cancel it or wait until it has "
+    "finished, then remove the player."
+)
+
+
+async def _count(session: AsyncSession, stmt: Select[tuple[int]]) -> int:
+    return int((await session.execute(stmt)).scalar_one())
+
+
+async def _game_counts(session: AsyncSession, where: ColumnElement[bool]) -> dict[str, int]:
+    """The games matching ``where``: how many, analysed, with a note, with a
+    bookmark (what the removal confirmations name)."""
+    row = (await session.execute(
+        select(
+            func.count(),
+            func.count(Game.analyzed_at),
+            func.count(case((func.length(func.trim(Game.notes)) > 0, 1))),
+            func.count(case((Game.is_bookmarked.is_(True), 1))),
+        ).select_from(Game).where(where)
+    )).one()
+    return {
+        "games": int(row[0]), "analyzed_games": int(row[1]),
+        "games_with_notes": int(row[2]), "bookmarked_games": int(row[3]),
+    }
 
 
 async def _removal_counts(
@@ -329,27 +374,27 @@ async def _removal_counts(
     source and what hangs on them."""
     of_account = and_(Game.player_id == player.id, Game.provider == account.provider)
     games = select(Game.id).where(of_account)
-    row = (await session.execute(
-        select(
-            func.count(),
-            func.count(Game.analyzed_at),
-            func.count(case((func.length(func.trim(Game.notes)) > 0, 1))),
-            func.count(case((Game.is_bookmarked.is_(True), 1))),
-        ).select_from(Game).where(of_account)
-    )).one()
-    attempts = (await session.execute(
-        select(func.count()).select_from(PracticeAttempt)
-        .where(PracticeAttempt.game_id.in_(games))
-    )).scalar_one()
-    daily = (await session.execute(
-        select(func.count()).select_from(PracticeDailyItem)
-        .where(PracticeDailyItem.game_id.in_(games))
-    )).scalar_one()
     return {
-        "games": int(row[0]), "analyzed_games": int(row[1]),
-        "games_with_notes": int(row[2]), "bookmarked_games": int(row[3]),
-        "practice_attempts": int(attempts), "daily_items": int(daily),
+        **await _game_counts(session, of_account),
+        "practice_attempts": await _count(
+            session, select(func.count()).select_from(PracticeAttempt)
+            .where(PracticeAttempt.game_id.in_(games)),
+        ),
+        "daily_items": await _count(
+            session, select(func.count()).select_from(PracticeDailyItem)
+            .where(PracticeDailyItem.game_id.in_(games)),
+        ),
     }
+
+
+async def _has_active_job(session: AsyncSession, player_id: uuid.UUID) -> bool:
+    """Whether an import or analysis job of the player is pending or running."""
+    active = (await session.execute(
+        select(ImportJob.id).where(
+            ImportJob.player_id == player_id, ImportJob.status.in_(ACTIVE_JOB_STATUSES),
+        ).limit(1)
+    )).scalar_one_or_none()
+    return active is not None
 
 
 async def _removal_refusal(session: AsyncSession, player: Player) -> str | None:
@@ -357,14 +402,27 @@ async def _removal_refusal(session: AsyncSession, player: Player) -> str | None:
     n_accounts = len(await tasks.load_accounts(session, player.id))
     if n_accounts <= 1:
         return LAST_ACCOUNT_MESSAGE
-    active = (await session.execute(
-        select(ImportJob.id).where(
-            ImportJob.player_id == player.id, ImportJob.status.in_(ACTIVE_JOB_STATUSES),
-        ).limit(1)
-    )).scalar_one_or_none()
-    if active is not None:
+    if await _has_active_job(session, player.id):
         return JOB_RUNNING_MESSAGE
     return None
+
+
+async def _backup_before_removal(what: db_backup.RemovalKind) -> str | None:
+    """The database copy every removal makes first (its path as text; None
+    for a database that is not a file). 500 when it fails: the caller must
+    then delete nothing. Nothing of the caller's session may be pending (the
+    copy reads the file through its own connection)."""
+    try:
+        backup = await db_backup.backup_before_removal(db.engine, what)
+    except db_backup.BackupError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "No backup copy of the database could be made, so nothing was "
+                f"removed ({e.__cause__ or e})."
+            ),
+        ) from e
+    return str(backup) if backup is not None else None
 
 
 def _account_out(account: PlayerAccount, games: int) -> AccountOut:
@@ -411,7 +469,7 @@ async def remove_account(
 
     409 for the player's last account and while a job of the player is
     pending or running. A copy of the database is made first
-    (``db_backup.backup_before_account_removal``); if it fails (500)
+    (``db_backup.backup_before_removal``); if it fails (500)
     nothing is deleted. The games of the other source, their notes,
     bookmarks and practice history are not touched. The player's name and
     first source move to the remaining account when they named this one.
@@ -424,19 +482,8 @@ async def remove_account(
             raise HTTPException(status_code=409, detail=reason)
         counts = await _removal_counts(session, player, account)
         removed_account = _account_out(account, counts["games"])
-        # The copy reads the file through its own connection: nothing of
-        # this session may be pending.
         await session.commit()
-        try:
-            backup = await db_backup.backup_before_account_removal(db.engine)
-        except db_backup.BackupError as e:
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "No backup copy of the database could be made, so nothing was "
-                    f"removed ({e.__cause__ or e})."
-                ),
-            ) from e
+        backup = await _backup_before_removal("account")
 
         await _delete_account_games(session, player.id, account.provider)
         await session.delete(account)
@@ -453,17 +500,36 @@ async def remove_account(
     return AccountRemovalResult(
         account=removed_account, **counts, can_remove=True, reason=None,
         player=await player_out(session, player),
-        backup_path=str(backup) if backup is not None else None,
+        backup_path=backup,
     )
+
+
+async def _delete_games(session: AsyncSession, where: ColumnElement[bool]) -> None:
+    """Delete the games matching ``where`` and every row that points at them
+    (foreign keys are enforced, nothing cascades), in the session's
+    transaction: practice attempts, motifs, endgame entries, won positions,
+    moves. Daily-set positions on them must be gone already (the callers
+    treat the days of those sets differently). Positions and their evals
+    stay: they are a cache shared by every player."""
+    games = select(Game.id).where(where)
+    await session.execute(delete(PracticeAttempt).where(PracticeAttempt.game_id.in_(games)))
+    moves = select(GameMove.id).where(GameMove.game_id.in_(games))
+    await session.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(moves)))
+    await session.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(games)))
+    await session.execute(delete(WonPosition).where(WonPosition.game_id.in_(games)))
+    await session.execute(delete(GameMove).where(GameMove.game_id.in_(games)))
+    await session.execute(delete(Game).where(where))
 
 
 async def _delete_account_games(
     session: AsyncSession, player_id: uuid.UUID, provider: str,
 ) -> None:
     """Delete the player's games from ``provider`` and every row that
-    points at them (foreign keys are enforced), in the session's
-    transaction. Positions and their evals stay: they are a shared cache."""
-    games = select(Game.id).where(Game.player_id == player_id, Game.provider == provider)
+    points at them, in the session's transaction. A day whose whole daily
+    set goes is recorded as a day without a set (the streak is kept); the
+    player's repertoire stays."""
+    of_account = and_(Game.player_id == player_id, Game.provider == provider)
+    games = select(Game.id).where(of_account)
     days_before = set((await session.execute(
         select(PracticeDailyItem.day).where(PracticeDailyItem.player_id == player_id).distinct()
     )).scalars().all())
@@ -476,13 +542,138 @@ async def _delete_account_games(
     )).scalars().all())
     for day in sorted(days_before - days_after - marked):
         session.add(PracticeDailyNoSet(player_id=player_id, day=day))
-    await session.execute(delete(PracticeAttempt).where(PracticeAttempt.game_id.in_(games)))
-    moves = select(GameMove.id).where(GameMove.game_id.in_(games))
-    await session.execute(delete(MoveTactic).where(MoveTactic.game_move_id.in_(moves)))
-    await session.execute(delete(EndgameReach).where(EndgameReach.game_id.in_(games)))
-    await session.execute(delete(WonPosition).where(WonPosition.game_id.in_(games)))
-    await session.execute(delete(GameMove).where(GameMove.game_id.in_(games)))
-    await session.execute(delete(Game).where(Game.player_id == player_id, Game.provider == provider))
+    await _delete_games(session, of_account)
+
+
+# --- removing a player ------------------------------------------------------------------
+
+def _rows_of_player(player_id: uuid.UUID) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    """The player's practice attempts and daily-set positions. Both name the
+    player and a game; a row is the player's when either is (a stray row
+    would make the delete of the game or the player fail)."""
+    games = select(Game.id).where(Game.player_id == player_id)
+    return (
+        or_(PracticeAttempt.player_id == player_id, PracticeAttempt.game_id.in_(games)),
+        or_(PracticeDailyItem.player_id == player_id, PracticeDailyItem.game_id.in_(games)),
+    )
+
+
+async def _player_removal_counts(session: AsyncSession, player_id: uuid.UUID) -> dict[str, int]:
+    """What removing the player deletes (for the confirmation): its
+    accounts, games and what hangs on them, its practice history, daily
+    sets, repertoire and jobs."""
+    attempts, daily = _rows_of_player(player_id)
+    return {
+        "accounts": await _count(
+            session, select(func.count()).select_from(PlayerAccount)
+            .where(PlayerAccount.player_id == player_id),
+        ),
+        **await _game_counts(session, Game.player_id == player_id),
+        "practice_attempts": await _count(
+            session, select(func.count()).select_from(PracticeAttempt).where(attempts),
+        ),
+        "daily_sets": await _count(
+            session, select(func.count(func.distinct(PracticeDailyItem.day))).where(daily),
+        ),
+        "daily_items": await _count(
+            session, select(func.count()).select_from(PracticeDailyItem).where(daily),
+        ),
+        "repertoire_moves": await _count(
+            session, select(func.count()).select_from(RepertoireMove)
+            .where(RepertoireMove.player_id == player_id),
+        ),
+        "import_jobs": await _count(
+            session, select(func.count()).select_from(ImportJob)
+            .where(ImportJob.player_id == player_id),
+        ),
+    }
+
+
+async def _delete_player(session: AsyncSession, player_id: uuid.UUID) -> None:
+    """Delete the player and every row of it, in the session's transaction.
+    Foreign keys are enforced and nothing cascades: a table added later
+    that points at a player or a game makes this fail as a whole (nothing
+    deleted) until it is listed here; ``test_remove_player.py`` walks the
+    models to find such a table. Positions and their evals stay: they are a
+    cache shared by every player, as with an account removal."""
+    attempts, daily = _rows_of_player(player_id)
+    await session.execute(delete(PracticeDailyItem).where(daily))
+    await session.execute(
+        delete(PracticeDailyNoSet).where(PracticeDailyNoSet.player_id == player_id)
+    )
+    await session.execute(delete(PracticeAttempt).where(attempts))
+    await _delete_games(session, Game.player_id == player_id)
+    await session.execute(delete(RepertoireMove).where(RepertoireMove.player_id == player_id))
+    await session.execute(delete(ImportJob).where(ImportJob.player_id == player_id))
+    await session.execute(delete(PlayerAccount).where(PlayerAccount.player_id == player_id))
+    await session.execute(delete(Player).where(Player.id == player_id))
+
+
+@router.get("/{player_id}/removal", response_model=PlayerRemovalPreview)
+async def player_removal_preview(
+    player_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+) -> PlayerRemovalPreview:
+    """What removing the player would delete (for the confirmation): its
+    accounts, games (analysed, with a note, bookmarked), practice attempts,
+    daily practice sets, repertoire moves and jobs; and whether it can be
+    removed now (``can_remove``, else ``reason``: a job of the player is
+    pending or running)."""
+    player = await _player_of(session, player_id)
+    out = await player_out(session, player)
+    counts = await _player_removal_counts(session, player.id)
+    running = await _has_active_job(session, player.id)
+    await session.commit()
+    return PlayerRemovalPreview(
+        player=out, **counts, can_remove=not running,
+        reason=PLAYER_JOB_RUNNING_MESSAGE if running else None,
+    )
+
+
+@router.delete("/{player_id}", response_model=PlayerRemovalResult)
+async def remove_player(
+    player_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+) -> PlayerRemovalResult:
+    """Remove the player and all of its data in one transaction: its
+    accounts, its games and everything on them (moves, motifs, endgame
+    entries, won positions, notes, bookmarks), its practice attempts, daily
+    practice sets and days without one (so its streak), its repertoire and
+    its finished jobs. The way out for a player entered with a mistyped name
+    or one no longer wanted. The last player may go too: the app then shows
+    its first start (the import page).
+
+    409 while a job of the player is pending or running (checked under the
+    job start lock, so no job starts during the removal). A copy of the
+    database is made first (``db_backup.backup_before_removal``); if it
+    fails (500) nothing is deleted. Other players are not touched;
+    positions and their evals stay as a shared cache. Clears the insights
+    cache. Player ids are random UUIDs, never handed out again, so nothing
+    kept outside the database under this id can reach a later player.
+    """
+    async with _start_lock:
+        player = await _player_of(session, player_id)
+        if await _has_active_job(session, player.id):
+            await session.rollback()
+            raise HTTPException(status_code=409, detail=PLAYER_JOB_RUNNING_MESSAGE)
+        out = await player_out(session, player)
+        counts = await _player_removal_counts(session, player.id)
+        await session.commit()
+        backup = await _backup_before_removal("player")
+
+        await _delete_player(session, player_id)
+        await session.commit()
+        # Nothing of it stays in memory: its job lock (tidiness: an id is
+        # never reused) and, below, every cached insights answer.
+        tasks._player_locks.pop(player_id, None)
+    insights_cache.clear()
+    logger.info(
+        "Removed player %s with %d account(s) and %d game(s)",
+        player_id, counts["accounts"], counts["games"],
+    )
+    return PlayerRemovalResult(
+        player=out, **counts, can_remove=True, reason=None, backup_path=backup,
+    )
 
 
 def _active_first() -> ColumnElement[int]:
@@ -511,6 +702,7 @@ async def start_import(
         raise HTTPException(status_code=404, detail="Player not found")
 
     async with _start_lock:
+        await _still_there(session, player.id)
         active = (await session.execute(
             select(ImportJob)
             .where(
@@ -627,6 +819,7 @@ async def start_reanalysis(
         raise HTTPException(status_code=404, detail="Player not found")
     pool = request.app.state.sf_pool
     async with _start_lock:
+        await _still_there(session, player.id)
         active = (await session.execute(
             select(ImportJob)
             .where(

@@ -6,7 +6,7 @@ import {
 import type { ImportStatus, ReanalysisMode } from '../api/client'
 import {
   getStoredImport, getStoredPlayer, setStoredImport, onImportChanged, isToastVisible, setToastVisible,
-  suppressAutoImport,
+  suppressAutoImport, onPlayerRemoved,
 } from '../lib/storage'
 import type { StoredImport } from '../lib/storage'
 import { invalidatePlayerData } from '../lib/refresh'
@@ -71,6 +71,12 @@ export default function ImportToast() {
     if (next) setFinished(null)  // a new job replaces the old result
     setConfirmCancel(false)
     setCancelError(null)
+  }), [])
+
+  // A removed player's finished job goes too (its Try again, and the query
+  // of its record for the source names, would ask for a player that is gone).
+  useEffect(() => onPlayerRemoved((playerId) => {
+    setFinished((f) => (f?.playerId === playerId ? null : f))
   }), [])
 
   const query = useQuery({

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Removing a player** (for instance one entered with a mistyped name, or one you no longer want), with *Remove player…* under *Settings → Games*, removes that player with everything of it: its accounts, its games and their analysis, your notes and bookmarks on them, its practice attempts, daily practice sets and streak, and its repertoire. The confirmation first says how many games, notes, bookmarks, practice attempts, days of daily practice and repertoire moves will go, and that the app makes a copy of the database before deleting anything; afterwards the app opens the import page and says where that copy is. Other players and their data stay; you can pick one there or import a player. The last player can be removed too: the app is then as on its first start. Nothing is removed while an import or analysis of the player runs (the confirmation says why).
+
 ## [2.6.0] - 2026-12-08
 
 How the app looks: clearer cards in the dark theme, one main button, icons in the navigation, and pages that no longer jump while they load. What the app shows and computes is unchanged.

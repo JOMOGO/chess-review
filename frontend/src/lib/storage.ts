@@ -6,6 +6,7 @@ const IMPORT_KEY = 'chess_review_import'
 const IMPORT_EVENT = 'chess-review-import-changed'
 const TOAST_VISIBLE_KEY = 'chess_review_toast_visible'
 const PLAYER_EVENT = 'chess-review-player-changed'
+const PLAYER_REMOVED_EVENT = 'chess-review-player-removed'
 
 export interface StoredPlayer {
   id: string
@@ -75,6 +76,24 @@ export function clearStoredPlayer(): void {
   localStorage.removeItem(PLAYER_KEY)
   if (current && getStoredImport()?.playerId === current.id) setStoredImport(null)
   window.dispatchEvent(new Event(PLAYER_EVENT))
+}
+
+// The player was removed (Settings → Remove player): forget it as the stored
+// player and any import followed for it, and tell the components that hold
+// something of it outside storage (the progress card's finished job) to drop
+// it. The other preferences in storage are not per player.
+export function forgetPlayer(playerId: string): void {
+  // The player first: clearing the import fires an event on which the
+  // automatic import may start one for the stored player.
+  if (getStoredPlayer()?.id === playerId) clearStoredPlayer()
+  if (getStoredImport()?.playerId === playerId) setStoredImport(null)
+  window.dispatchEvent(new CustomEvent<string>(PLAYER_REMOVED_EVENT, { detail: playerId }))
+}
+
+export function onPlayerRemoved(callback: (playerId: string) => void): () => void {
+  const listener = (e: Event) => callback((e as CustomEvent<string>).detail)
+  window.addEventListener(PLAYER_REMOVED_EVENT, listener)
+  return () => window.removeEventListener(PLAYER_REMOVED_EVENT, listener)
 }
 
 export function onPlayerChanged(callback: () => void): () => void {

@@ -13,10 +13,12 @@ the migrations must not run: the startup reports the error and the database
 stays as it was. A database that is not a file (in memory) or does not
 exist yet, and an empty one (first start), get no copy.
 
-Removing an account from a player deletes that source's games, so it makes
-the same kind of copy first (``backup_before_account_removal``), under a
-name of its own (``removal_backup_path``); the newest ``KEEP_BACKUPS`` of
-those are kept, apart from the copies before migrations.
+Removing an account from a player deletes that source's games, and removing
+a player deletes all of the player's data, so each makes the same kind of
+copy first (``backup_before_removal``), under a name of its own
+(``removal_backup_path``: ``backup-account-removal-...`` or
+``backup-player-removal-...``); the newest ``KEEP_BACKUPS`` of each kind
+are kept, apart from the copies before migrations.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import sqlite3
 from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
+from typing import Literal
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -66,19 +69,24 @@ def backup_pattern(db: Path) -> re.Pattern[str]:
     )
 
 
-def removal_backup_path(db: Path, now: datetime) -> Path:
-    """The copy made before an account and its games are removed
-    (``api/players.py``), e.g. ``chess_review.backup-account-removal-
-    20261207-153000.db``: a name of its own, so it never replaces or pushes
-    out a copy made before the migrations, and two removals on one day
-    keep both."""
-    return db.with_name(f"{db.stem}.backup-account-removal-{now:%Y%m%d-%H%M%S}{db.suffix}")
+# What is removed: an account with its games, or a whole player.
+RemovalKind = Literal["account", "player"]
 
 
-def removal_backup_pattern(db: Path) -> re.Pattern[str]:
+def removal_backup_path(db: Path, now: datetime, what: RemovalKind = "account") -> Path:
+    """The copy made before an account and its games, or a player and all
+    its data, are removed (``api/players.py``), e.g. ``chess_review.backup-
+    account-removal-20261207-153000.db`` or ``chess_review.backup-player-
+    removal-20261208-101500.db``: a name of its own, so it never replaces or
+    pushes out a copy made before the migrations, and two removals on one
+    day keep both."""
+    return db.with_name(f"{db.stem}.backup-{what}-removal-{now:%Y%m%d-%H%M%S}{db.suffix}")
+
+
+def removal_backup_pattern(db: Path, what: RemovalKind = "account") -> re.Pattern[str]:
     """File names made by :func:`removal_backup_path` for this database."""
     return re.compile(
-        rf"{re.escape(db.stem)}\.backup-account-removal-\d{{8}}-\d{{6}}{re.escape(db.suffix)}"
+        rf"{re.escape(db.stem)}\.backup-{what}-removal-\d{{8}}-\d{{6}}{re.escape(db.suffix)}"
     )
 
 
@@ -172,27 +180,28 @@ async def backup_before_migrations(
     return target
 
 
-def _backup_for_removal(db: Path, now: datetime) -> Path:
-    target = removal_backup_path(db, now)
+def _backup_for_removal(db: Path, now: datetime, what: RemovalKind) -> Path:
+    target = removal_backup_path(db, now, what)
     copy_database(db, target)
-    removed = prune_backups(db, pattern=removal_backup_pattern(db))
+    removed = prune_backups(db, pattern=removal_backup_pattern(db, what))
     if removed:
-        logger.info("Removed %d old account-removal backup(s)", len(removed))
+        logger.info("Removed %d old %s-removal backup(s)", len(removed), what)
     return target
 
 
-async def backup_before_account_removal(
-    engine: AsyncEngine, now: datetime | None = None,
+async def backup_before_removal(
+    engine: AsyncEngine, what: RemovalKind, now: datetime | None = None,
 ) -> Path | None:
-    """The safety copy before an account and its games are deleted: the
-    same copy as before the migrations (SQLite's backup API, so the WAL is
-    included), under :func:`removal_backup_path`; the newest
-    ``KEEP_BACKUPS`` of these are kept. Runs in a thread (the copy is
-    synchronous). ``None`` for a database that is not a file. Raises
-    ``BackupError``; the caller must then delete nothing."""
+    """The safety copy before an account and its games, or a player and all
+    its data, are deleted: the same copy as before the migrations (SQLite's
+    backup API, so the WAL is included), under :func:`removal_backup_path`;
+    the newest ``KEEP_BACKUPS`` of each kind are kept. Runs in a thread
+    (the copy is synchronous). ``None`` for a database that is not a file.
+    Raises ``BackupError``; the caller must then delete nothing."""
     db = sqlite_file(engine.url.render_as_string(hide_password=False))
     if db is None or not db.is_file():
         return None
-    target = await asyncio.to_thread(_backup_for_removal, db, now or datetime.now())
-    logger.info("Database backed up to %s before removing an account", target)
+    target = await asyncio.to_thread(_backup_for_removal, db, now or datetime.now(), what)
+    logger.info("Database backed up to %s before removing a%s %s",
+                target, "n" if what == "account" else "", what)
     return target

@@ -65,7 +65,7 @@ Nothing real is touched:
   record every connection attempt and refuse it (the update check at
   GitHub, imports, the Lichess cloud, anything else); Edge also resolves no
   host name but 127.0.0.1. Requests that would start a job (import,
-  re-analysis, adding a player, linking or removing an account, installing
+  re-analysis, adding or removing a player, linking or removing an account, installing
   an update, retrying the engine, measuring this PC) are refused by the server wrapper of this script
   before they reach the app, and reported.
 * The stored player and the theme live in the page's ``localStorage``
@@ -366,6 +366,11 @@ PAGES: tuple[Page, ...] = (
     Page("state-settings-remove-account", "/settings", "Settings", steps=(
         {"click": "main button", "text": ["Remove…"], "last": True, "after": 1500},
     )),
+    # The confirmation of removing the player (what it would delete). The
+    # removal itself is refused by the server wrapper.
+    Page("state-settings-remove-player", "/settings", "Settings", steps=(
+        {"click": "main button", "text": ["Remove player…"], "after": 1500},
+    )),
     Page("state-practice-hint", "/players/{player}/practice?mode=free", "Practice", fold=True,
          steps=({"click": "main button", "text": ["Hint"]},)),
     Page("state-practice-solved", "/players/{player}/practice?mode=free", "Practice", fold=True,
@@ -529,7 +534,7 @@ ERRORS = re.compile(
 # Requests that would start work or change the copy beyond reading it.
 # The launch page already prevents the automatic import; this is the net.
 BLOCKED = re.compile(
-    r"^/api/players(?:/[^/]+/(?:import|reanalyze|accounts(?:/[^/]+)?))?$"
+    r"^/api/players(?:/[^/]+(?:/(?:import|reanalyze|accounts(?:/[^/]+)?))?)?$"
     r"|^/api/update/install$|^/api/engine/retry$"
     r"|^/api/settings/benchmark$"
 )

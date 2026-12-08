@@ -163,6 +163,39 @@ class AccountRemovalResult(AccountRemovalPreview):
     backup_path: str | None
 
 
+class PlayerRemovalPreview(BaseModel):
+    """``GET /api/players/{id}/removal``: what removing the player would
+    delete (everything of it), and whether it can be removed now."""
+
+    # The player as it is (name, accounts with their games).
+    player: PlayerOut
+    accounts: int
+    games: int
+    analyzed_games: int
+    games_with_notes: int
+    bookmarked_games: int
+    practice_attempts: int
+    # Days with a daily practice set ("Today's 10") and their positions.
+    daily_sets: int
+    daily_items: int
+    repertoire_moves: int
+    # Finished import and analysis jobs (their history).
+    import_jobs: int
+    # False while a job of the player is pending or running; ``reason`` then
+    # says why (the text of the 409).
+    can_remove: bool
+    reason: str | None = None
+
+
+class PlayerRemovalResult(PlayerRemovalPreview):
+    """``DELETE /api/players/{id}``: what was deleted (``player`` as it was)
+    and the safety copy made first."""
+
+    # The database copy made before deleting; None for a database that is
+    # not a file.
+    backup_path: str | None
+
+
 class ImportStatusResponse(BaseModel):
     id: uuid.UUID
     status: str

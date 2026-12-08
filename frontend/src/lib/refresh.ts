@@ -44,6 +44,17 @@ export function invalidatePlayerData(
  * everything of the player refetches. A removal deleted games, and with them
  * every statistic, list and practice position that rested on them.
  */
+/**
+ * After a player was removed: drop every cached answer, so nothing of it can
+ * show again (and nothing refetches it: a query refetches only while a page
+ * that uses it is mounted). Call it after `forgetPlayer` and after moving away
+ * from the player's pages, in the same handler. The health poll stays: without
+ * its answer the app would show the start-up screen until it came again.
+ */
+export function dropCachedData(queryClient: QueryClient): void {
+  queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== 'health' })
+}
+
 export function refreshAfterAccountChange(queryClient: QueryClient, player: Player): Promise<void> {
   queryClient.setQueryData(['player', player.id], player)
   if (getStoredPlayer()?.id === player.id) setStoredPlayer(storedPlayerOf(player))
