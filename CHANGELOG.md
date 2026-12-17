@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.2] - 2026-12-17
+
+The game page: an icon for every move, your opponent's moves in colour too, and more room for the move list.
+
+### Added
+- **Icons for the move classifications**, on the board and in the move list. Each classification has a round icon in its own colour: a star for best, a check for good, *?!* for an inaccuracy, *?* for a mistake, a cross for a miss and *??* for a blunder. On the board the icon sits on the corner of the square the last move went to, for your moves and your opponent's, and it doesn't get in the way of dragging or clicking a piece. In a variation you play out there is none, because those moves have no classification. The same icons are in the summary, its explanation and beside the current move.
+
+### Changed
+- **Your opponent's moves have the colours too.** In the move list on the game page only your own moves were coloured by their classification; now both sides' are, each with its icon. The move under *Played* shows its classification for both sides as well. The counts in the summary, the dots on the evaluation graph, and the jumps to the next and previous error are still about your moves only.
+- **The engine and the game analysis are one card**, *Analysis*. With the live engine on it shows Stockfish's three lines for the position on the board; with the engine off, unavailable or still thinking it shows the best line from the game analysis, which you can now click as well to play its move. Under either is the move played in the game, with its classification and, for an error, what it cost. The same suggestion is no longer shown twice: the move of the game analysis is only marked when the live engine prefers another one. The card keeps its height while the engine thinks, so the move list no longer jumps when you step through a game.
+- **An empty note takes one line.** It opens to the full field when you click it or reach it with the keyboard, and stays open while it has text or when it could not be saved.
+- **More room for the move list.** The accuracy and the classification counts are set more compactly, and the move list keeps a usable height: in the app's default window size it was squeezed out of view when the engine was on.
+
 ## [2.6.1] - 2026-12-08
 
 A player can be removed, and importing a Lichess account is quick, says when it waits for Lichess and says plainly when the account has no games the analysis can use.

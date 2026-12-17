@@ -122,6 +122,19 @@
   --cls-chart-blunder: #fca5a5;
   --cls-chart-miss: #d8b4fe;
   --cls-chart-outline: #0f172a;
+  /* The round classification icon (ClassificationIcon): a disc in the
+     classification's colour with a white glyph. The same in both themes,
+     like the board it sits on, so not redefined below. The glyph is a
+     drawing, at 3.4:1 or more on each disc (3:1 is the minimum for that);
+     the grade's name is always there as text or as the icon's label. */
+  --cls-disc-best: #16984a;
+  --cls-disc-good: #5f9a0c;
+  --cls-disc-inaccuracy: #b57b03;
+  --cls-disc-mistake: #ea580c;
+  --cls-disc-blunder: #dc2626;
+  --cls-disc-miss: #a855f7;
+  --cls-disc-brilliant: #0891b2;
+  --cls-disc-glyph: #ffffff;
 
   /* On the chessboard, which looks the same in both themes, so these are
      not redefined below. Arrows are solid (react-chessboard applies its own

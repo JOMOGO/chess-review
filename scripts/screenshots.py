@@ -3,7 +3,7 @@
     python scripts/screenshots.py <database.db> [--out DIR] [--player NAME]
         [--widths 400,768,1280,1920,2560] [--themes dark] [--only SLUGS]
         [--engine working|missing] [--mock-job [running|lichess-wait|lichess-empty]]
-        [--mock-update] [--states] [--loading]
+        [--mock-update] [--states] [--loading] [--game ID] [--ply N]
 
 Starts the backend with the built frontend (``frontend/dist``; run ``npm run
 build`` first) on a free port, photographs every page with headless
@@ -56,7 +56,14 @@ Nothing real is touched:
   pages, and when the copy holds no speed measurement of this PC it stores
   a simulated one (``pc_benchmark`` in ``app_settings`` of the copy), so
   the Settings page shows its time estimates. The report says so.
+  The live analysis on the game page (POST ``/api/analyze``) gets a
+  simulated answer too: the position's stored best line from the copy, if
+  it has one, and other legal moves with made-up evaluations
+  (``_mock_analysis``); the layout is real, the numbers are not.
   ``--engine missing`` leaves the app's "engine missing" state as it is.
+* ``--game ID`` and ``--ply N`` choose the game and the position of the
+  game pages (default: a recent analysed game, on your first error), for
+  instance a game with Black or a move to an edge square.
 * ``--mock-job`` shows a running import in the progress card (the launch
   page stores the job, the wrapper answers its status). ``--mock-job
   lichess-wait`` shows the download waiting because Lichess asked the app
@@ -312,6 +319,21 @@ PAGES: tuple[Page, ...] = (
              # A move of the side to move, played on the board, opens a variation.
              {"click_move": True},
          )),
+    # The stored analysis with the live engine switched off, the note while it
+    # has the focus, and the note with text (saved in the copy).
+    Page("state-game-engine-off", "/games/{game}?ply=first-error", "Move classifications",
+         window_from=1024, needs_game=True, steps=(
+             {"click": "main button[role='switch'][aria-checked='true']"},
+         )),
+    Page("state-game-note-focus", "/games/{game}?ply=first-error", "Move classifications",
+         window_from=1024, needs_game=True, steps=(
+             {"focus": "main textarea"},
+         )),
+    Page("state-game-note", "/games/{game}?ply=first-error", "Move classifications",
+         window_from=1024, needs_game=True, steps=(
+             {"type": "main textarea", "value": "Watch the back rank before trading rooks.",
+              "after": 2500},
+         )),
     Page("state-tooltip", "/players/{player}", "{username}", window_from=0, steps=(
         {"focus": "main button[aria-expanded]", "info": True, "last": True},
     )),
@@ -509,8 +531,8 @@ STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
   {"click": CSS, "text": [..], "all": bool, "last": bool}: click the first (or last, or
       every) visible element matching CSS whose text contains one of "text";
   {"focus": CSS, ...}: focus it instead (opens a tooltip);
-  {"type": CSS, "value": "..", "submit": bool, ...}: type the value into that input (and
-      submit its form, as Enter does);
+  {"type": CSS, "value": "..", "submit": bool, ...}: type the value into that input or
+      textarea (and submit its form, as Enter does);
   {"release": true}: (loading pages) let the held requests through, as if the
       data arrived now (default wait afterwards 1500 ms);
   {"expect_focus": true}: the element of the last focus step still has the focus
@@ -576,6 +598,8 @@ def _launch_page(query: str) -> tuple[int, bytes]:
         "localStorage.setItem('chess_review_theme', c.theme);\n"
         "localStorage.setItem('chess_review_player', JSON.stringify(c.player));\n"
         "localStorage.removeItem('chess_review_dismissed_update');\n"
+        # The live engine on, as by default (a state page switches it off).
+        "localStorage.removeItem('chess_review_engine_on');\n"
         "if (c.job) {\n"
         "  localStorage.setItem('chess_review_import', JSON.stringify(c.job));\n"
         "  localStorage.setItem('chess_review_toast_visible', 'true');\n"
@@ -807,7 +831,8 @@ function runSteps(d, w) {
         else if (s.type) {
           // Through the native setter and an input event, so React sees it;
           // then the field's form is submitted as Enter would.
-          var setter = Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype, 'value').set;
+          var proto = el.tagName === 'TEXTAREA' ? w.HTMLTextAreaElement : w.HTMLInputElement;
+          var setter = Object.getOwnPropertyDescriptor(proto.prototype, 'value').set;
           el.focus();
           setter.call(el, s.value);
           el.dispatchEvent(new w.Event('input', { bubbles: true }));
@@ -986,6 +1011,57 @@ def _fix_settings(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _mock_analysis(request: dict[str, Any]) -> dict[str, Any]:
+    """A simulated answer of the live engine: the stored best line of the
+    position (from the copy), then other legal moves, each with a short
+    legal continuation and a made-up evaluation."""
+    import chess
+
+    board = chess.Board(str(request["fen"]))
+    turn = "white" if board.turn == chess.WHITE else "black"
+    base = {"fen": board.fen(), "turn": turn, "reduced": False}
+    if board.is_game_over(claim_draw=True):
+        return {**base, "game_over": True, "lines": []}
+    key = " ".join(board.fen().split()[:4])
+    db = Path(os.environ["CHESS_REVIEW_DATA_DIR"]) / "chess_review.db"
+    con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT e.eval_cp, e.pv, e.best_move_uci FROM position_evals e "
+            "JOIN positions p ON p.id = e.position_id WHERE p.fen_key = ? "
+            "ORDER BY e.depth DESC LIMIT 1", (key,)).fetchone()
+    finally:
+        con.close()
+    cp = int(row[0] or 0) if row else 20
+    first: list[chess.Move] = []
+    scratch = board.copy()
+    for uci in ((row[1] or row[2] or "") if row else "").split()[:12]:
+        try:
+            first.append(scratch.parse_uci(uci))
+        except ValueError:
+            break
+        scratch.push(first[-1])
+    starts = first[:1] + [m for m in board.legal_moves if m not in first[:1]]
+    lines = []
+    for rank, start in enumerate(starts[:int(request.get("multipv") or 3)], 1):
+        moves = first if rank == 1 and first else [start]
+        scratch = board.copy()
+        pv_san = []
+        for move in moves:
+            pv_san.append(scratch.san(move))
+            scratch.push(move)
+        while len(pv_san) < 8 and not scratch.is_game_over():
+            move = next(iter(scratch.legal_moves))
+            pv_san.append(scratch.san(move))
+            scratch.push(move)
+        lines.append({
+            "rank": rank, "eval_mate": None, "depth": 18, "pv_san": pv_san,
+            "eval_cp": cp + (-35 if turn == "white" else 35) * (rank - 1),
+            "best_move_uci": start.uci(), "best_move_san": pv_san[0],
+        })
+    return {**base, "game_over": False, "lines": lines}
+
+
 def serve(port: int, blocked_log: Path, options: dict[str, Any]) -> None:
     """Run the app behind a thin wrapper: the launch and frame pages, a
     refusal for requests that would start a job, and the simulated engine,
@@ -1058,6 +1134,16 @@ def serve(port: int, blocked_log: Path, options: dict[str, Any]) -> None:
                     f.write(f"{method} {path}\n")
                 await respond(send, 403, b'{"detail": "Disabled in the screenshot run."}',
                               "application/json")
+                return
+            if method == "POST" and path == "/api/analyze" and options.get("engine") == "working":
+                data = b""
+                while True:
+                    message = await receive()
+                    data += message.get("body", b"")
+                    if not message.get("more_body"):
+                        break
+                body = json.dumps(_mock_analysis(json.loads(data))).encode()
+                await respond(send, 200, body, "application/json")
                 return
             if method == "GET":
                 if options.get("mock_job") and IMPORT_STATUS.match(path):
@@ -1642,6 +1728,10 @@ def main(argv: list[str]) -> int:
                              "import of a Lichess account without usable games)")
     parser.add_argument("--mock-update", action="store_true",
                         help="make the update check report a newer version")
+    parser.add_argument("--game", metavar="ID",
+                        help="game id for the game pages (default: a recent analysed game)")
+    parser.add_argument("--ply", metavar="N",
+                        help="position of the game pages, as in ?ply= (default: first-error)")
     parser.add_argument("--keep-temp", action="store_true",
                         help="keep the temporary folder (database copy, logs) afterwards")
     args = parser.parse_args(argv)
@@ -1656,6 +1746,8 @@ def main(argv: list[str]) -> int:
     source = args.database.resolve()
     if not source.is_file():
         parser.error(f"{source} does not exist")
+    if args.ply is not None and not re.fullmatch(r"\d+|first-error|opening", args.ply):
+        parser.error("--ply takes a number, first-error or opening")
     out = args.out.resolve()
     real = real_data_dir()
     if out.is_relative_to(real):
@@ -1713,7 +1805,7 @@ def main(argv: list[str]) -> int:
         run.info.append(f"App {health.get('version')} ready after "
                         f"{time.monotonic() - started:.0f} s; engine: {health.get('engine_state')}"
                         + (f" (shown as {SIMULATED_ENGINE}, ready: simulated by the server "
-                           "wrapper)" if args.engine == "working" else " (shown as missing)"))
+                           "wrapper, with made-up live analysis)" if args.engine == "working" else " (shown as missing)"))
         if args.mock_job:
             run.info.append({
                 "running": "SIMULATED: a running import in the progress card",
@@ -1751,9 +1843,12 @@ def main(argv: list[str]) -> int:
         game = next((g for g in games if (g.get("ply_count") or 0) >= 30
                      and g.get("accuracy") is not None and g["accuracy"] < 85), None)
         game = game or (games[0] if games else None)
-        if game:
+        if args.game:
+            game = get_json(base, f"/api/games/{urllib.parse.quote(args.game)}")
+            run.info.append(f"Game: {game['id']} (as asked), opened on {args.ply or 'first-error'}")
+        elif game:
             run.info.append(f"Game: {game['id']} ({game['ply_count']} plies, accuracy "
-                            f"{game.get('accuracy')}), opened on the first error")
+                            f"{game.get('accuracy')}), opened on {args.ply or 'the first error'}")
 
         profile = tmp / "edge-profile"
         raw_png = tmp / "shot.png"
@@ -1765,6 +1860,8 @@ def main(argv: list[str]) -> int:
                 run.skipped.append(f"{page.slug}: the player has no analysed game")
                 continue
             target = page.path.format(player=pid, game=game["id"] if game else "")
+            if args.ply is not None:
+                target = target.replace("ply=first-error", f"ply={args.ply}")
             marker = page.marker.format(username=username)
             for width, height in widths:
                 full = page.window_from is None or width < page.window_from

@@ -25,6 +25,14 @@ export function classChartColor(classification: string): string {
   return `var(--cls-chart-${classification}, var(--cls-chart-blunder))`
 }
 
+/** Fill of the round classification icon: the same in both themes. */
+export function classDiscColor(classification: string): string {
+  return `var(--cls-disc-${classification}, var(--text-muted))`
+}
+
+/** The glyph on that disc, and the ring around it on the board. */
+export const CLASS_DISC_GLYPH = 'var(--cls-disc-glyph)'
+
 /**
  * Severity colour for the tinted example badges: blunder and miss red,
  * mistake orange, anything milder yellow.

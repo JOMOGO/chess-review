@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react'
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react'
 import { useParams, useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chessboard } from 'react-chessboard'
@@ -14,15 +14,17 @@ import {
   GAME_NOTES_MAX_CHARS, type AnalyzeLine, type GameDetail, type GameMove,
 } from '../api/client'
 import { copyText } from '../lib/clipboard'
-import { beforeMove, isUserError, parsePlyTarget, resolvePly } from '../lib/gameLinks'
+import { uciMove } from '../lib/chessMoves'
+import { ERROR_CLASSES, beforeMove, isUserError, parsePlyTarget, resolvePly } from '../lib/gameLinks'
 import InfoTip from '../components/InfoTip'
 import QueryError from '../components/QueryError'
 import ResultBadge from '../components/ResultBadge'
 import SourceLink from '../components/SourceLink'
 import ClassificationBadge from '../components/ClassificationBadge'
-import { CLASS_DESCRIPTIONS, CLASS_ICONS, CLASS_ORDER } from '../lib/classification'
+import ClassificationIcon from '../components/ClassificationIcon'
+import { CLASS_DESCRIPTIONS, CLASS_ORDER } from '../lib/classification'
 import { boardColor, classChartColor, classColor, type BoardColor } from '../lib/palette'
-import { resultPhrase, formatDate } from '../lib/format'
+import { resultPhrase, formatDate, formatMoveLoss } from '../lib/format'
 import { usePageWidth } from '../lib/pageWidth'
 import { BackIcon } from '../lib/icons'
 import {
@@ -75,8 +77,19 @@ const CAPPED = 'lg:max-w-[var(--top-bar-w)] 2xl:w-full 2xl:mx-auto'
 const META_BAR = 'bg-card border border-gray-700 rounded-lg px-3 py-1.5 mb-2 flex items-center gap-x-3 text-sm'
 const BOARD_GRID = 'grid grid-cols-1 lg:grid-cols-[var(--board-col)_var(--right-col)] gap-4 lg:flex-1 lg:min-h-0 lg:grid-rows-1 2xl:justify-center'
 const BOARD_ROW = 'flex gap-1 justify-center lg:justify-start'
-const RIGHT_PANEL = 'flex flex-col gap-3 min-h-0'
-const MOVE_LIST_SIZE = 'flex-1 min-h-0 max-h-[60vh] lg:max-h-none'
+const RIGHT_PANEL = 'flex flex-col gap-2 min-h-0'
+// The move list takes what the cards above it leave. From lg it keeps at
+// least 10rem: in a low window the page then scrolls a little, instead of the
+// list closing up to nothing.
+const MOVE_LIST_SIZE = 'flex-1 min-h-0 max-h-[60vh] lg:max-h-none lg:min-h-40'
+// The cards of the right column, and the room of the live engine's three
+// lines (3 x 28 + 2 x 2 px): kept while the engine is on and thinking, so the
+// cards and the move list under it stay in place when the user steps through
+// the game.
+const PANEL_CARD = 'bg-card border border-gray-700 rounded-lg px-3 py-2'
+const ENGINE_LINES_SIZE = 'min-h-[88px]'
+// The classification summary: three columns of "icon, count, name".
+const CLASS_GRID = 'grid grid-cols-3 gap-x-2 gap-y-1 text-xs'
 
 function topBarWidth(boardSize: number, rightCol: number): string {
   return boardSize > 0 ? `${boardSize + EVAL_COL + GRID_GAP + rightCol}px` : 'none'
@@ -95,10 +108,11 @@ function gridColumns(boardSize: number, rightCol: number): React.CSSProperties {
  * `gridRef`), the buttons and the eval graph under it, and the right column's
  * cards. Nothing moves when the game comes.
  */
-function GameReviewSkeleton({ gridRef, boardSize, rightCol }: {
+function GameReviewSkeleton({ gridRef, boardSize, rightCol, engineOn }: {
   gridRef: (el: HTMLDivElement | null) => void
   boardSize: number
   rightCol: number
+  engineOn: boolean
 }) {
   return (
     <LoadingRegion
@@ -138,16 +152,29 @@ function GameReviewSkeleton({ gridRef, boardSize, rightCol }: {
               <SkeletonText className="w-40" />
             </SkeletonCard>
           ))}
-          <SkeletonCard className="p-3 h-[74px]">
-            <SkeletonText className="text-xs w-20" />
-            <SkeletonText className="text-xs w-56 mt-2" />
-          </SkeletonCard>
-          <SkeletonCard className="p-4 h-[234px] flex flex-col items-center">
-            <SkeletonText className="text-3xl font-bold w-20" />
-            <SkeletonText className="text-xs w-16" />
-            <div className="grid grid-cols-3 gap-x-6 gap-y-3 mt-5">
-              {[0, 1, 2, 3, 4, 5].map((i) => <Skeleton key={i} className="h-9 w-14" />)}
+          {/* The analysis card, the accuracy and classifications, and the
+              empty note. */}
+          <SkeletonCard className="px-3 py-2">
+            <SkeletonText className="text-xs leading-5 w-28" />
+            <div className={`mt-1 ${engineOn ? ENGINE_LINES_SIZE : ''}`}>
+              {(engineOn ? ['w-52', 'w-60', 'w-56'] : ['w-60']).map((w) => (
+                <SkeletonText key={w} className={`text-sm leading-7 ${w}`} />
+              ))}
             </div>
+            <SkeletonText className="text-xs mt-1 w-44" />
+          </SkeletonCard>
+          <SkeletonCard className="px-3 py-2">
+            <div className="flex items-center justify-between">
+              <SkeletonText className="text-2xl w-40" />
+              <SkeletonText className="text-xs w-20" />
+            </div>
+            <SkeletonText className="text-[11px] leading-6 mt-1 mb-1 w-36" />
+            <div className={CLASS_GRID}>
+              {[0, 1, 2, 3, 4, 5].map((i) => <SkeletonText key={i} className="leading-5 w-20" />)}
+            </div>
+          </SkeletonCard>
+          <SkeletonCard className="px-3 py-1.5">
+            <Skeleton className="h-7 w-full" />
           </SkeletonCard>
           <SkeletonCard className={`p-3 ${MOVE_LIST_SIZE} min-h-40`}>
             <div className="space-y-2">
@@ -483,27 +510,33 @@ export default function GameReview() {
     return () => window.removeEventListener('keydown', handler)
   }, [stepBack, stepForward, goMainline, moveCount, nextError, prevError])
 
+  // The move that led to the displayed position: its squares are highlighted,
+  // and a move of the game carries its classification icon (a variation has
+  // no grades). Castling may be stored as the king taking its own rook
+  // ("e1h1"); read on the position, its target is the king's own square.
+  const lastMove = useMemo<{ from: string; to: string; classification: string | null } | null>(() => {
+    if (!game) return null
+    if (variation && variation.cursor > 0) {
+      const vm = variation.moves[variation.cursor - 1]
+      return { from: vm.from, to: vm.to, classification: null }
+    }
+    const ply = variation ? variation.fromPly : currentPly
+    const move = ply > 0 ? game.moves[ply - 1] : undefined
+    if (!move || move.uci.length < 4) return null
+    return {
+      from: move.uci.slice(0, 2),
+      to: uciMove(positions[ply - 1], move.uci)?.to ?? move.uci.slice(2, 4),
+      classification: variation ? null : move.classification,
+    }
+  }, [game, variation, currentPly, positions])
+
   // Last move + selection/legal-target highlights on the board.
   const squareStyles = useMemo<Record<string, React.CSSProperties>>(() => {
     const styles: Record<string, React.CSSProperties> = {}
-    if (!game) return styles
-    // Highlight the move that led to the displayed position.
-    let lastFrom: string | null = null
-    let lastTo: string | null = null
-    if (variation && variation.cursor > 0) {
-      const vm = variation.moves[variation.cursor - 1]
-      lastFrom = vm.from
-      lastTo = vm.to
-    } else {
-      const ply = variation ? variation.fromPly : currentPly
-      const uci = ply > 0 ? game.moves[ply - 1]?.uci : null
-      if (uci && uci.length >= 4) {
-        lastFrom = uci.slice(0, 2)
-        lastTo = uci.slice(2, 4)
-      }
+    if (lastMove) {
+      styles[lastMove.from] = { background: 'rgba(234, 179, 8, 0.22)' }
+      styles[lastMove.to] = { background: 'rgba(234, 179, 8, 0.22)' }
     }
-    if (lastFrom) styles[lastFrom] = { background: 'rgba(234, 179, 8, 0.22)' }
-    if (lastTo) styles[lastTo] = { background: 'rgba(234, 179, 8, 0.22)' }
     // Selected piece + its legal destinations (click-to-move affordance).
     if (selectedSquare && displayFen) {
       styles[selectedSquare] = { background: 'rgba(129, 140, 248, 0.45)' }
@@ -518,7 +551,7 @@ export default function GameReview() {
       } catch { /* ignore illegal selection */ }
     }
     return styles
-  }, [game, variation, currentPly, selectedSquare, displayFen])
+  }, [lastMove, selectedSquare, displayFen])
 
   const evalData = useMemo(() => {
     if (!game) return []
@@ -663,7 +696,9 @@ export default function GameReview() {
   // While the game loads: the page's frame with the real grid (the same ref,
   // so the board's square is measured as the board will be), placeholders in it.
   if (query.isLoading) {
-    return <GameReviewSkeleton gridRef={setGridEl} boardSize={boardSize} rightCol={rightCol} />
+    return (
+      <GameReviewSkeleton gridRef={setGridEl} boardSize={boardSize} rightCol={rightCol} engineOn={engineOn} />
+    )
   }
   if (query.isError && !isApiError(query.error, 404)) {
     return (
@@ -716,19 +751,18 @@ export default function GameReview() {
   const boardOrientation: 'white' | 'black' = userIsWhite ? 'white' : 'black'
   const currentMove = currentPly > 0 ? game.moves[currentPly - 1] : null
 
-  // Best move for the *mainline* position, from the game analysis.
-  // moves[currentPly] is the next move in the game, whose position_before is
-  // what's on the board. Shown when the live engine is off or has no lines
-  // yet; variations have no stored analysis.
-  const nextMove: GameMove | null = currentPly < game.moves.length ? game.moves[currentPly] : null
+  // The game analysis of the *mainline* position: moves[currentPly] is the
+  // next move in the game, whose position_before is what's on the board.
+  // Variations have no stored analysis.
+  const nextMove: GameMove | null = !variation && currentPly < game.moves.length ? game.moves[currentPly] : null
   const bestUci = nextMove?.best_move_uci ?? null
   const storedArrow = bestUci && bestUci.length >= 4
     ? [{ startSquare: bestUci.slice(0, 2), endSquare: bestUci.slice(2, 4), color: engineArrowColor(0) }]
     : []
   // The engine's line from this position, converted to SAN by the backend.
-  const bestLine = nextMove?.best_line_san ?? []
-  const bestSan = bestLine[0] ?? null
-  const playedMatchesBest = bestUci != null && nextMove != null && nextMove.uci === bestUci
+  const stored: StoredAnalysis | null = nextMove && bestUci && nextMove.best_line_san.length > 0
+    ? { uci: bestUci, line: nextMove.best_line_san, ply: nextMove.ply }
+    : null
 
   // Arrows on the board: the live engine's top moves when available, else the
   // stored best move (mainline only).
@@ -739,7 +773,7 @@ export default function GameReview() {
       endSquare: l.best_move_uci!.slice(2, 4),
       color: engineArrowColor(i),
     }))
-  const boardArrows = engineArrows.length > 0 ? engineArrows : (variation ? [] : storedArrow)
+  const boardArrows = engineArrows.length > 0 ? engineArrows : storedArrow
 
   // Eval bar: live engine eval for the displayed position when ready, else the
   // mainline stored eval. Variations with the engine off get a neutral bar.
@@ -922,7 +956,7 @@ export default function GameReview() {
                 effect above). Pieces can be dragged (or clicked, then the
                 target clicked) to explore a variation. */}
             {boardSize > 0 && (
-              <div className="shrink-0" style={{ width: boardSize, height: boardSize }}>
+              <div className="shrink-0 relative" style={{ width: boardSize, height: boardSize }}>
                 <Chessboard options={{
                   position: displayFen ?? START_FEN,
                   boardOrientation: boardOrientation,
@@ -932,6 +966,14 @@ export default function GameReview() {
                   squareStyles: squareStyles,
                   arrows: boardArrows,
                 }} />
+                {lastMove?.classification && (
+                  <BoardClassification
+                    classification={lastMove.classification}
+                    square={lastMove.to}
+                    boardSize={boardSize}
+                    flipped={boardOrientation === 'black'}
+                  />
+                )}
               </div>
             )}
           </div>
@@ -1116,8 +1158,9 @@ export default function GameReview() {
             />
           )}
 
-          {/* Live engine: top moves + eval for whatever's on the board. */}
-          <EnginePanel
+          {/* The analysis of what's on the board: the live engine's lines, or
+              the game analysis' best line, and the move played. */}
+          <AnalysisPanel
             engineOn={engineOn}
             onToggle={() => setEngineOn((v) => !v)}
             lines={engineLines}
@@ -1125,17 +1168,18 @@ export default function GameReview() {
             error={engineError}
             reduced={engineReduced}
             gameOver={engineReady && !!engineData?.game_over}
-            whiteToMove={whiteToMove}
+            stored={stored}
+            played={stored || nextMove?.classification ? nextMove : null}
             onPlay={playUci}
           />
 
           {/* Accuracy & classification summary */}
-          <div className="bg-card border border-gray-700 rounded-lg p-4">
-            <div className="text-center mb-3">
-              {userAccuracy != null ? (
-                <>
-                  <div className="text-3xl font-bold text-indigo-400">{userAccuracy}%</div>
-                  <div className="text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
+          <div className={PANEL_CARD}>
+            {userAccuracy != null ? (
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-2xl font-bold text-indigo-400">{userAccuracy}%</span>
+                  <span className="text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
                     Accuracy
                     <InfoTip label="How accuracy is calculated">
                       <strong>Accuracy</strong> = mean per-move accuracy across your moves.
@@ -1143,18 +1187,18 @@ export default function GameReview() {
                       versus the engine's best line (Lichess/chess.com formula). Mate scores
                       are clamped so one missed mate can't tank the whole game.
                     </InfoTip>
-                  </div>
-                  {oppAccuracy != null && (
-                    <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      Opponent: {oppAccuracy}%
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="text-sm" style={{ color: 'var(--text-muted)' }}>Not yet analyzed</div>
-              )}
-            </div>
-            <div className="flex items-center justify-between mb-1">
+                  </span>
+                </div>
+                {oppAccuracy != null && (
+                  <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    Opponent: {oppAccuracy}%
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="text-sm text-center" style={{ color: 'var(--text-muted)' }}>Not yet analyzed</div>
+            )}
+            <div className="flex items-center justify-between mt-1 mb-1">
               <span className="text-[11px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
                 Move classifications
               </span>
@@ -1163,10 +1207,11 @@ export default function GameReview() {
                   {CLASS_ORDER.map((cls) => (
                     <div key={cls} className="flex gap-2">
                       <span
-                        className="font-bold capitalize whitespace-nowrap"
-                        style={{ color: classColor(cls), minWidth: 70 }}
+                        className="font-bold capitalize whitespace-nowrap inline-flex items-center gap-1 self-start"
+                        style={{ color: classColor(cls), minWidth: 84 }}
                       >
-                        {CLASS_ICONS[cls]} {cls}
+                        <ClassificationIcon classification={cls} size={14} label={null} />
+                        {cls}
                       </span>
                       <span className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
                         {CLASS_DESCRIPTIONS[cls]}
@@ -1176,15 +1221,14 @@ export default function GameReview() {
                 </div>
               </InfoTip>
             </div>
-            <div className="grid grid-cols-3 gap-x-2 gap-y-1.5 text-center text-xs">
+            <div className={CLASS_GRID}>
               {CLASS_ORDER.map((cls) => (
-                <div key={cls}>
-                  <div className="font-bold text-lg leading-tight" style={{ color: classColor(cls) }}>
+                <div key={cls} className="flex items-center gap-1.5 min-w-0 leading-5">
+                  <ClassificationIcon classification={cls} size={16} label={null} />
+                  <span className="font-bold text-sm tabular-nums" style={{ color: classColor(cls) }}>
                     {classCounts[cls] || 0}
-                  </div>
-                  <div className="capitalize" style={{ color: 'var(--text-muted)' }}>
-                    {cls}
-                  </div>
+                  </span>
+                  <span className="capitalize" style={{ color: 'var(--text-muted)' }}>{cls}</span>
                 </div>
               ))}
             </div>
@@ -1195,7 +1239,7 @@ export default function GameReview() {
           {/* Current move info — mainline only (the variation bar covers the
               explored line). */}
           {!variation && currentMove && (
-            <div className="bg-card border border-gray-700 rounded-lg p-3">
+            <div className={PANEL_CARD}>
               <div className="flex items-center justify-between">
                 <span className="font-mono text-white">
                   {Math.ceil(currentMove.ply / 2)}{currentMove.ply % 2 === 1 ? '.' : '...'} {currentMove.san}
@@ -1204,7 +1248,7 @@ export default function GameReview() {
                   <ClassificationBadge classification={currentMove.classification} variant="outline" />
                 )}
               </div>
-              <div className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                 {currentMove.eval_after_cp != null && (
                   <span>Eval: {currentMove.eval_after_cp > 0 ? '+' : ''}{(currentMove.eval_after_cp / 100).toFixed(1)}</span>
                 )}
@@ -1219,60 +1263,16 @@ export default function GameReview() {
             </div>
           )}
 
-          {/* The game analysis' best move and main line from the current
-              mainline position, and what was played instead. */}
-          {!variation && bestSan && nextMove && (
-            <div className="bg-card border border-gray-700 rounded-lg p-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span
-                    className="inline-block rounded-sm"
-                    style={{ width: 10, height: 10, background: 'var(--board-arrow-best)' }}
-                    aria-hidden
-                  />
-                  <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                    {whiteToMove ? 'White' : 'Black'} to play &mdash; game analysis suggests
-                  </span>
-                </div>
-                <span className="font-mono text-sm" style={{ color: 'var(--success)' }}>
-                  {bestSan}{playedMatchesBest ? ' ✓' : ''}
-                </span>
-              </div>
-              {bestLine.length > 1 && (
-                <div className="mt-1 font-mono text-xs" style={{ color: 'var(--text-secondary)' }} title="Engine main line">
-                  {numberedLine(bestLine, nextMove.ply)}
-                </div>
-              )}
-              {!playedMatchesBest && (
-                <div className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
-                  Played:{' '}
-                  <span
-                    className="font-mono"
-                    style={{
-                      color: nextMove.is_user_move && nextMove.classification
-                        ? classColor(nextMove.classification)
-                        : 'var(--text-secondary)',
-                    }}
-                  >
-                    {nextMove.san}
-                  </span>
-                  {nextMove.is_user_move && nextMove.classification && isUserError(nextMove) && (
-                    <span> ({nextMove.classification}{nextMove.cp_loss ? `, −${(nextMove.cp_loss / 100).toFixed(2)}` : ''})</span>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
           {/* Move list — `flex-1 min-h-0` fills the remaining height of the
               right column. Since the parent grid row is height-capped above,
               it ends where the grid ends (level with the eval chart when the
               board is limited by height). Below lg the columns are stacked and the list gets a
               maximum height with its own scrollbar, so a long game doesn't
               make the page endless. Clicking a move returns to the mainline
-              at that ply. */}
+              at that ply. Both sides' moves have the colour and the icon of
+              their classification. */}
           <div className={`bg-card border border-gray-700 rounded-lg p-3 overflow-y-auto ${MOVE_LIST_SIZE}`}>
-            <div className="grid grid-cols-[32px_1fr_1fr] gap-y-0.5 text-sm">
+            <div className="grid grid-cols-[32px_minmax(0,1fr)_minmax(0,1fr)] gap-y-0.5 text-sm">
               {game.moves.reduce<Array<{ num: number; white?: typeof game.moves[0]; black?: typeof game.moves[0] }>>(
                 (acc, move) => {
                   if (move.ply % 2 === 1) acc.push({ num: Math.ceil(move.ply / 2), white: move })
@@ -1292,7 +1292,10 @@ export default function GameReview() {
 }
 
 // Your note on the game. Saved when the field loses focus or after a short
-// pause in typing; the line under it says whether it is saved.
+// pause in typing; the status text says whether it is saved. Without text it
+// is one low row; it grows to the full field when it gets the focus and stays
+// so while it has text or something isn't saved. Both forms are the same
+// elements with other classes, so the focus and the live region stay.
 const NOTE_SAVE_DELAY_MS = 1200
 
 function GameNotes({ gameId, playerId, initial }: { gameId: string; playerId: string; initial: string }) {
@@ -1301,6 +1304,39 @@ function GameNotes({ gameId, playerId, initial }: { gameId: string; playerId: st
   const [savedText, setSavedText] = useState(initial)
   const [status, setStatus] = useState<{ kind: 'idle' | 'saving' | 'saved' | 'error'; message?: string }>({ kind: 'idle' })
   const tooLong = text.length > GAME_NOTES_MAX_CHARS
+  const [focused, setFocused] = useState(false)
+  const small = !focused && text === '' && savedText === ''
+    && status.kind !== 'saving' && status.kind !== 'error'
+
+  // Leaving an empty note by clicking elsewhere: the field may only shrink
+  // once the mouse button is up again and the click has landed. Shrinking on
+  // the press would move everything below it away from under the pointer.
+  const fieldRef = useRef<HTMLTextAreaElement>(null)
+  const pointerDown = useRef(false)
+  useEffect(() => {
+    if (!focused) return
+    const down = () => { pointerDown.current = true }
+    const up = () => { pointerDown.current = false }
+    window.addEventListener('pointerdown', down, true)
+    window.addEventListener('pointerup', up, true)
+    window.addEventListener('pointercancel', up, true)
+    return () => {
+      pointerDown.current = false
+      window.removeEventListener('pointerdown', down, true)
+      window.removeEventListener('pointerup', up, true)
+      window.removeEventListener('pointercancel', up, true)
+    }
+  }, [focused])
+  const shrink = () => {
+    const done = () => setTimeout(() => {
+      if (document.activeElement !== fieldRef.current) setFocused(false)
+    }, 0)
+    if (!pointerDown.current) { done(); return }
+    const stop = new AbortController()
+    const released = () => { stop.abort(); done() }
+    window.addEventListener('pointerup', released, { signal: stop.signal })
+    window.addEventListener('pointercancel', released, { signal: stop.signal })
+  }
 
   const save = useCallback(async (value: string) => {
     if (value === savedText || value.length > GAME_NOTES_MAX_CHARS) return
@@ -1332,23 +1368,30 @@ function GameNotes({ gameId, playerId, initial }: { gameId: string; playerId: st
   else if (text !== savedText) statusText = 'Unsaved changes'
 
   return (
-    <div className="bg-card border border-gray-700 rounded-lg p-3">
-      <label htmlFor={`notes-${gameId}`} className="text-[11px] uppercase tracking-wide block mb-1"
+    <div className={`bg-card border border-gray-700 rounded-lg px-3 ${small ? 'py-1.5 flex items-center' : 'py-2'}`}>
+      <label htmlFor={`notes-${gameId}`}
+        className={`text-[11px] uppercase tracking-wide ${small ? 'shrink-0 mr-2' : 'block mb-1'}`}
         style={{ color: 'var(--text-muted)' }}>
         Your note
       </label>
       <textarea
+        ref={fieldRef}
         id={`notes-${gameId}`}
         value={text}
         onChange={(e) => setText(e.target.value)}
-        onBlur={() => { void save(text) }}
-        rows={2}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { void save(text); shrink() }}
+        rows={small ? 1 : 2}
         aria-describedby={`notes-status-${gameId}`}
         placeholder="What to remember from this game…"
-        className="w-full px-2 py-1 text-sm rounded border resize-y focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+        // h-7! also undoes a height the user gave the field with its handle.
+        className={`block text-sm rounded border px-2 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] ${small
+          ? 'flex-1 min-w-0 h-7! py-[3px] resize-none overflow-hidden whitespace-nowrap'
+          : 'w-full py-1 resize-y'}`}
         style={{ background: 'var(--bg-primary)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
       />
-      <p id={`notes-status-${gameId}`} role="status" aria-live="polite" className="text-[11px] mt-0.5 min-h-[1em]"
+      <p id={`notes-status-${gameId}`} role="status" aria-live="polite"
+        className={`text-[11px] ${small ? 'shrink-0 not-empty:ml-2' : 'mt-0.5 min-h-[1.5em]'}`}
         style={{
           color: tooLong || status.kind === 'error'
             ? 'var(--text-danger)'
@@ -1482,12 +1525,24 @@ function formatEval(cp: number | null, mate: number | null): string {
   return `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(2)}`
 }
 
-// Live engine readout: a toggle plus up to N ranked lines (eval, best move, PV)
-// for the displayed position. Each line is clickable to play its move into the
-// variation explorer. With the engine off, the game analysis card below still
-// shows the stored best move for mainline positions.
-function EnginePanel({
-  engineOn, onToggle, lines, loading, error, reduced, gameOver, whiteToMove, onPlay,
+/** The game analysis of a mainline position: the best move and its line (SAN,
+ * starting with that move), and the ply that line starts at. */
+interface StoredAnalysis {
+  uci: string
+  line: string[]
+  ply: number
+}
+
+// The analysis of the position on the board, in one card. With the live
+// engine on: up to N ranked lines (eval, best move, PV), each clickable to
+// play its move into the variation explorer. Without its lines (switched off,
+// unavailable or still thinking) a mainline position shows the best line the
+// game analysis stored; with them that line is left out, and only its move is
+// marked when the live engine prefers another one. Under either: the move
+// played in the game, with its classification. In a variation there is only
+// the live engine.
+function AnalysisPanel({
+  engineOn, onToggle, lines, loading, error, reduced, gameOver, stored, played, onPlay,
 }: {
   engineOn: boolean
   onToggle: () => void
@@ -1496,16 +1551,22 @@ function EnginePanel({
   error: string | null
   reduced: boolean
   gameOver: boolean
-  whiteToMove: boolean
+  stored: StoredAnalysis | null
+  played: GameMove | null
   onPlay: (uci: string) => void
 }) {
   const depth = lines[0]?.depth
+  const live = lines.length > 0
+  // Which live line starts with the stored best move: usually the first
+  // (nothing to say); another one is marked as the game analysis' choice; not
+  // among them (-1, seldom) it is named under the lines.
+  const storedRank = live && stored ? lines.findIndex((l) => l.best_move_uci === stored.uci) : 0
   return (
-    <section aria-label="Live engine" className="border rounded-lg p-3"
-      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}>
-      <div className="flex items-center justify-between mb-2">
+    <section aria-label="Analysis of this position" className={PANEL_CARD}>
+      <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          <span>Engine</span>
+          <span>Analysis</span>
+          {!engineOn && <span className="normal-case">· live engine off</span>}
           {engineOn && depth != null && <span className="normal-case">· depth {depth}</span>}
           {engineOn && reduced && (
             <span className="normal-case" style={{ color: 'var(--warning)' }}
@@ -1514,12 +1575,17 @@ function EnginePanel({
           {engineOn && loading && (
             <span className="normal-case text-indigo-400 animate-pulse">· analyzing…</span>
           )}
-          <InfoTip label="Live engine analysis">
-            Stockfish analyses whatever position is on the board — including any
-            line you play out by dragging pieces. The arrows show its top moves
-            for the side to move (rank 1 brightest). Click a line to play that
-            move into your variation. While a game import is running it analyses
-            on reduced threads so it doesn't slow the import down.
+          <InfoTip label="About the analysis">
+            With the switch on, Stockfish analyses whatever position is on the
+            board, including any line you play out by dragging pieces. The
+            arrows show its top moves for the side to move (green is the best
+            one). Click a line to play that move into your variation. While a
+            game import is running it analyses on reduced threads so it
+            doesn't slow the import down. With the switch off, or until
+            Stockfish answers, you see the best line from the game analysis.
+            When the game analysis preferred another move than the live
+            engine, that move is marked. Under the lines is the move played in
+            the game.
           </InfoTip>
         </div>
         <button
@@ -1538,57 +1604,122 @@ function EnginePanel({
         </button>
       </div>
 
-      {!engineOn ? (
-        <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-          Engine off — turn on for live best moves in any position.
-        </div>
-      ) : error ? (
-        <div className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }} role="status">
-          Live engine unavailable: {error}
-        </div>
-      ) : gameOver ? (
-        <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-          Game over in this position — no moves to analyse.
-        </div>
-      ) : lines.length === 0 ? (
-        <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-          {loading ? 'Asking Stockfish…' : 'No lines.'}
-        </div>
-      ) : (
-        <div className="space-y-1">
-          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-            {whiteToMove ? 'White' : 'Black'} to play · engine suggests
-          </div>
-          {lines.map((l, i) => (
-            <button
-              type="button"
-              key={l.rank}
-              onClick={() => l.best_move_uci && onPlay(l.best_move_uci)}
-              className={`w-full flex items-center gap-2 text-left px-2 py-1 rounded transition-colors hover:bg-raised ${i === 0 ? 'bg-gray-700/30' : ''}`}
-              title="Play this move into your variation"
-            >
-              <span
-                className="font-mono text-xs font-bold tabular-nums shrink-0 w-12 text-right"
-                style={{ color: i === 0 ? 'var(--success)' : 'var(--text-secondary)' }}
+      <div className={`mt-1 ${live || loading ? ENGINE_LINES_SIZE : ''}`}>
+        {live ? (
+          <div className="space-y-0.5">
+            {lines.map((l, i) => (
+              <button
+                type="button"
+                key={l.rank}
+                onClick={() => l.best_move_uci && onPlay(l.best_move_uci)}
+                className={`w-full flex items-center gap-2 text-left px-2 py-1 rounded cursor-pointer transition-colors hover:bg-raised ${i === 0 ? 'bg-raised' : ''}`}
+                title="Play this move into your variation"
               >
-                {formatEval(l.eval_cp, l.eval_mate)}
-              </span>
-              <span className="font-mono text-sm shrink-0" style={{ color: 'var(--text-primary)' }}>{l.best_move_san ?? '—'}</span>
-              <span className="font-mono text-xs truncate" style={{ color: 'var(--text-muted)' }}>
-                {l.pv_san.slice(1, 7).join(' ')}
-              </span>
-            </button>
-          ))}
+                <span
+                  className="font-mono text-xs font-bold tabular-nums shrink-0 w-12 text-right"
+                  style={{ color: i === 0 ? 'var(--success)' : 'var(--text-secondary)' }}
+                >
+                  {formatEval(l.eval_cp, l.eval_mate)}
+                </span>
+                <span className="font-mono text-sm shrink-0" style={{ color: 'var(--text-primary)' }}>{l.best_move_san ?? '—'}</span>
+                <span className="font-mono text-xs truncate" style={{ color: 'var(--text-muted)' }}>
+                  {l.pv_san.slice(1, 7).join(' ')}
+                </span>
+                {i > 0 && i === storedRank && (
+                  <span className="ml-auto shrink-0 text-[11px]" style={{ color: 'var(--text-secondary)' }}
+                    title="The best move according to the analysis of the whole game">
+                    game analysis
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <>
+            {stored && <StoredLine stored={stored} onPlay={onPlay} />}
+            {error ? (
+              <div className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }} role="status">
+                Live engine unavailable: {error}
+              </div>
+            ) : !stored && (
+              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                {!engineOn ? 'Engine off — turn on for live best moves in any position.'
+                  : gameOver ? 'Game over in this position — no moves to analyse.'
+                    : loading ? 'Asking Stockfish…' : 'No lines.'}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {(played || storedRank === -1) && (
+        <div className="mt-1 text-xs flex flex-wrap items-center justify-between gap-x-3" style={{ color: 'var(--text-muted)' }}>
+          {played && <PlayedMove move={played} />}
+          {stored && storedRank === -1 && (
+            <span title="The best move according to the analysis of the whole game">
+              Game analysis: <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>{stored.line[0]}</span>
+            </span>
+          )}
         </div>
       )}
     </section>
   )
 }
 
+/** The best line of the game analysis; a click plays its first move, like a
+ * line of the live engine. The square is the colour of its arrow. */
+function StoredLine({ stored, onPlay }: { stored: StoredAnalysis; onPlay: (uci: string) => void }) {
+  const [best] = stored.line
+  // "12. Nf3 Nc6 13. Bb5" in three parts, with the best move standing out.
+  const text = numberedLine(stored.line, stored.ply)
+  const at = text.indexOf(best)
+  return (
+    <button
+      type="button"
+      onClick={() => onPlay(stored.uci)}
+      title="Play this move into your variation"
+      className="w-full text-left px-2 py-1 rounded cursor-pointer bg-raised"
+    >
+      <span className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+        <span className="inline-block rounded-sm size-2.5" style={{ background: 'var(--board-arrow-best)' }} aria-hidden />
+        Best in the game analysis
+      </span>
+      <span className="block font-mono text-xs leading-5" style={{ color: 'var(--text-secondary)' }}>
+        {text.slice(0, at)}
+        <span className="text-sm" style={{ color: 'var(--success)' }}>{best}</span>
+        {text.slice(at + best.length)}
+      </span>
+    </button>
+  )
+}
+
+/** "Played: ?! Nc3 (inaccuracy, -0.46)": the move of the game from this
+ * position, for either side. An error also says what it cost. */
+function PlayedMove({ move }: { move: GameMove }) {
+  const { classification } = move
+  const isError = (ERROR_CLASSES as readonly string[]).includes(classification ?? '')
+  // The evals are White's; the loss is told from the side that moved.
+  const sign = move.ply % 2 === 1 ? 1 : -1
+  const own = (cp: number | null) => (cp == null ? null : cp * sign)
+  const loss = isError && move.cp_loss
+    ? `, ${formatMoveLoss(move.cp_loss, own(move.eval_before_cp), own(move.eval_after_cp))}`
+    : ''
+  return (
+    <span className="inline-flex items-center gap-1">
+      Played:
+      {classification && <ClassificationIcon classification={classification} size={14} label={null} />}
+      <span className="font-mono" style={{ color: classification ? classColor(classification) : 'var(--text-secondary)' }}>
+        {move.san}
+      </span>
+      {classification && <span>({classification}{loss})</span>}
+    </span>
+  )
+}
+
 function MoveRow({ num, white, black, currentPly, onSelect }: {
   num: number
-  white?: { ply: number; san: string; classification: string | null; is_user_move: boolean }
-  black?: { ply: number; san: string; classification: string | null; is_user_move: boolean }
+  white?: { ply: number; san: string; classification: string | null }
+  black?: { ply: number; san: string; classification: string | null }
   currentPly: number
   onSelect: (ply: number) => void
 }) {
@@ -1602,20 +1733,60 @@ function MoveRow({ num, white, black, currentPly, onSelect }: {
 }
 
 function MoveCell({ move, isActive, onClick }: {
-  move: { san: string; classification: string | null; is_user_move: boolean }
+  move: { san: string; classification: string | null }
   isActive: boolean
   onClick: () => void
 }) {
-  const color = move.is_user_move && move.classification ? classColor(move.classification) : undefined
   return (
     <button onClick={onClick}
-      className={`text-left px-1.5 py-0.5 rounded cursor-pointer text-sm ${isActive ? 'bg-indigo-600/30' : 'hover:bg-raised'}`}
-      style={{ color: color || 'var(--text-primary)' }}>
-      {move.is_user_move && move.classification && move.classification !== 'best' && move.classification !== 'good' && (
-        <span className="text-[10px] mr-0.5">{CLASS_ICONS[move.classification]}</span>
-      )}
-      {move.san}
+      className={`flex items-center gap-1 min-w-0 text-left px-1.5 py-0.5 rounded cursor-pointer text-sm ${isActive ? 'bg-indigo-600/30' : 'hover:bg-raised'}`}
+      style={{ color: move.classification ? classColor(move.classification) : 'var(--text-primary)' }}>
+      {/* A slot of its own, also without a classification: the moves line up. */}
+      <span className="w-4 shrink-0 flex">
+        {move.classification && <ClassificationIcon classification={move.classification} />}
+      </span>
+      <span className="truncate">{move.san}</span>
     </button>
+  )
+}
+
+/**
+ * The classification icon of the move on the board, at the top right corner
+ * of the square it went to, a little over the edge. On the board's right and
+ * top edge it stays inside the board. It lies over the board and takes no
+ * clicks, so the square under it can be clicked and dragged as always.
+ */
+function BoardClassification({ classification, square, boardSize, flipped }: {
+  classification: string
+  square: string
+  boardSize: number
+  flipped: boolean
+}) {
+  const side = boardSize / 8
+  const file = square.charCodeAt(0) - 97
+  const rank = Number(square[1]) - 1
+  const column = flipped ? 7 - file : file
+  const row = flipped ? rank : 7 - rank
+  const size = Math.round(Math.max(16, Math.min(44, side * 0.4)))
+  const over = size * 0.35
+  return (
+    <span
+      className="absolute pointer-events-none"
+      style={{
+        left: Math.min((column + 1) * side - size + over, boardSize - size - 1),
+        top: Math.max(row * side - over, 1),
+        // Over the pieces (10 while they move) and the arrows (20) of
+        // react-chessboard, under a dragged piece (999).
+        zIndex: 25,
+      }}
+    >
+      <ClassificationIcon
+        classification={classification}
+        size={size}
+        ring
+        label={`${classification} on ${square}`}
+      />
+    </span>
   )
 }
 

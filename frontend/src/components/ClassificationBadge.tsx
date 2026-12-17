@@ -1,11 +1,11 @@
-import { CLASS_ICONS } from '../lib/classification'
+import ClassificationIcon from './ClassificationIcon'
 import { classColor, severityColor, tint } from '../lib/palette'
 
 /**
  * A move classification as a small badge.
  * - `tint` (default): the word on a tinted background, coloured by
  *   severity (example lists on the Phase and Tactics pages);
- * - `outline`: icon + word in the classification's own colour with a thin
+ * - `outline`: round icon + word in the classification's own colour with a thin
  *   border (the current move in the game review).
  */
 export default function ClassificationBadge({
@@ -21,10 +21,11 @@ export default function ClassificationBadge({
     const color = classColor(classification)
     return (
       <span
-        className="px-2 py-0.5 rounded text-xs font-bold"
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-bold"
         style={{ color, border: `1px solid ${tint(color, 25)}` }}
       >
-        {CLASS_ICONS[classification]} {classification}
+        <ClassificationIcon classification={classification} size={14} label={null} />
+        {classification}
       </span>
     )
   }

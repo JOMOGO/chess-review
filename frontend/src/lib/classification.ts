@@ -1,17 +1,8 @@
-/** Move classifications: order, icons and definitions shared by the pages. */
+/** Move classifications: order and definitions shared by the pages. Their
+ * icon is components/ClassificationIcon.tsx. */
 
 /** The classifications shown in summaries, mildest first. */
 export const CLASS_ORDER = ['best', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'] as const
-
-export const CLASS_ICONS: Record<string, string> = {
-  best: '✓',
-  good: '○',
-  inaccuracy: '?!',
-  mistake: '?',
-  blunder: '??',
-  brilliant: '!!',
-  miss: '⨯',
-}
 
 export const CLASS_DESCRIPTIONS: Record<string, string> = {
   brilliant: 'A top move that meaningfully improved your eval — finding the resource in a tactical position.',
