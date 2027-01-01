@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.3] - 2027-01-01
+
+Your clock beside your opponents': see where your time goes in a game, and whether that changes.
+
+### Added
+- **Your clock and your opponents'**, at the top of the Time Pressure page: both sides of the same games beside each other, in one time control at a time (10+5 and 15+10 are no longer one average there). It shows in how many games you had less time left at the end, with both average clocks; the clock after move 10, 15, 20 and 30 beside your opponents' and beside an even pace over 40 moves; the time per move of both sides per part of the game, with both error rates; and the long thinks (at least 10% of the starting time on one move), with links to those of yours that ended in an error or came in a position that was already decided. A chart shows your clock and your opponent's game by game, so you can see whether the difference changes. The page starts on the time control you played most recently (of those with at least five games), and you can pick another. It works on the games you already have; nothing is analysed again. With few games the numbers are shown with their counts and a note. (`GET /api/players/{id}/insights/clock-comparison`)
+
+### Changed
+- Time controls on the Time Pressure page are written the way players write them: 10+5 instead of 600+5.
+- The tempo chosen on the Time Pressure page is kept when you come back from a game or reload, and the page's title and filters stay when its data can't be loaded.
+
 ## [2.6.2] - 2026-12-17
 
 The game page: an icon for every move, your opponent's moves in colour too, and more room for the move list.
