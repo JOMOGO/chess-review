@@ -12,6 +12,7 @@
   the user's value with :func:`user_accuracy_sql` instead of loading moves.
 * Stored evals: a position can have several eval rows (depths, sources);
   every reader takes the one :func:`best_stored_evals` picks.
+* Example cards: :func:`example_details` reads the fields of a few moves.
 """
 
 import uuid
@@ -28,6 +29,10 @@ from chess_review.models import Game, GameMove, PositionEval
 CPL_CAP = 1000
 
 DECIDED_RESULTS = ("win", "draw", "loss")
+
+# The grades that count as an error wherever errors are counted against
+# thinking time and the clock.
+ERROR_CLASSES = ("mistake", "blunder", "miss")
 
 # The values in ``Game.time_class``: chess.com's ``time_class`` names, which
 # the Lichess importer maps its speeds onto (ultraBullet -> bullet,
@@ -155,3 +160,41 @@ async def best_stored_evals(
                     depth=r.depth, engine=r.engine,
                 ))
     return {pid: v[1] for pid, v in best.items()}
+
+
+async def example_details(
+    session: AsyncSession, rows: Iterable[Any],
+) -> dict[tuple[uuid.UUID, int], dict[str, Any]]:
+    """The example-card fields (move, grade, loss, opening, result, date)
+    of a few moves of the user (``rows`` with ``game_id`` and ``ply``)."""
+    wanted = {(r.game_id, r.ply) for r in rows}
+    if not wanted:
+        return {}
+    game_ids = list({game_id for game_id, _ply in wanted})
+    detail = (await session.execute(
+        select(
+            GameMove.game_id, GameMove.ply, GameMove.san, GameMove.classification,
+            GameMove.cp_loss, GameMove.eval_before_cp, GameMove.eval_after_cp,
+            GameMove.phase, Game.opening_name, Game.user_result, Game.played_at,
+        )
+        .join(Game, Game.id == GameMove.game_id)
+        .where(GameMove.game_id.in_(game_ids), GameMove.is_user_move.is_(True))
+    )).all()
+    out: dict[tuple[uuid.UUID, int], dict[str, Any]] = {}
+    for d in detail:
+        if (d.game_id, d.ply) not in wanted:
+            continue
+        out[(d.game_id, d.ply)] = {
+            "game_id": str(d.game_id),
+            "ply": d.ply,
+            "san": d.san,
+            "classification": d.classification,
+            "cp_loss": d.cp_loss,
+            "user_eval_before": mover_eval(d.eval_before_cp, d.ply),
+            "user_eval_after": mover_eval(d.eval_after_cp, d.ply),
+            "phase": d.phase,
+            "opening_name": d.opening_name,
+            "user_result": d.user_result,
+            "played_at": d.played_at.isoformat() if d.played_at else None,
+        }
+    return out

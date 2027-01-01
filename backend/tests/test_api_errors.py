@@ -60,6 +60,7 @@ _INSIGHTS = [
     "time-pressure", "accuracy-trend", "opening-stats", "rating-performance",
     "recommendations", "motifs", "motifs/fork", "endgames", "endgames/KRvK",
     "move-times", "game-endings", "rating-history", "punishment",
+    "clock-comparison",
 ]
 
 

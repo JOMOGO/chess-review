@@ -111,8 +111,15 @@ export default function ExampleCard({
   )
 }
 
-/** An ExampleCard while it loads: the same box and lines (put it in a LoadingRegion). */
-export function ExampleCardSkeleton({ variant = 'card' }: { variant?: 'card' | 'compact' }) {
+/** An ExampleCard while it loads: the same box and lines (put it in a
+ * LoadingRegion); `extra` for a card that will have an extra line. */
+export function ExampleCardSkeleton({
+  variant = 'card',
+  extra = false,
+}: {
+  variant?: 'card' | 'compact'
+  extra?: boolean
+}) {
   if (variant === 'compact') {
     return (
       <div aria-hidden className="rounded-md px-2 py-1.5 border" style={{ borderColor: 'var(--border)' }}>
@@ -137,6 +144,7 @@ export function ExampleCardSkeleton({ variant = 'card' }: { variant?: 'card' | '
         <SkeletonText className="text-xs w-52" />
         <SkeletonText className="text-xs w-16" />
       </div>
+      {extra && <SkeletonText className="text-xs w-72 mt-1" />}
     </SkeletonCard>
   )
 }

@@ -120,8 +120,8 @@ Nothing real is touched:
   Each has a ``hold``: a pattern of API paths (GET) that get no answer.
   Every page once with all its data held (``HOLD_ALL``: everything but the
   health and update checks), and the loads inside a page (an opened bucket
-  or opening row, the worst moves, the thinking times, the rating line, a
-  practice group) with only that query held, opened by a step where needed.
+  or opening row, the worst moves, the clock comparison, the thinking times,
+  the rating line, a practice group) with only that query held, opened by a step where needed.
   The hold is done in the browser: in a run with loading pages the server
   wrapper puts ``HOLD_SCRIPT`` into the app's ``index.html``, which reads
   the pattern the launch page stored and wraps ``fetch``; a held request
@@ -349,6 +349,23 @@ PAGES: tuple[Page, ...] = (
     Page("state-endgames-bucket", "/players/{player}/endgames", "Endgame Conversion", steps=(
         {"click": "main button[aria-pressed='false']", "text": [" vs "]},
     )),
+    # Time Pressure, the clock comparison: another time control than the
+    # default (falls back to it on a copy without 15+10 games) and another
+    # move, with the numbers per game open; another control picked from the
+    # menu, which must keep the focus; a control without games in the address
+    # (the section says which one it shows instead); the explanation; and a
+    # tempo without games to compare.
+    Page("state-time-clock-control",
+         "/players/{player}/time?tempo=rapid&control=900%2B10&clockMove=20", "Time Pressure",
+         steps=({"click": "main summary", "text": ["The numbers per game"], "after": 800},)),
+    Page("state-time-clock-pick", "/players/{player}/time?tempo=rapid", "Time Pressure",
+         steps=({"focus": "#tp-control"}, {"select": "#tp-control", "after": 1500},
+                {"expect_focus": True})),
+    Page("state-time-clock-fallback", "/players/{player}/time?tempo=rapid&control=1234",
+         "Time Pressure"),
+    Page("state-time-clock-info", "/players/{player}/time", "Time Pressure", window_from=0,
+         steps=({"focus": "main h2 button[aria-expanded]", "info": True},)),
+    Page("state-time-clock-empty", "/players/{player}/time?tempo=classical", "Time Pressure"),
     # Two levels deeper than the default: the indent and the narrow row.
     Page("state-openings-tree-deep", "/players/{player}/openings?view=tree", "Openings", steps=(
         {"click": "main button[aria-expanded='false']"},
@@ -467,6 +484,8 @@ PAGES: tuple[Page, ...] = (
     Page("loading-dashboard-games", "/players/{player}", "{username}", hold=HOLD_GAMES),
     Page("loading-phases-examples", "/players/{player}/phases", "Phase Performance",
          hold=r"^/api/players/[^/]+/insights/phase-performance/[^/]+$"),
+    Page("loading-time-clock", "/players/{player}/time", "Time Pressure",
+         hold=r"^/api/players/[^/]+/insights/clock-comparison$"),
     Page("loading-time-thinking", "/players/{player}/time", "Time Pressure",
          hold=r"^/api/players/[^/]+/insights/move-times$"),
     Page("loading-ratings-history", "/players/{player}/ratings", "Performance by Rating",
@@ -505,6 +524,10 @@ PAGES: tuple[Page, ...] = (
                r"^/api/players/[^/]+/insights/phase-performance$", RANGE_PILL),
     keep_state("loading-keep-time-pressure", "/players/{player}/time", "Time Pressure",
                r"^/api/players/[^/]+/insights/time-pressure$", RANGE_PILL),
+    keep_state("loading-keep-time-clock", "/players/{player}/time", "Time Pressure",
+               r"^/api/players/[^/]+/insights/clock-comparison$",
+               {"css": "main [aria-label='Clock after move'] button", "text": ["20"]},
+               change=True),
     keep_state("loading-keep-accuracy", "/players/{player}/accuracy", "Accuracy Trend",
                r"^/api/players/[^/]+/insights/accuracy-trend$", RANGE_PILL),
     keep_state("loading-keep-ratings", "/players/{player}/ratings", "Performance by Rating",
@@ -533,6 +556,7 @@ STEPS_HELP = """Steps of a state page, carried out in order in the app's frame:
   {"focus": CSS, ...}: focus it instead (opens a tooltip);
   {"type": CSS, "value": "..", "submit": bool, ...}: type the value into that input or
       textarea (and submit its form, as Enter does);
+  {"select": CSS}: pick the last option of that <select>;
   {"release": true}: (loading pages) let the held requests through, as if the
       data arrived now (default wait afterwards 1500 ms);
   {"expect_focus": true}: the element of the last focus step still has the focus
@@ -740,7 +764,7 @@ function runSteps(d, w) {
   function log(name, ok, info) { probe.steps.push({ step: name, ok: ok, info: info || '' }); }
   function textOf(el) { return (el.textContent || '').replace(/\s+/g, ' ').trim(); }
   function find(s) {
-    var all = Array.prototype.slice.call(d.querySelectorAll(s.click || s.focus || s.type));
+    var all = Array.prototype.slice.call(d.querySelectorAll(s.click || s.focus || s.type || s.select));
     all = all.filter(visible);
     // The "i" buttons of InfoTip also report aria-expanded: only a step
     // that asks for them ("info": true) gets them.
@@ -783,7 +807,8 @@ function runSteps(d, w) {
     if (i >= STEPS.length) { probe.state = 'done'; return; }
     var s = STEPS[i++];
     var name = s.click_move ? 'move on the board'
-      : (s.click ? 'click ' : s.type ? 'type "' + s.value + '" into ' : 'focus ') + (s.click || s.focus || s.type)
+      : (s.click ? 'click ' : s.type ? 'type "' + s.value + '" into '
+        : s.select ? 'pick the last option of ' : 'focus ') + (s.click || s.focus || s.type || s.select)
       + (s.text ? ' "' + s.text.join('|') + '"' : '');
     if (s.wait) { setTimeout(run, s.wait); return; }
     if (s.click_move) { clickMove(function () { setTimeout(run, s.after || 500); }); return; }
@@ -828,6 +853,10 @@ function runSteps(d, w) {
       var targets = s.all ? els : [s.last ? els[els.length - 1] : els[0]];
       targets.forEach(function (el) {
         if (s.focus) { el.focus(); lastFocused = el; }
+        else if (s.select) {
+          el.value = el.options[el.options.length - 1].value;
+          el.dispatchEvent(new w.Event('change', { bubbles: true }));
+        }
         else if (s.type) {
           // Through the native setter and an input event, so React sees it;
           // then the field's form is submitted as Enter would.

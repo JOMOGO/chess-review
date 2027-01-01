@@ -577,6 +577,24 @@ export function getMoveTimes(
   return request<MoveTimes>(`/players/${playerId}/insights/move-times${qs}`);
 }
 
+/** Your clock against the opponents' in one time control of a tempo
+ * (stored notation, "600+5"). Without `timeControl`, or with one that has no
+ * usable games in the range, the backend picks one; the answer says which. */
+export function getClockComparison(
+  playerId: string,
+  timeClass: ClockedTimeClass,
+  range?: TimeRange,
+  timeControl?: string | null,
+) {
+  // The "+" of a control must be encoded: in a query string it is a space.
+  const qs = buildQs(
+    `time_class=${timeClass}`,
+    rangeQs(range),
+    timeControl ? `time_control=${encodeURIComponent(timeControl)}` : undefined,
+  )
+  return request<ClockComparison>(`/players/${playerId}/insights/clock-comparison${qs}`);
+}
+
 // Your rating after each game, one series per source and tempo (never mixed).
 export function getRatingHistory(
   playerId: string,
@@ -1964,6 +1982,109 @@ export interface MoveTimes {
   /** Quick errors with plenty of time on the clock, newest first. */
   examples: MoveTimeExample[];
 }
+
+/** Both sides' clocks at one moment, over the games with both readings. */
+export interface ClockFigures {
+  games: number;
+  /** Means; null without games. */
+  user_clock_ms: number | null;
+  opponent_clock_ms: number | null;
+  /** Games in which you had less time than the opponent. */
+  user_behind: number;
+}
+
+export interface ClockCheckpoint extends ClockFigures {
+  /** After this move of both sides: 10, 15, 20 or 30. */
+  move: number;
+  /** The clock left here when the starting time is spread evenly. */
+  even_pace_ms: number;
+}
+
+export interface ClockSideTotals {
+  moves: number;
+  avg_spent_ms: number | null;
+  /** Mistakes, blunders and misses. */
+  errors: number;
+  error_rate: number | null;
+}
+
+export interface ClockBlockSide {
+  moves: number;
+  avg_spent_ms: number | null;
+  /** Of that side's total time in these games. */
+  share_of_time: number | null;
+}
+
+export interface LongThinks {
+  moves: number;
+  share_of_moves: number | null;
+  share_of_time: number | null;
+  errors: number;
+}
+
+export interface LongThinkExample extends Omit<MoveTimeExample, 'usual_ms' | 'time_control'> {
+  reason: 'error' | 'decided';
+}
+
+export interface ClockHistoryGame {
+  game_id: string;
+  played_at: string | null;
+  user_result: string;
+  /** Per checkpoint; null when that side did not make the move. */
+  clocks: { move: number; user_clock_ms: number | null; opponent_clock_ms: number | null }[];
+}
+
+interface ClockComparisonBase {
+  time_class: ClockedTimeClass;
+  /** Controls with usable games in the tempo and range, most games first. */
+  controls: { time_control: string; games: number }[];
+  /** Analysed games left out of the control shown. */
+  skipped: { too_short: number; no_clock: number; total: number };
+  /** Moves each side must have made for a game to count. */
+  min_moves: number;
+}
+
+/** No usable game in the tempo and range. */
+export interface ClockComparisonEmpty extends ClockComparisonBase {
+  time_control: null;
+}
+
+export interface ClockComparisonData extends ClockComparisonBase {
+  /** The control shown, as stored ("600+5"). */
+  time_control: string;
+  /** Whether it is the one asked for, or the backend's choice. */
+  chosen_by: 'request' | 'default';
+  games: number;
+  starting_time_ms: number;
+  /** The even pace: this long per move makes the starting time last `moves` moves. */
+  pace: { per_move_ms: number; moves: number };
+  checkpoints: ClockCheckpoint[];
+  end: ClockFigures;
+  low_clock: { threshold_ms: number; user_games: number; opponent_games: number };
+  time_per_move: {
+    user: ClockSideTotals;
+    opponent: ClockSideTotals;
+    blocks: {
+      from_move: number;
+      /** null = until the end of the game. */
+      to_move: number | null;
+      user: ClockBlockSide;
+      opponent: ClockBlockSide;
+    }[];
+  };
+  long_thinks: {
+    threshold_ms: number;
+    decided_cp: number;
+    user: LongThinks & { decided: number };
+    opponent: LongThinks;
+    /** Yours that ended in an error or were played in a decided position, newest first. */
+    examples: LongThinkExample[];
+  };
+  /** The most recent games (at most 50), oldest first. */
+  history: ClockHistoryGame[];
+}
+
+export type ClockComparison = ClockComparisonData | ClockComparisonEmpty;
 
 export interface RatingPoint {
   game_id: string;

@@ -53,6 +53,9 @@ The missed-wins and hung-piece recommendations no longer read every move and bui
 ### Practice progress over time ✓
 On the Practice page a motif or phase of *Your progress* opens over time: the attempts at it per calendar week or month (right with the first move, and the others), beside how often that error happened in your analysed games per period (for a phase your mistakes, blunders and misses in it per 100 of your moves in it; for a motif your errors tagged with it per 100 games, as the analysis marks no chances you took), with a mark at the period of the first attempt. Below that the rate in games played before and since the first attempt: "before" covers as many days as have passed since, at least four weeks, from the first analysed game at the earliest. It describes, it does not test: with fewer than 20 games on either side it shows only the counts, and it never says that practice caused a change. Groups follow the current analysis of the practised move (read at request time, nothing new stored).
 
+### Your clock against your opponents' ✓
+Shipped in v2.6.3. At the top of the Time Pressure page, for one time control at a time: how often you have less time than your opponent at the end, both clocks after move 10, 15, 20 and 30 beside an even pace, the time per move of both sides per block of moves, long thinks with examples, and both clocks game by game (`analytics/clock_comparison.py`). From stored clock readings, no migration. It describes, it does not test, and never says that thinking long causes errors.
+
 ### Looks: surfaces, the main action, icons, loading placeholders ✓
 Shipped in v2.6.0. In the dark theme the page is darker and a card lighter than it, with blocks and hovered rows inside a card lighter again (`bg-page`, `bg-card`, `bg-raised`); the light theme is as it was. The main action of a screen, panel or dialog has one style (`btn-primary`, at most one per screen), with `btn-secondary` for an action beside it. The navigation bar, its menu and the back links carry icons beside their text, the same icon for the same place as on the dashboard (`lib/icons.ts`). While a page loads it shows placeholders in the shape of its content (`components/Skeleton.tsx`) under its real title and filters, so the page does not jump when the numbers arrive.
 
@@ -76,6 +79,7 @@ Shipped in v2.6.0. In the dark theme the page is darker and a card lighter than 
 
 ### Practice and progress
 - Keep a practised move's motif and phase with the attempt (a migration), so a re-classification no longer moves an attempt out of its group or shifts a group's first attempt: today two of the owner's attempts are on moves since regraded as inaccuracies (their motifs are gone), and a move of a daily set is still a blunder but has lost its motif. A reset game (`_reset_games`) has no phase and no motifs until it is analysed again, so its attempts are in no group meanwhile.
+- Timed practice: about 20 seconds per position, with positions from moves 6–20 where you thought long, mixed with ordinary positions where several moves are good (so the clock, not the one right move, is the exercise). It needs the time taken stored per attempt, so a migration.
 - Openings as a practice group over time.
 - A motif rate with a real denominator: the positions where the motif was there for you, found or missed (the analysis only marks the missed ones).
 - A recommendation based on progress.

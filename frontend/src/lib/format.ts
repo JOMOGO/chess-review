@@ -182,6 +182,21 @@ export function formatSpent(ms: number): string {
   return formatClock(ms)
 }
 
+const TIME_CONTROL_RE = /^(\d+)(?:\+(\d+))?$/
+
+/**
+ * A stored time control (seconds) as players write it: "600+5" is "10+5",
+ * "600" is "10+0". A starting time that is not in whole minutes is m:ss
+ * ("30" is "0:30+0", "90+1" is "1:30+1"); anything else stays as it is.
+ */
+export function formatTimeControl(raw: string): string {
+  const m = TIME_CONTROL_RE.exec(raw.trim())
+  if (!m) return raw
+  const base = Number(m[1])
+  const start = base % 60 === 0 ? String(base / 60) : formatClock(base * 1000)
+  return `${start}+${Number(m[2] ?? 0)}`
+}
+
 const TIME_ZONE_RE = /([zZ]|[+-]\d{2}:?\d{2})$/
 const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 

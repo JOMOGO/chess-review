@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -6,7 +6,7 @@ import {
 } from 'recharts'
 import {
   CLOCKED_TIME_CLASSES, getMoveTimes, getTimePressure,
-  type ClockedTimeClass, type MoveTimes, type TimeRange,
+  type ClockedTimeClass, type MoveTimes, type TimePressureResponse, type TimeRange,
 } from '../api/client'
 import BackButton from '../components/BackButton'
 import RangeTempoFilters from '../components/RangeTempoFilters'
@@ -18,33 +18,36 @@ import { CPL_EXPLANATION } from '../lib/explanations'
 import { useTimeRange } from '../lib/useTimeRange'
 import { useTimeClass } from '../lib/useTimeClass'
 import { beforeMove, gameHref, useFromHere } from '../lib/gameLinks'
-import { formatClock, formatSpent, plural, timeClassLabel } from '../lib/format'
+import {
+  formatClock, formatSpent, formatTimeControl, plural, timeClassLabel,
+} from '../lib/format'
 import FilterGroup from '../components/FilterGroup'
 import {
   ChartSkeleton, LoadingRegion, Skeleton, SkeletonCard, SkeletonText,
 } from '../components/Skeleton'
 import { usePageWidth } from '../lib/pageWidth'
+import ClockComparison from './ClockComparison'
 
 export default function TimePressure() {
   const { id } = useParams<{ id: string }>()
   const [range, setRange] = useTimeRange()
   // Time pressure needs one tempo with a running clock, so this page keeps
-  // its own choice. A link can pick it with ?tempo= (e.g. from a
-  // time-pressure recommendation); otherwise it starts from the app-wide
-  // tempo when that is one. Without either (null) the backend picks the
-  // tempo with the most clocked games in the range, until the user picks
-  // one in the menu.
+  // its own choice, in the URL (?tempo=, also set by a link, e.g. from a
+  // time-pressure recommendation); without it the app-wide tempo counts when
+  // that is one. Without either (null) the backend picks the tempo with the
+  // most clocked games in the range, until the user picks one in the menu.
   const [globalTimeClass] = useTimeClass()
-  const [params] = useSearchParams()
-  const [chosen, setTimeClass] = useState<ClockedTimeClass | null>(() => {
-    const fromUrl = params.get('tempo')
-    if (fromUrl && (CLOCKED_TIME_CLASSES as string[]).includes(fromUrl)) {
-      return fromUrl as ClockedTimeClass
-    }
-    return (CLOCKED_TIME_CLASSES as string[]).includes(globalTimeClass)
-      ? (globalTimeClass as ClockedTimeClass)
-      : null
-  })
+  const [params, setParams] = useSearchParams()
+  const chosen = clockedTempo(params.get('tempo')) ?? clockedTempo(globalTimeClass)
+  // A time control belongs to one tempo, so its choice goes with it.
+  const setTimeClass = (tempo: ClockedTimeClass) => {
+    setParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.set('tempo', tempo)
+      next.delete('control')
+      return next
+    }, { replace: true })
+  }
 
   // On a wide screen the clock chart and the thinking-time table sit side
   // by side, and the quick errors take two columns.
@@ -55,57 +58,70 @@ export default function TimePressure() {
     queryFn: () => getTimePressure(id!, chosen, range),
     enabled: !!id,
   })
+  // The tempo shown: the user's choice, or the one the backend picked
+  // (unknown until its data is there).
+  const timeClass: ClockedTimeClass | null = chosen ?? query.data?.time_class ?? null
 
-  // The page's top, also while its data loads. Without a choice of the user
-  // the tempo is the backend's pick, unknown until the data comes: a
-  // placeholder of the menu's size until then.
-  const header = (timeClass: ClockedTimeClass | null) => (
-    <>
+  // The header and the clock comparison keep their place in the tree while
+  // the rest loads, so their controls keep the keyboard focus.
+  return (
+    <div>
       <BackButton to={'/players/' + id} label="Dashboard" />
       <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text-primary)' }}>
         Time Pressure
       </h1>
       <p className="mb-3 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
-        How your play degrades as the clock runs down, bucketed by the share of
-        your starting time you had left when you moved (so 10% is 6 seconds in
-        a 1-minute game and 90 seconds in a 15-minute game).
+        Your clock beside your opponents&apos;, how your play changes as the
+        clock runs down, and where your thinking time goes.
       </p>
 
-      <div className="filter-row mb-5">
+      <div className="filter-row mb-6">
         <RangeTempoFilters range={range} onRangeChange={setRange} />
-        <FilterGroup label="Tempo" htmlFor={timeClass ? 'tp-tempo' : undefined}>
-          {timeClass ? (
-            <select
-              id="tp-tempo"
-              value={timeClass}
-              onChange={(e) => setTimeClass(e.target.value as ClockedTimeClass)}
-              className="px-2 py-1 text-xs rounded-md border"
-              style={{
-                background: 'var(--bg-card)',
-                borderColor: 'var(--border)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              {CLOCKED_TIME_CLASSES.map((tc) => (
-                <option key={tc} value={tc}>{timeClassLabel(tc)}</option>
-              ))}
-            </select>
-          ) : (
-            <Skeleton className="w-20 h-[26px] rounded-md" />
-          )}
-        </FilterGroup>
-        <span className="ml-auto text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
+        {(timeClass || !query.isError) && (
+          <FilterGroup label="Tempo" htmlFor={timeClass ? 'tp-tempo' : undefined}>
+            {timeClass ? (
+              <select
+                id="tp-tempo"
+                value={timeClass}
+                onChange={(e) => setTimeClass(e.target.value as ClockedTimeClass)}
+                className="px-2 py-1 text-xs rounded-md border"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {CLOCKED_TIME_CLASSES.map((tc) => (
+                  <option key={tc} value={tc}>{timeClassLabel(tc)}</option>
+                ))}
+              </select>
+            ) : (
+              <Skeleton className="w-20 h-[26px] rounded-md" />
+            )}
+          </FilterGroup>
+        )}
+      </div>
+
+      {(timeClass || !query.isError) && (
+        <ClockComparison playerId={id!} timeClass={timeClass} range={range} />
+      )}
+
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 mb-1">
+        <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+          Your play as the clock runs down
+        </h2>
+        <span className="text-xs inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
           What is CPL?
           <InfoTip>{CPL_EXPLANATION}</InfoTip>
         </span>
       </div>
-    </>
-  )
+      <p className="text-sm mb-1 max-w-4xl" style={{ color: 'var(--text-secondary)' }}>
+        Your average CPL by the share of your starting time you had left when
+        you moved (so 10% is 6 seconds in a 1-minute game and 90 seconds in a
+        15-minute game). From here on every time control of the tempo counts.
+      </p>
 
-  if (query.isLoading) {
-    return (
-      <div>
-        {header(chosen)}
+      {query.isLoading ? (
         <LoadingRegion label="Loading...">
           <SkeletonText className="text-xs w-full max-w-2xl mb-4" />
           <div className={BUCKET_ROW}>
@@ -122,17 +138,35 @@ export default function TimePressure() {
             <div className="min-w-0"><ThinkingTimeSkeleton /></div>
           </div>
         </LoadingRegion>
-      </div>
-    )
-  }
-  if (query.isError) return <QueryError error={query.error} onRetry={() => query.refetch()} />
+      ) : query.isError ? (
+        <QueryError error={query.error} onRetry={() => query.refetch()} />
+      ) : query.data && timeClass ? (
+        <WholeTempo playerId={id!} timeClass={timeClass} range={range} pressure={query.data} />
+      ) : null}
+    </div>
+  )
+}
 
-  // The tempo shown: the user's choice, or the one the backend picked.
-  const timeClass: ClockedTimeClass = chosen ?? query.data?.time_class ?? 'blitz'
+function clockedTempo(value: string | null): ClockedTimeClass | null {
+  return (CLOCKED_TIME_CLASSES as string[]).includes(value ?? '')
+    ? (value as ClockedTimeClass)
+    : null
+}
 
-  const data = query.data?.buckets ?? []
-  const skipped = query.data?.skipped
-  const controls = query.data?.time_controls ?? []
+/** What covers every time control of the tempo: your play per share of the
+ * clock left, and your thinking time. */
+function WholeTempo({
+  playerId,
+  timeClass,
+  range,
+  pressure,
+}: {
+  playerId: string
+  timeClass: ClockedTimeClass
+  range: TimeRange
+  pressure: TimePressureResponse
+}) {
+  const { buckets: data, skipped, time_controls: controls } = pressure
 
   const chartData = data.map((d) => ({
     bucket: d.bucket,
@@ -142,15 +176,13 @@ export default function TimePressure() {
   }))
 
   return (
-    <div>
-      {header(timeClass)}
-
+    <>
       <p className="text-xs mb-4 max-w-4xl" style={{ color: 'var(--text-muted)' }}>
-        {plural(query.data?.games ?? 0, 'game')}
+        {plural(pressure.games, 'game')}
         {controls.length > 0 &&
-          ` (${controls.map((c) => `${c.time_control}: ${c.games}`).join(', ')})`}
+          ` (${controls.map((c) => `${formatTimeControl(c.time_control)}: ${c.games}`).join(', ')})`}
         . Daily games have no running clock and are not part of this page.
-        {skipped && skipped.total > 0 && (
+        {skipped.total > 0 && (
           <>
             {' '}
             {plural(skipped.total, 'analysed game')} left out:
@@ -164,7 +196,7 @@ export default function TimePressure() {
       </p>
 
       {data.length === 0 ? (
-        <AnalysisEmpty playerId={id!}>
+        <AnalysisEmpty playerId={playerId}>
           No analyzed {timeClass} games with clock data in this range. Pick a
           wider range or another tempo.
         </AnalysisEmpty>
@@ -193,7 +225,7 @@ export default function TimePressure() {
       )}
 
       <MoveTimeSections
-        playerId={id!}
+        playerId={playerId}
         timeClass={timeClass}
         range={range}
         chart={data.length === 0 ? null : (
@@ -241,7 +273,7 @@ export default function TimePressure() {
           </div>
         )}
       />
-    </div>
+    </>
   )
 }
 
@@ -433,7 +465,7 @@ function ThinkingTime({ data }: { data: MoveTimes }) {
         <p className="text-xs mb-4" style={{ color: 'var(--text-muted)' }}>
           Your usual time per move:{' '}
           {data.usual_times
-            .map((u) => `${formatSpent(u.usual_ms)} in ${u.time_control} (${plural(u.moves, 'move')})`)
+            .map((u) => `${formatSpent(u.usual_ms)} in ${formatTimeControl(u.time_control)} (${plural(u.moves, 'move')})`)
             .join(', ')}
           .
         </p>
@@ -475,7 +507,7 @@ function QuickErrors({ data }: { data: MoveTimes }) {
               title="Opens at the position before the move"
               extra={
                 <>
-                  Took {formatSpent(ex.time_spent_ms)} where your usual time in {ex.time_control} is{' '}
+                  Took {formatSpent(ex.time_spent_ms)} where your usual time in {formatTimeControl(ex.time_control)} is{' '}
                   {formatSpent(ex.usual_ms)} · {formatClock(ex.clock_before_ms)} on your clock before the move
                 </>
               }

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from chess_review.analytics.accuracy import get_accuracy_trend
 from chess_review.analytics.cache import insights_cache
+from chess_review.analytics.clock_comparison import get_clock_comparison
 from chess_review.analytics.common import ClockedTimeClass, TimeClass
 from chess_review.analytics.endgames import get_endgame_examples, get_endgame_summary
 from chess_review.analytics.endings import get_game_endings
@@ -57,6 +58,11 @@ Color = Literal["white", "black"]
 ExampleLimit = Annotated[int, Query(ge=1, le=100)]
 MinCount = Annotated[int, Query(ge=1, le=1000)]
 MaxPly = Annotated[int, Query(ge=1, le=60)]
+# A live time control as stored ("600", "600+5"); anything else is a 422. In
+# a URL the "+" is written %2B.
+TimeControlParam = Annotated[
+    str | None, Query(max_length=12, pattern=r"^[0-9]{1,6}(\+[0-9]{1,4})?$"),
+]
 
 
 T = TypeVar("T")
@@ -181,6 +187,25 @@ async def move_times(
     return await _cached(session, player_id, "move-times", {
         "range": range, "time_class": time_class,
     }, lambda: get_move_times(session, player_id, time_class, since=cutoff))
+
+
+@router.get("/clock-comparison")
+async def clock_comparison(
+    player_id: uuid.UUID,
+    time_class: ClockedTimeClass = "blitz",
+    range: Range | None = None,
+    time_control: TimeControlParam = None,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Without ``time_control``, or with one that has no usable games in the
+    range, a control is chosen; the answer's ``time_control`` and
+    ``chosen_by`` say which and how."""
+    cutoff = _resolve_since(range, None)
+    return await _cached(session, player_id, "clock-comparison", {
+        "range": range, "time_class": time_class, "time_control": time_control,
+    }, lambda: get_clock_comparison(
+        session, player_id, time_class, since=cutoff, time_control=time_control,
+    ))
 
 
 @router.get("/game-endings")

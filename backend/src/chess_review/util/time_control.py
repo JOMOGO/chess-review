@@ -42,6 +42,12 @@ def parse_time_control(raw: str | None) -> TimeControl | None:
     return TimeControl(base_seconds=base, increment_seconds=int(inc_text) if sep else 0)
 
 
+def clock_before_ms(clock_ms: int, spent_ms: int, control: TimeControl) -> int:
+    """The mover's clock before a move: the reading after it plus the time
+    spent on it, minus the increment that came with it."""
+    return clock_ms + spent_ms - control.increment_seconds * 1000
+
+
 def move_times(
     clocks: Sequence[int | None],
     time_control: str | None,

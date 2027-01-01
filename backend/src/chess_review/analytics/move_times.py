@@ -33,11 +33,9 @@ from typing import Any
 from sqlalchemy import Float, and_, case, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chess_review.analytics.common import mover_eval
+from chess_review.analytics.common import ERROR_CLASSES, example_details
 from chess_review.models import Game, GameMove
-from chess_review.util.time_control import parse_time_control
-
-ERROR_CLASSES = ("mistake", "blunder", "miss")
+from chess_review.util.time_control import clock_before_ms, parse_time_control
 
 # (key, label, lowest ratio to your usual time, highest). Quickest first.
 RATIO_BUCKETS: list[tuple[str, str, float, float | None]] = [
@@ -149,13 +147,6 @@ async def get_move_times(
         # A game has one time control, so this counts every game once.
         games = sum(games_by_tc[tc] for tc in usual)
 
-        def clock_before(clock: int, spent: int, tc: str) -> int:
-            """The clock before the move: this reading plus the time spent
-            minus the increment that came with the move."""
-            control = controls[tc]
-            assert control is not None
-            return clock + spent - control.increment_seconds * 1000
-
         # Errors only, newest first: the quick ones and their clock.
         for r in (await session.execute(
             select(
@@ -173,7 +164,7 @@ async def get_move_times(
             impulsive += 1
             control = controls[r.time_control]
             assert control is not None
-            before = clock_before(r.clock_remaining_ms, r.time_spent_ms, r.time_control)
+            before = clock_before_ms(r.clock_remaining_ms, r.time_spent_ms, control)
             if before >= PLENTY_OF_TIME_FRACTION * control.base_seconds * 1000:
                 impulsive_plenty += 1
                 if len(example_keys) < examples:
@@ -199,7 +190,7 @@ async def get_move_times(
         )).all():
             control = controls[tc]
             assert control is not None
-            before = clock_before(clock, spent, tc)
+            before = clock_before_ms(clock, spent, control)
             reached[phase].append((before / (control.base_seconds * 1000), before))
 
     phases_out = []
@@ -221,7 +212,7 @@ async def get_move_times(
             entry["clock_at_start_ms"] = round(sum(ms for _, ms in got) / len(got)) if got else None
         phases_out.append(entry)
 
-    example_rows = await _example_details(session, [e[0] for e in example_keys])
+    example_rows = await example_details(session, [e[0] for e in example_keys])
     examples_out = []
     for r, usual_ms, clock_before in example_keys:
         d = example_rows.get((r.game_id, r.ply))
@@ -267,41 +258,3 @@ async def get_move_times(
         "phases": phases_out,
         "examples": examples_out,
     }
-
-
-async def _example_details(
-    session: AsyncSession, rows: list[Any],
-) -> dict[tuple[uuid.UUID, int], dict[str, Any]]:
-    """The example-card fields (move, grade, loss, opening, result, date)
-    of a few (game, ply) moves."""
-    if not rows:
-        return {}
-    game_ids = list({r.game_id for r in rows})
-    wanted = {(r.game_id, r.ply) for r in rows}
-    detail = (await session.execute(
-        select(
-            GameMove.game_id, GameMove.ply, GameMove.san, GameMove.classification,
-            GameMove.cp_loss, GameMove.eval_before_cp, GameMove.eval_after_cp,
-            GameMove.phase, Game.opening_name, Game.user_result, Game.played_at,
-        )
-        .join(Game, Game.id == GameMove.game_id)
-        .where(GameMove.game_id.in_(game_ids), GameMove.is_user_move.is_(True))
-    )).all()
-    out: dict[tuple[uuid.UUID, int], dict[str, Any]] = {}
-    for d in detail:
-        if (d.game_id, d.ply) not in wanted:
-            continue
-        out[(d.game_id, d.ply)] = {
-            "game_id": str(d.game_id),
-            "ply": d.ply,
-            "san": d.san,
-            "classification": d.classification,
-            "cp_loss": d.cp_loss,
-            "user_eval_before": mover_eval(d.eval_before_cp, d.ply),
-            "user_eval_after": mover_eval(d.eval_after_cp, d.ply),
-            "phase": d.phase,
-            "opening_name": d.opening_name,
-            "user_result": d.user_result,
-            "played_at": d.played_at.isoformat() if d.played_at else None,
-        }
-    return out
